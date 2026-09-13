@@ -120,7 +120,8 @@ export function getPlacementRect(
 export function getResponsiveCardSize(
   template: TreatmentTemplateType,
   variant: VisualVariant = 'BOLD',
-  containerWidth: number = 720
+  containerWidth: number = 720,
+  containerHeight: number = 1280
 ): { width: number; height: number } {
   const isCompact = variant === 'COMPACT';
   const isMinimal = variant === 'MINIMAL';
@@ -216,7 +217,7 @@ export function getResponsiveCardSize(
   const scaledH = baseH * scale;
 
   // Clamp against safe area usable width
-  const safe = getSafeArea(containerWidth, containerWidth * (1280 / 720));
+  const safe = getSafeArea(containerWidth, containerHeight);
   const finalW = Math.min(scaledW, safe.usableWidth);
 
   return {

@@ -685,6 +685,18 @@ export function runVisualTreatmentTests() {
     allScaledProportionally
   );
 
+  const wideSafe = getSafeArea(1280, 720);
+  const wideSize = getResponsiveCardSize('CTA_ACTION', 'BOLD', 1280, 720);
+  const wideRect = getPlacementRect('CENTER', wideSize.width, wideSize.height, 1280, 720);
+  assert(
+    wideRect.x >= wideSafe.left &&
+      wideRect.x + wideRect.width <= wideSafe.right &&
+      wideRect.y >= wideSafe.top &&
+      wideRect.y + wideRect.height <= wideSafe.bottom,
+    'Test N2.4: Responsive card sizing respects explicit non-9:16 target height',
+    { wideSafe, wideSize, wideRect }
+  );
+
   // Test N3: Full pipeline execution with rolling history and repetition suppression
   const mockTranscriptSegments = [
     { id: 1, start: 0, end: 3, text: 'Inilah rahasia optimasi konversi digital.' },

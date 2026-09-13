@@ -35,7 +35,7 @@ export function drawVisualTreatmentOnCanvas(
 
   switch (p.type) {
     case 'NUMBER_COUNTER': {
-      const size = getResponsiveCardSize('NUMBER_COUNTER', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -78,7 +78,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'PERCENTAGE_GROWTH': {
-      const size = getResponsiveCardSize('PERCENTAGE_GROWTH', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -138,7 +138,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'SIMPLE_BAR_CHART': {
-      const size = getResponsiveCardSize('SIMPLE_BAR_CHART', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -188,7 +188,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'KEYWORD_POP': {
-      const size = getResponsiveCardSize('KEYWORD_POP', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -218,7 +218,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'CLAIM_CARD': {
-      const size = getResponsiveCardSize('CLAIM_CARD', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -254,7 +254,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'ARROW_FLOW': {
-      const size = getResponsiveCardSize('ARROW_FLOW', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -308,7 +308,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'ICON_NETWORK': {
       const isMultiRow = p.orbitNodes.length > 3;
-      const size = getResponsiveCardSize('ICON_NETWORK', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const adjustedH = isMultiRow ? Math.round(size.height * 1.15) : size.height;
       const rect = getPlacementRect(plan.placement, size.width, adjustedH, targetW, targetH);
       const cardX = rect.x;
@@ -390,7 +390,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'PROCESS_STEPS': {
-      const size = getResponsiveCardSize('PROCESS_STEPS', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -442,7 +442,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'BEFORE_AFTER': {
-      const size = getResponsiveCardSize('BEFORE_AFTER', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -491,7 +491,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'SCREENSHOT_ZOOM': {
-      const size = getResponsiveCardSize('SCREENSHOT_ZOOM', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -533,7 +533,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'HIGHLIGHT_BOX': {
       const hasAsset = Boolean(p.assetUrl && preloadedImages?.[p.assetUrl]);
-      const size = getResponsiveCardSize('HIGHLIGHT_BOX', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const adjustedH = hasAsset ? Math.round(size.height * 1.25) : size.height;
       const rect = getPlacementRect(plan.placement, size.width, adjustedH, targetW, targetH);
       const cardX = rect.x;
@@ -608,7 +608,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'PRODUCT_CARD': {
-      const size = getResponsiveCardSize('PRODUCT_CARD', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -643,7 +643,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'ANIMATED_LIST': {
-      const size = getResponsiveCardSize('ANIMATED_LIST', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -672,7 +672,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'TIMELINE': {
-      const size = getResponsiveCardSize('TIMELINE', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
@@ -721,7 +721,7 @@ export function drawVisualTreatmentOnCanvas(
     }
 
     case 'CTA_ACTION': {
-      const size = getResponsiveCardSize('CTA_ACTION', plan.variant ?? 'BOLD', targetW);
+      const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
       const cardX = rect.x;
       const cardY = rect.y;
