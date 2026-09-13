@@ -12,11 +12,6 @@ import {
   UserProofAsset,
 } from '../types';
 import { getApiHeaders } from '../services/apiKeyService';
-import {
-  buildIntelligentEditPlan,
-  generateHeuristicSegments,
-  generateHeuristicAnalysis,
-} from '../engine/index';
 
 const INITIAL_STEPS: ProcessingStepInfo[] = [
   {
@@ -367,6 +362,12 @@ export function useAiWorkflow({
       const initDuration = Date.now() - startTs;
       updateStep('init', 'completed', `${durToUse}s Video siap dianalisis`, 'VALID', initDuration);
       addLog('init', 'Input tervalidasi. Memulai segmentasi audio dan naskah...', 'success');
+
+      const {
+        buildIntelligentEditPlan,
+        generateHeuristicSegments,
+        generateHeuristicAnalysis,
+      } = await import('../engine/index');
 
       // ----------------------------------------------------
       // STEP 2: Transcription & Segmentation

@@ -1,19 +1,30 @@
-import React, { useState, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useEffect } from 'react';
 import { Header } from './components/Header';
 import { Sidebar } from './components/Sidebar';
 import { InputTab } from './components/InputTab';
-import { AiAnalysisTab } from './components/AiAnalysisTab';
-import { EditPlanTab } from './components/EditPlanTab';
-import { ExportModal } from './components/ExportModal';
-import { AiProcessingModal } from './components/AiProcessingModal';
 import { ApiKeyModal } from './components/ApiKeyModal';
-import { AiProposalModal } from './components/AiProposalModal';
 import { AlcoLicenseModal } from './components/AlcoLicenseModal';
 import { ContentType, AlcoEditingProject, SampleVideoOption, UserProofAsset } from './types';
 import { SAMPLE_VIDEOS } from './data/sampleVideos';
 import { useAiWorkflow } from './hooks/useAiWorkflow';
 import { useTheme } from './hooks/useTheme';
 import { useAlcoLicense } from './hooks/useAlcoLicense';
+
+const AiAnalysisTab = lazy(() =>
+  import('./components/AiAnalysisTab').then((module) => ({ default: module.AiAnalysisTab }))
+);
+const EditPlanTab = lazy(() =>
+  import('./components/EditPlanTab').then((module) => ({ default: module.EditPlanTab }))
+);
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((module) => ({ default: module.ExportModal }))
+);
+const AiProcessingModal = lazy(() =>
+  import('./components/AiProcessingModal').then((module) => ({ default: module.AiProcessingModal }))
+);
+const AiProposalModal = lazy(() =>
+  import('./components/AiProposalModal').then((module) => ({ default: module.AiProposalModal }))
+);
 
 export default function App() {
   const { theme, setTheme, resolvedTheme } = useTheme();
@@ -248,38 +259,42 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'analysis' && (
-            <AiAnalysisTab
-              project={project}
-              onProceedToPreview={() => setActiveTab('edit_preview')}
-            />
-          )}
+          <Suspense fallback={null}>
+            {activeTab === 'analysis' && (
+              <AiAnalysisTab
+                project={project}
+                onProceedToPreview={() => setActiveTab('edit_preview')}
+              />
+            )}
 
-          {activeTab === 'edit_preview' && project && (
-            <EditPlanTab
-              project={project}
-              videoUrl={activeVideoUrl}
-              onUpdateProject={setProject}
-              onOpenExportModal={() => setIsExportModalOpen(true)}
-              onRegenerateAll={() => runAnalysis()}
-              onOpenProposalModal={() => {
-                setProposalProject(project);
-                setIsProposalModalOpen(true);
-              }}
-              isProcessing={processingState.isProcessing}
-            />
-          )}
+            {activeTab === 'edit_preview' && project && (
+              <EditPlanTab
+                project={project}
+                videoUrl={activeVideoUrl}
+                onUpdateProject={setProject}
+                onOpenExportModal={() => setIsExportModalOpen(true)}
+                onRegenerateAll={() => runAnalysis()}
+                onOpenProposalModal={() => {
+                  setProposalProject(project);
+                  setIsProposalModalOpen(true);
+                }}
+                isProcessing={processingState.isProcessing}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
       {/* Real-time Multi-Step AI Processing Modal */}
-      {processingState.isProcessing && (
-        <AiProcessingModal
-          state={processingState}
-          onRetry={retryLast}
-          onClose={dismissError}
-        />
-      )}
+      <Suspense fallback={null}>
+        {processingState.isProcessing && (
+          <AiProcessingModal
+            state={processingState}
+            onRetry={retryLast}
+            onClose={dismissError}
+          />
+        )}
+      </Suspense>
 
       {/* Gemini BYO API Key Configuration Modal */}
       <ApiKeyModal
@@ -288,27 +303,33 @@ export default function App() {
       />
 
       {/* AI Proposal Summary Modal (Transparency before Workspace) */}
-      <AiProposalModal
-        isOpen={isProposalModalOpen}
-        project={proposalProject || project}
-        onClose={() => {
-          setIsProposalModalOpen(false);
-          setActiveTab('edit_preview');
-        }}
-        onApplyDecisions={handleApplyAiProposal}
-      />
+      <Suspense fallback={null}>
+        {isProposalModalOpen && (
+          <AiProposalModal
+            isOpen={isProposalModalOpen}
+            project={proposalProject || project}
+            onClose={() => {
+              setIsProposalModalOpen(false);
+              setActiveTab('edit_preview');
+            }}
+            onApplyDecisions={handleApplyAiProposal}
+          />
+        )}
+      </Suspense>
 
       {/* Export Modal */}
-      {project && (
-        <ExportModal
-          isOpen={isExportModalOpen}
-          onClose={() => setIsExportModalOpen(false)}
-          project={project}
-          videoUrl={activeVideoUrl}
-          videoFile={activeVideoFile}
-          onUpdateProject={setProject}
-        />
-      )}
+      <Suspense fallback={null}>
+        {project && isExportModalOpen && (
+          <ExportModal
+            isOpen={isExportModalOpen}
+            onClose={() => setIsExportModalOpen(false)}
+            project={project}
+            videoUrl={activeVideoUrl}
+            videoFile={activeVideoFile}
+            onUpdateProject={setProject}
+          />
+        )}
+      </Suspense>
 
       {/* Official ALCO App Standard v2.2 License Modal */}
       <AlcoLicenseModal
