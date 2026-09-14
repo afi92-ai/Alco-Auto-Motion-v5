@@ -8,7 +8,8 @@ const fs = require('fs');
 // Global references
 let mainWindow = null;
 let serverProcess = null;
-let serverPort = Number(process.env.PORT) || 3000;
+const DEFAULT_DEV_PORT = 3104;
+let serverPort = !app.isPackaged ? (Number(process.env.PORT) || DEFAULT_DEV_PORT) : 0;
 let serverLogs = [];
 const MAX_LOG_LINES = 50;
 
@@ -64,7 +65,38 @@ async function findAvailablePort(startPort) {
 }
 
 /**
- * Query /api/health to verify if server is alive and responding
+ * Allocate a dynamic free localhost port from the operating system
+ */
+function findFreeLocalhostPort() {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once('error', () => {
+      // Fallback: search in dynamic private port range
+      const randomStart = 40000 + Math.floor(Math.random() * 15000);
+      findAvailablePort(randomStart).then(resolve);
+    });
+    srv.listen(0, '127.0.0.1', () => {
+      const address = srv.address();
+      const port = address && typeof address === 'object' ? address.port : 0;
+      srv.close(() => {
+        if (port > 0) {
+          resolve(port);
+        } else {
+          const randomStart = 40000 + Math.floor(Math.random() * 15000);
+          findAvailablePort(randomStart).then(resolve);
+        }
+      });
+    });
+  });
+}
+
+/**
+ * Query /api/health to verify if server is alive, responding, and proves official app identity.
+ * ALCO APP STANDARD v2.4 Section 5A:
+ * "health check HTTP 200 saja TIDAK cukup; health response harus membuktikan identitas
+ * aplikasi yang benar, misalnya app: 'alco-auto-motion'; jika response berasal dari
+ * aplikasi lain, jangan reuse server tersebut."
  */
 function checkServerHealth(port, timeoutMs = 1500) {
   return new Promise((resolve) => {
@@ -76,11 +108,32 @@ function checkServerHealth(port, timeoutMs = 1500) {
         timeout: timeoutMs,
       },
       (res) => {
-        if (res.statusCode >= 200 && res.statusCode < 400) {
-          resolve(true);
-        } else {
-          resolve(false);
+        if (res.statusCode < 200 || res.statusCode >= 400) {
+          return resolve(false);
         }
+
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          try {
+            const data = JSON.parse(body);
+            // Verify app identity matches ALCO Auto Motion
+            const isIdentityMatch =
+              data &&
+              data.status === 'ok' &&
+              (data.app === 'alco-auto-motion' ||
+                data.appId === 'alco-auto-motion' ||
+                data.app === 'com.alco.automotion' ||
+                data.appId === 'com.alco.automotion');
+
+            resolve(Boolean(isIdentityMatch));
+          } catch (_) {
+            resolve(false);
+          }
+        });
       }
     );
 
@@ -153,18 +206,25 @@ function resolveServerScript() {
  * Start the local Express server child process
  */
 async function startLocalServer() {
-  // If a server is already running and healthy on target port (e.g. dev server), reuse it
-  const alreadyHealthy = await checkServerHealth(serverPort);
-  if (alreadyHealthy) {
-    console.log(`[Electron] Reusing existing healthy server on 127.0.0.1:${serverPort}`);
-    return true;
-  }
-
-  // Find an available port if default port is in use by another app
-  const portInUse = await checkPortInUse(serverPort);
-  if (portInUse) {
-    serverPort = await findAvailablePort(serverPort + 1);
-    console.log(`[Electron] Port 3000 busy; switching to port ${serverPort}`);
+  if (!app.isPackaged) {
+    // Development mode: connect to existing dev server on fixed port 3104
+    serverPort = Number(process.env.PORT) || DEFAULT_DEV_PORT;
+    const alreadyHealthy = await checkServerHealth(serverPort);
+    if (alreadyHealthy) {
+      console.log(`[Electron] Connected to existing development server on 127.0.0.1:${serverPort}`);
+      return true;
+    }
+  } else {
+    // Production mode: allocate a dynamic free localhost port
+    // Never use fixed port 3000 and never blindly reuse unknown servers
+    if (process.env.PORT && !isNaN(Number(process.env.PORT)) && Number(process.env.PORT) > 0) {
+      const explicitPort = Number(process.env.PORT);
+      const inUse = await checkPortInUse(explicitPort);
+      serverPort = inUse ? await findFreeLocalhostPort() : explicitPort;
+    } else {
+      serverPort = await findFreeLocalhostPort();
+    }
+    console.log(`[Electron] Production dynamic port allocated: ${serverPort}`);
   }
 
   const serverScript = resolveServerScript();
@@ -191,7 +251,7 @@ async function startLocalServer() {
   console.log(`[Electron] Spawning server process: ${serverScript} on port ${serverPort}`);
 
   try {
-    serverProcess = child_process.fork(serverScript, [], {
+    serverProcess = child_process.fork(serverScript, ['--port', String(serverPort)], {
       env,
       stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
       cwd: app.isPackaged ? process.resourcesPath : path.join(__dirname, '..'),

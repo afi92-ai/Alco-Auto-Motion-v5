@@ -36,7 +36,25 @@ const execFileAsync = promisify(execFile);
 dotenv.config();
 
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+
+const DEFAULT_DEV_PORT = 3104;
+
+function resolveServerPort(): number {
+  const portArgIndex = process.argv.indexOf('--port');
+  if (portArgIndex !== -1 && process.argv[portArgIndex + 1]) {
+    const parsed = Number(process.argv[portArgIndex + 1]);
+    if (!isNaN(parsed) && parsed >= 0) return parsed;
+  }
+  if (process.env.PORT) {
+    const parsed = Number(process.env.PORT);
+    if (!isNaN(parsed) && parsed >= 0) return parsed;
+  }
+  // In development: default to fixed 3104.
+  // In production without explicit port: bind to 0 (dynamic OS-allocated free port).
+  return process.env.NODE_ENV === 'production' ? 0 : DEFAULT_DEV_PORT;
+}
+
+const PORT = resolveServerPort();
 const HOST = process.env.HOST || '0.0.0.0';
 
 // Temporary upload directory for direct streaming multipart form video uploads
@@ -304,13 +322,20 @@ async function callGeminiWithFallback(
   throw lastError || new Error('All Gemini models exhausted');
 }
 
-// Health check
+// Health check with official app identity (ALCO APP STANDARD v2.4 Section 5A)
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    app: ALCO_APP_ID,
+    appId: ALCO_APP_ID,
+    name: ALCO_APP_NAME,
+    version: ALCO_APP_VERSION,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // ==========================================
-// ALCO APP STANDARD v2.2 - Official Ecosystem Endpoints
+// ALCO APP STANDARD v2.4 - Official Ecosystem Endpoints
 // ==========================================
 
 // 1. ALCO Hub Application Discovery & Status (Section 6)
@@ -1720,8 +1745,10 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, HOST, () => {
-    console.log(`Alco Auto Motion server running at http://${HOST}:${PORT}`);
+  const server = app.listen(PORT, HOST, () => {
+    const address = server.address();
+    const actualPort = address && typeof address === 'object' ? address.port : PORT;
+    console.log(`Alco Auto Motion server running at http://${HOST}:${actualPort}`);
   });
 }
 
