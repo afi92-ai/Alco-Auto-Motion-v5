@@ -8,7 +8,7 @@ module.exports = {
   copyright: 'Copyright © 2026 Aladzan Corpora Ecosystem',
   directories: {
     output: 'dist-electron',
-    buildResources: 'build',
+    buildResources: 'public',
   },
   files: [
     'dist/**/*',
@@ -29,6 +29,7 @@ module.exports = {
     'dist/**/*',
   ],
   win: {
+    icon: 'public/icon.ico',
     target: [
       {
         target: 'nsis',
@@ -44,5 +45,7 @@ module.exports = {
     createDesktopShortcut: true,
     createStartMenuShortcut: true,
     shortcutName: 'ALCO Auto Motion',
+    installerIcon: 'public/icon.ico',
+    uninstallerIcon: 'public/icon.ico',
   },
 };

@@ -1,17 +1,18 @@
 /**
- * ALCO APP STANDARD v2.4 - License System Implementation
- * Master Protocol for Aladzan Corpora Ecosystem
+ * ALCO LICENSE STANDARD v1.0 & ALCO APP STANDARD v2.6 - License System Implementation
+ * Master Protocol for Aladzan Corpora Ecosystem (Source of Truth: ALCO License Generator)
  *
  * Implements:
- * - Section 10: Request Code v2 (ALCO-REQ-v2.<BASE64URL>.<CRC16>)
- * - Section 11: Fail-Closed Request Code Validation
- * - Section 12: License Payload v1.0 Schema Validation
- * - Section 13: Deterministic/Canonical JSON Representation
- * - Section 14: Ed25519 Signature Verification with Authority Public Key
- * - Section 15: Local Fail-Closed Verification
- * - Section 16 & 17: App ID & Hardware Device ID Binding
- * - Section 19 & 20: Persistent User Data Storage Across Updates
- * - Section 23: Diagnostic Logging without Secrets Leak
+ * - Section 3: Official Authority Public Key Hard Contract (Ed25519: 7a8e99b9ba45bc9f8847bc9fc4952a87b7fa22a3b0c09a5b22ed939de0ed5162)
+ * - Section 4: Request Code Protocol v2 (ALCO-REQ-v2.<BASE64URL_PAYLOAD>.<CHECKSUM>)
+ * - Section 4.2: Payload Serialization: Payload Object → JSON.stringify → UTF-8 → Base64URL
+ * - Section 4.3: Checksum Contract: Calculated ONLY from Base64URL payload string
+ * - Section 4.4: Official Checksum Algorithm: Reflected CRC with polynomial 0xA001 (initial 0xFFFF)
+ * - Section 5: Request Code Compatibility Test
+ * - Section 6: Strict License Code Wire Format (ALCO-LIC-v1.<BASE64URL_CANONICAL_PAYLOAD>.<SIGNATURE_HEX>)
+ * - Section 7: Local License Verification (Fail-Closed)
+ * - Section 8: License Activation UX Flow & Startup License Gate
+ * - Section 9: License Persistence Across Updates
  */
 
 import crypto from 'crypto';
@@ -22,6 +23,9 @@ import {
   ALCO_APP_ID,
   ALCO_APP_ALIASES,
   ALCO_AUTHORITY_PUBLIC_KEY,
+  ALCO_OFFICIAL_AUTHORITY_PUBLIC_KEY_HEX,
+} from '../config/alcoAppConfig.ts';
+import type {
   AlcoLicensePayloadV1,
   AlcoRequestCodeV2Payload,
   AlcoLicenseStatus,
@@ -31,24 +35,28 @@ import {
 import { getAlcoDeviceId, isValidAlcoDeviceId } from './alcoDevice.ts';
 
 /**
- * Standard CRC16-CCITT implementation (Polynomial 0x1021, Initial 0xFFFF)
- * Section 10: Used exclusively for copy/paste transmission corruption detection.
+ * ALCO LICENSE STANDARD v1.0 - Section 4.4: Official Checksum Algorithm
+ * Standard Reflected CRC with polynomial 0xA001, initial value 0xFFFF.
+ * Matches `calculateChecksum()` in official ALCO License Generator request-code.ts.
+ * Output: Exactly 4 uppercase hexadecimal characters.
  */
-export function crc16Ccitt(str: string): string {
+export function calculateChecksum(input: string): string {
   let crc = 0xffff;
-  for (let i = 0; i < str.length; i++) {
-    const byte = str.charCodeAt(i) & 0xff;
-    crc ^= byte << 8;
+  for (let i = 0; i < input.length; i++) {
+    crc ^= input.charCodeAt(i) & 0xff;
     for (let j = 0; j < 8; j++) {
-      if ((crc & 0x8000) !== 0) {
-        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      if ((crc & 1) !== 0) {
+        crc = (crc >>> 1) ^ 0xa001;
       } else {
-        crc = (crc << 1) & 0xffff;
+        crc = crc >>> 1;
       }
     }
   }
-  return crc.toString(16).toUpperCase().padStart(4, '0');
+  return (crc & 0xffff).toString(16).toUpperCase().padStart(4, '0');
 }
+
+/** Backward compatibility alias */
+export const crc16Ccitt = calculateChecksum;
 
 /**
  * Deterministic / Canonical JSON representation (Section 13)
@@ -74,8 +82,10 @@ export function canonicalizeJson(obj: unknown): string {
 }
 
 /**
- * Generate official Request Code v2 (Section 10)
- * Format: ALCO-REQ-v2.<BASE64URL_PAYLOAD>.<CRC16>
+ * Generate official Request Code v2 (ALCO LICENSE STANDARD v1.0 Section 4)
+ * Format: ALCO-REQ-v2.<BASE64URL_PAYLOAD>.<CHECKSUM>
+ * Serialization: Payload Object → JSON.stringify → UTF-8 → Base64URL tanpa padding
+ * Checksum: calculated ONLY from Base64URL payload using reflected CRC polynomial 0xA001
  */
 export function generateRequestCodeV2(params: {
   name: string;
@@ -96,16 +106,19 @@ export function generateRequestCodeV2(params: {
     ...(params.notes ? { notes: params.notes.trim() } : {}),
   };
 
-  const canonical = canonicalizeJson(payload);
-  const base64UrlPayload = Buffer.from(canonical, 'utf-8').toString('base64url');
-  const crc = crc16Ccitt(base64UrlPayload);
+  // Section 4.2: JSON.stringify → UTF-8 → Base64URL without padding
+  const rawJson = JSON.stringify(payload);
+  const base64UrlPayload = Buffer.from(rawJson, 'utf-8').toString('base64url');
+  // Section 4.3 & 4.4: Checksum from Base64URL string
+  const checksum = calculateChecksum(base64UrlPayload);
 
-  const requestCode = `ALCO-REQ-v2.${base64UrlPayload}.${crc}`;
+  // Section 4.5: ALCO-REQ-v2.<BASE64URL_PAYLOAD>.<CHECKSUM>
+  const requestCode = `ALCO-REQ-v2.${base64UrlPayload}.${checksum}`;
   return { requestCode, payload };
 }
 
 /**
- * Fail-closed decoder & validator for Request Code v2 (Section 11)
+ * Fail-closed decoder & validator for Request Code v2 (ALCO LICENSE STANDARD v1.0 Section 4 & 5)
  */
 export function parseAndValidateRequestCodeV2(code: string): {
   valid: boolean;
@@ -118,15 +131,15 @@ export function parseAndValidateRequestCodeV2(code: string): {
 
   const parts = code.trim().split('.');
   if (parts.length !== 3 || parts[0] !== 'ALCO-REQ-v2') {
-    return { valid: false, error: 'Malformed Request Code format (must be ALCO-REQ-v2.<PAYLOAD>.<CRC16>)' };
+    return { valid: false, error: 'Malformed Request Code format (must be ALCO-REQ-v2.<PAYLOAD>.<CHECKSUM>)' };
   }
 
-  const [, base64Payload, crcReceived] = parts;
+  const [, base64Payload, checksumReceived] = parts;
 
-  // CRC16 Check (Section 10 & 11)
-  const expectedCrc = crc16Ccitt(base64Payload);
-  if (crcReceived.toUpperCase() !== expectedCrc.toUpperCase()) {
-    return { valid: false, error: 'Request Code CRC16 checksum mismatch (corrupted data)' };
+  // Checksum Check (Section 4.3 & 4.4)
+  const expectedChecksum = calculateChecksum(base64Payload);
+  if (checksumReceived.toUpperCase() !== expectedChecksum.toUpperCase()) {
+    return { valid: false, error: `Request Code checksum mismatch (received: ${checksumReceived}, expected: ${expectedChecksum})` };
   }
 
   try {
@@ -155,54 +168,102 @@ export function parseAndValidateRequestCodeV2(code: string): {
 
 /**
  * Load Ed25519 Public Key Object from SPKI PEM, Base64 raw or Hex
+ * Section 14B Hard Contract: Key material must be identical to Official Authority Public Key
  */
 function getAuthorityKeyObject(): crypto.KeyObject {
   const keyStr = ALCO_AUTHORITY_PUBLIC_KEY.trim();
 
+  let keyObj: crypto.KeyObject;
+
   // If PEM format
   if (keyStr.includes('-----BEGIN PUBLIC KEY-----')) {
-    return crypto.createPublicKey(keyStr);
-  }
-
-  // If 32-byte raw key in base64 or hex
-  let rawBytes: Buffer;
-  if (/^[0-9a-fA-F]{64}$/.test(keyStr)) {
-    rawBytes = Buffer.from(keyStr, 'hex');
+    keyObj = crypto.createPublicKey(keyStr);
   } else {
-    rawBytes = Buffer.from(keyStr, 'base64');
-  }
-
-  if (rawBytes.length === 32) {
-    // Prefix with standard ASN.1 / DER header for Ed25519 SPKI (12 bytes)
-    const derHeader = Buffer.from('302a300506032b6570032100', 'hex');
-    const fullDer = Buffer.concat([derHeader, rawBytes]);
-    return crypto.createPublicKey({ key: fullDer, format: 'der', type: 'spki' });
-  }
-
-  throw new Error('Unrecognized Authority Public Key format');
-}
-
-/**
- * Verify Ed25519 Digital Signature on Canonical License Payload (Section 14 & 15)
- */
-function verifyEd25519Signature(canonicalData: string, signatureBase64Url: string): boolean {
-  try {
-    const keyObject = getAuthorityKeyObject();
-    const signatureBytes = Buffer.from(signatureBase64Url, 'base64url');
-    if (signatureBytes.length !== 64) {
-      return false;
+    // If 32-byte raw key in base64 or hex
+    let rawBytes: Buffer;
+    if (/^[0-9a-fA-F]{64}$/.test(keyStr)) {
+      rawBytes = Buffer.from(keyStr, 'hex');
+    } else {
+      rawBytes = Buffer.from(keyStr, 'base64');
     }
+
+    if (rawBytes.length === 32) {
+      // Prefix with standard ASN.1 / DER header for Ed25519 SPKI (12 bytes)
+      const derHeader = Buffer.from('302a300506032b6570032100', 'hex');
+      const fullDer = Buffer.concat([derHeader, rawBytes]);
+      keyObj = crypto.createPublicKey({ key: fullDer, format: 'der', type: 'spki' });
+    } else {
+      throw new Error('Unrecognized Authority Public Key format');
+    }
+  }
+
+  // Section 14B: Release Gate - Key Material Consistency Check
+  const jwk = keyObj.export({ format: 'jwk' });
+  const rawHex = Buffer.from(jwk.x || '', 'base64url').toString('hex').toLowerCase();
+  if (rawHex !== ALCO_OFFICIAL_AUTHORITY_PUBLIC_KEY_HEX.toLowerCase()) {
+    throw new Error(
+      `ALCO Authority Public Key violation (Section 14B): embedded key ${rawHex} does not match official ALCO authority key ${ALCO_OFFICIAL_AUTHORITY_PUBLIC_KEY_HEX}`
+    );
+  }
+
+  return keyObj;
+}
+
+/**
+ * Verify Ed25519 Digital Signature on Canonical License Payload (Section 14, 14A & 14B)
+ * Wire Format Contract (Standard v2.6 Section 14A):
+ * - algorithm: Ed25519
+ * - signature: 64 bytes
+ * - wire representation: HEX
+ * - length: exactly 128 hexadecimal characters
+ * - mandatory: reject signature with encoding or length that does not match exactly
+ */
+export function verifyEd25519Signature(
+  canonicalData: string,
+  signatureHex: string
+): { valid: boolean; error?: string } {
+  try {
+    if (!signatureHex || typeof signatureHex !== 'string') {
+      return { valid: false, error: 'Signature is missing or empty' };
+    }
+
+    const cleanHex = signatureHex.trim();
+
+    // Section 14A: Wire representation MUST be HEX, exactly 128 hexadecimal characters
+    if (!/^[0-9a-fA-F]{128}$/.test(cleanHex)) {
+      return {
+        valid: false,
+        error: `Invalid signature wire format: ALCO License Standard v2.6 Section 14A requires exactly 128 hex characters (received ${cleanHex.length} chars)`,
+      };
+    }
+
+    const keyObject = getAuthorityKeyObject();
+    const signatureBytes = Buffer.from(cleanHex, 'hex');
+    if (signatureBytes.length !== 64) {
+      return { valid: false, error: 'Invalid signature length: expected 64 bytes' };
+    }
+
     const dataBytes = Buffer.from(canonicalData, 'utf-8');
-    return crypto.verify(null, dataBytes, keyObject, signatureBytes);
-  } catch (e) {
+    const isSigValid = crypto.verify(null, dataBytes, keyObject, signatureBytes);
+
+    if (!isSigValid) {
+      return {
+        valid: false,
+        error: 'Digital signature invalid: License Code was not signed by official ALCO Authority Private Key',
+      };
+    }
+
+    return { valid: true };
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
     console.error('[ALCO License] Signature verification failure:', e);
-    return false;
+    return { valid: false, error: `Signature verification failed: ${msg}` };
   }
 }
 
 /**
- * Official ALCO License Code Local Verification (Section 15)
- * Format: ALCO-LIC-v1.<BASE64URL_PAYLOAD>.<BASE64URL_SIGNATURE>
+ * Official ALCO License Code Local Verification (Section 14A & 15)
+ * Wire Format: ALCO-LIC-v1.<BASE64URL_CANONICAL_PAYLOAD>.<SIGNATURE_HEX>
  * Fail-Closed: any discrepancy or validation failure rejects the license.
  */
 export function verifyLicenseCode(
@@ -215,10 +276,13 @@ export function verifyLicenseCode(
 
   const parts = licenseCode.trim().split('.');
   if (parts.length !== 3 || parts[0] !== 'ALCO-LIC-v1') {
-    return { valid: false, error: 'Invalid License Code format (must be ALCO-LIC-v1.<PAYLOAD>.<SIGNATURE>)' };
+    return {
+      valid: false,
+      error: 'Invalid License Code format (must be ALCO-LIC-v1.<BASE64URL_PAYLOAD>.<SIGNATURE_HEX>)',
+    };
   }
 
-  const [, base64Payload, signatureBase64Url] = parts;
+  const [, base64Payload, signatureHex] = parts;
 
   let payload: AlcoLicensePayloadV1;
   try {
@@ -282,14 +346,14 @@ export function verifyLicenseCode(
     }
   }
 
-  // 5. Verify Ed25519 Signature against Authority Public Key (Section 14 & 15)
+  // 5. Verify Ed25519 Signature against Authority Public Key (Section 14, 14A & 15)
   const canonicalString = canonicalizeJson(payload);
-  const signatureOk = verifyEd25519Signature(canonicalString, signatureBase64Url);
+  const sigResult = verifyEd25519Signature(canonicalString, signatureHex);
 
-  if (!signatureOk) {
+  if (!sigResult.valid) {
     return {
       valid: false,
-      error: 'Digital signature invalid: License Code was not signed by official ALCO Authority Private Key',
+      error: sigResult.error || 'Digital signature invalid: License Code was not signed by official ALCO Authority Private Key',
     };
   }
 

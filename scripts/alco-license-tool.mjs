@@ -1,7 +1,11 @@
 #!/usr/bin/env node
 /**
  * ALCO Ecosystem - Authority License Generator & Inspection Tool
- * Standard v2.2 Compliance Tool for Owner / Release Engineering
+ * Standard v2.6 Compliance Tool for Owner / Release Engineering
+ *
+ * Implements:
+ * - Section 14A: 128 HEX chars wire signature format
+ * - Section 14B: Official ALCO Authority Public Key (7a8e99b9ba45bc9f8847bc9fc4952a87b7fa22a3b0c09a5b22ed939de0ed5162)
  *
  * NOTE: This tool is intended for Owner use to generate signed licenses
  * and is NOT included in client package distributions.
@@ -16,21 +20,27 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-function crc16Ccitt(str) {
+/**
+ * ALCO LICENSE STANDARD v1.0 - Section 4.4: Official Checksum Algorithm
+ * Standard Reflected CRC with polynomial 0xA001, initial value 0xFFFF.
+ * Matches `calculateChecksum()` in official ALCO License Generator request-code.ts.
+ */
+function calculateChecksum(input) {
   let crc = 0xffff;
-  for (let i = 0; i < str.length; i++) {
-    const byte = str.charCodeAt(i) & 0xff;
-    crc ^= byte << 8;
+  for (let i = 0; i < input.length; i++) {
+    crc ^= input.charCodeAt(i) & 0xff;
     for (let j = 0; j < 8; j++) {
-      if ((crc & 0x8000) !== 0) {
-        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      if ((crc & 1) !== 0) {
+        crc = (crc >>> 1) ^ 0xa001;
       } else {
-        crc = (crc << 1) & 0xffff;
+        crc = crc >>> 1;
       }
     }
   }
-  return crc.toString(16).toUpperCase().padStart(4, '0');
+  return (crc & 0xffff).toString(16).toUpperCase().padStart(4, '0');
 }
+
+const crc16Ccitt = calculateChecksum;
 
 function canonicalizeJson(obj) {
   if (obj === null || typeof obj !== 'object') {
@@ -75,10 +85,12 @@ if (command === 'inspect') {
   } else if (code.startsWith('ALCO-LIC-v1.')) {
     const parts = code.split('.');
     const b64 = parts[1];
-    const sig = parts[2];
+    const sigHex = parts[2];
     const payload = JSON.parse(Buffer.from(b64, 'base64url').toString('utf-8'));
+    const isHex128 = /^[0-9a-fA-F]{128}$/.test(sigHex);
     console.log('\n=== ALCO LICENSE CODE v1.0 ===');
-    console.log('Signature length:', Buffer.from(sig, 'base64url').length, 'bytes');
+    console.log('Signature Wire Format (v2.6 Sec 14A):', isHex128 ? 'VALID 128 HEX CHARS ✅' : 'INVALID WIRE FORMAT ❌');
+    console.log('Signature length:', sigHex.length, 'chars (raw bytes:', isHex128 ? 64 : 'invalid', ')');
     console.log('Payload:', JSON.stringify(payload, null, 2));
   } else {
     console.error('Unrecognized ALCO code format.');
@@ -137,26 +149,28 @@ if (command === 'sign') {
     expiresAt: licenseType === 'lifetime' ? null : new Date(Date.now() + 365 * 86400000).toISOString(),
     metadata: {
       ecosystem: 'ALCO',
-      generatedBy: 'ALCO License Authority Tool v2.4',
+      generatedBy: 'ALCO License Authority Tool v2.6',
     },
   };
 
   const canonical = canonicalizeJson(licensePayload);
   const sig = crypto.sign(null, Buffer.from(canonical, 'utf-8'), privKeyObj);
   const b64Payload = Buffer.from(canonical, 'utf-8').toString('base64url');
-  const b64Sig = sig.toString('base64url');
+  // Section 14A: Wire representation MUST be HEX, exactly 128 hexadecimal characters (64 bytes)
+  const hexSig = sig.toString('hex');
 
-  const licenseCode = `ALCO-LIC-v1.${b64Payload}.${b64Sig}`;
+  const licenseCode = `ALCO-LIC-v1.${b64Payload}.${hexSig}`;
   console.log('\n=== ALCO SIGNED LICENSE CODE ===');
   console.log(licenseCode);
   console.log('\nPlan:', plan);
   console.log('Type:', licenseType);
   console.log('Device ID:', deviceId);
   console.log('Customer:', licensePayload.customerName);
+  console.log('Signature Wire Format: EXACTLY 128 HEX CHARS (v2.6 Sec 14A)');
   process.exit(0);
 }
 
-console.log('ALCO License Tool v2.4');
+console.log('ALCO License Tool v2.6');
 console.log('Commands:');
 console.log('  node scripts/alco-license-tool.mjs keygen');
 console.log('  node scripts/alco-license-tool.mjs inspect <code-string>');
