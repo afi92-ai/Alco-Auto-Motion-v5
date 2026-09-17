@@ -468,11 +468,147 @@ export interface VisualEvidenceDirective {
   reason: string;
 }
 
+export type AiVisualNeed = 'NONE' | 'TEXT_EMPHASIS' | 'STRUCTURED_VISUAL' | 'AUTHENTIC_EVIDENCE' | 'CTA_FOCUS';
+export type AiEvidenceNeed = 'NONE' | 'AUTHENTIC_SCREENSHOT' | 'AUTHENTIC_METRIC' | 'PRODUCT_DEMO' | 'USER_ASSET' | 'TRANSCRIPT_ONLY';
+export type AiTreatmentFamilySuggestion =
+  | 'TALKING_HEAD'
+  | 'KINETIC_TYPOGRAPHY'
+  | 'METRIC'
+  | 'DIAGRAM'
+  | 'SCREENSHOT'
+  | 'PRODUCT'
+  | 'CTA'
+  | 'NONE';
+export type AiMotionIntent = 'STATIC' | 'SUBTLE_PUSH' | 'PUNCH' | 'PAN' | 'REVEAL' | 'HOLD';
+export type AiPacingIntent = 'CALM' | 'BALANCED' | 'FAST' | 'HOLD_FOR_READABILITY';
+export type AiTalkingHeadPriority = 'LOW' | 'MEDIUM' | 'HIGH';
+export type AiCoexistenceGuidance =
+  | 'AVOID_COMPETING_TEXT'
+  | 'PRESERVE_TALKING_HEAD'
+  | 'EVIDENCE_SHOULD_DOMINATE'
+  | 'KEEP_VISUALLY_CLEAN'
+  | 'CAPTION_ONLY_SUPPORT';
+export type AiDecisionSurvivalStatus = 'PRESERVED' | 'MODIFIED_BY_GUARDRAIL' | 'REJECTED' | 'FALLBACK';
+
+export interface AiCreativeIntent {
+  focalMessage?: string;
+  visualNeed?: AiVisualNeed;
+  visualPurpose?: VisualPurpose;
+  restraintRecommended?: boolean;
+  evidenceNeed?: AiEvidenceNeed;
+  treatmentFamilySuggestion?: AiTreatmentFamilySuggestion;
+  motionIntent?: AiMotionIntent;
+  sfxIntent?: SFXIntent | 'none';
+  editingIntensityIntent?: EditingIntensity;
+  pacingIntent?: AiPacingIntent;
+  talkingHeadPriority?: AiTalkingHeadPriority;
+  coexistenceGuidance?: AiCoexistenceGuidance[];
+  confidence?: number;
+  rationale?: string;
+}
+
+export interface AiDecisionSurvivalTrace {
+  visualTreatment?: {
+    status: AiDecisionSurvivalStatus;
+    proposed?: string;
+    final?: string;
+    reason: string;
+  };
+  motion?: {
+    status: AiDecisionSurvivalStatus;
+    proposed?: string;
+    final?: string;
+    reason: string;
+  };
+  sfx?: {
+    status: AiDecisionSurvivalStatus;
+    proposed?: string;
+    final?: string;
+    reason: string;
+  };
+}
+
+export interface FinalSceneRenderContract {
+  contractVersion: 'final-scene-render-contract/v1';
+  source: 'approved_scene_plan' | 'legacy_fallback';
+  sceneId: number;
+  sceneIndex?: number;
+  timing: {
+    start: number;
+    end: number;
+    speechStart?: number;
+    speechEnd?: number;
+    speechDuration?: number;
+  };
+  visualDecision?: VisualDecision;
+  visualTreatment?: {
+    plan?: VisualTreatmentPlan;
+    render: boolean;
+    startAfterSec: number;
+    placement?: VisualTreatmentPlan['placement'];
+    reason: string;
+  };
+  motion: {
+    preset: MotionPreset;
+    scale: number;
+  };
+  internalVisualLayer?: {
+    brollFormat?: BrollFormat;
+    render: boolean;
+    reason: string;
+  };
+  evidence?: {
+    visualEvidence?: VisualEvidenceCard | null;
+    visualIntent?: VisualIntent;
+    broll?: BRollItem | null;
+  };
+  headline?: {
+    render: boolean;
+    text?: string;
+    style?: HookTextStyle;
+    layout?: HookTextLayout;
+  };
+  captions?: {
+    caption: string;
+    captionStyle: CaptionPreset;
+    captionGrammar: CaptionGrammarType;
+    captionMode: CaptionMode;
+    displayMode?: CaptionDisplayMode;
+    highlightWords: string[];
+    wordTimings?: WordTiming[];
+  };
+  sfx?: {
+    approved: boolean;
+    name: SoundEffectType;
+    intent?: string;
+    purpose?: SFXPurpose;
+    startOffsetSec: number;
+    absoluteTimeSec: number;
+    intensity?: number;
+    reason?: string;
+    layers?: Array<{ purpose: SFXPurpose; name: SoundEffectType; offsetMs: number; intensity: number }>;
+    layered?: boolean;
+    layeredPattern?: string;
+  };
+  restraint?: {
+    recommended: boolean;
+    talkingHeadPriority?: AiTalkingHeadPriority;
+    reason?: string;
+  };
+  aiDecisionSurvival?: AiDecisionSurvivalTrace;
+  renderSafety?: {
+    status: 'UNMODIFIED' | 'MODIFIED_FOR_RENDER_SAFETY' | 'REJECTED_FOR_RENDER_SAFETY';
+    reasons: string[];
+  };
+}
+
 export interface SceneEditPlan {
   id: number;
   start: number;
   end: number;
   role: ContentRole;
+  aiCreativeIntent?: AiCreativeIntent;
+  aiDecisionSurvival?: AiDecisionSurvivalTrace;
   adRole?: AdRole;
   brollNeedScore?: number;
   brollNeedReasons?: string[];
@@ -554,6 +690,7 @@ export interface SceneEditPlan {
   visual_evidence_resolution?: VisualEvidenceResolution;
   // Visual Treatment Router & Library
   visual_treatment?: VisualTreatmentPlan;
+  finalRenderContract?: FinalSceneRenderContract;
 }
 
 export interface StylePresetProfile {
@@ -628,6 +765,7 @@ export interface AlcoEditingProject {
   transcript: TranscriptSegment[];
   analysis: ContentAnalysisItem[];
   scenes: SceneEditPlan[];
+  finalRenderContracts?: FinalSceneRenderContract[];
   user_proof_assets?: UserProofAsset[];
   pacing_profile?: PacingProfile;
   creative_audit?: CreativeAuditResult;
@@ -1183,6 +1321,68 @@ export interface RenderParityDiagnostics {
   sfxCandidateCount?: number;
   sfxApprovedCount?: number;
   sfxVoiceBalanceReason?: string;
+  finalRenderContractTrace?: {
+    totalSceneCount: number;
+    scenesWithContract: number;
+    scenesWithoutContract: number;
+    normalContractPathCount: number;
+    legacyFallbackPathCount: number;
+    legacyFallbackSceneIds: Array<number | string>;
+    contractVersion?: string;
+    legacyFallbackWarnings?: string[];
+    sceneTrace: Array<{
+      sceneIndex: number;
+      sceneId: number | string;
+      contractPresent: boolean;
+      renderPath: 'CONTRACT' | 'LEGACY_FALLBACK';
+      aiCreativeIntentPresent: boolean;
+      aiDecisionSurvival: {
+        visual?: string;
+        motion?: string;
+        sfx?: string;
+      };
+      finalVisualDecision?: string;
+      finalVisualTreatment?: string;
+      treatmentRendered: boolean;
+      finalMotion?: string;
+      restraintRecommended: boolean;
+      talkingHeadPriority?: string;
+      approvedSfx?: string;
+      sfxTiming?: number;
+      sfxVolume?: number;
+      sfxReachedMp4Renderer: boolean;
+      sfxSynthesized: boolean;
+      sfxMixedByFfmpeg: boolean;
+      renderSafetyStatus?: string;
+      renderSafetyReasons: string[];
+    }>;
+  };
+  sfxSurvivalTrace?: {
+    aiSfxIntentCount: number;
+    approvedSfxContractCount: number;
+    sfxReceivedByMp4RendererCount: number;
+    sfxSynthesizedCount: number;
+    sfxMixedCount: number;
+    sfxRejectedByRenderSafetyCount: number;
+    status: 'NO_SFX_INTENTIONALLY' | 'SFX_SURVIVED' | 'SFX_LOST_DURING_RENDER';
+    failureSceneIds: Array<number | string>;
+    failureDetails: string[];
+  };
+  decisionContractParity?: {
+    status: 'PASS' | 'FAIL' | 'LEGACY_FALLBACK_PRESENT';
+    visualTreatmentContractMatch: boolean;
+    motionContractMatch: boolean;
+    sfxContractMatch: boolean;
+    restraintContractMatch: boolean;
+    reason: string;
+  };
+  renderSafetyTrace?: Array<{
+    sceneIndex: number;
+    sceneId: number | string;
+    originalApprovedDecision: string;
+    rendererResult: string;
+    technicalReason: string;
+  }>;
   creativeGrade?: 'S' | 'A+' | 'A' | 'B' | 'C';
   creativeGatePassed?: boolean;
   creativeScoreBreakdown?: {

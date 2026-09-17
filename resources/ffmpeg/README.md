@@ -3,14 +3,17 @@
 This directory contains native production FFmpeg binaries for standalone desktop distribution:
 
 - **Windows x64**:
-  - `resources/ffmpeg/ffmpeg.exe` (156.64 MB)
-  - `resources/ffmpeg/ffprobe.exe` (156.44 MB)
+  - `resources/ffmpeg/ffmpeg.exe` (98.09 MB)
+  - `resources/ffmpeg/ffprobe.exe` (97.90 MB)
   - `resources/ffmpeg/LICENSE.txt` (GNU GPL v3.0)
 
 ## Distribution Metadata
-- **Source**: BtbN FFmpeg-Builds (`ffmpeg-master-latest-win64-gpl`)
+- **Source**: Gyan.dev FFmpeg Builds (`ffmpeg-release-essentials.zip`)
+- **Version**: FFmpeg 9.0.1 essentials build
 - **Target Platform**: Windows x64 (PE32+ console executable)
 - **License**: GNU General Public License v3.0 (GPLv3)
+- **Source Code Reference**: https://github.com/FFmpeg/FFmpeg/commit/bf1b838f2a
+- **Selected Capability**: Includes `libx264`, `aac`, `ffmpeg`, and `ffprobe`, which are required by the native MP4 render path.
 
 ## Automatic Detection Architecture
 

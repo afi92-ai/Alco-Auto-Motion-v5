@@ -31,6 +31,7 @@ import { directVisualEvidence } from './visualEvidenceDirector';
 import { resolveVisualEvidence } from '../visualTreatments/resolver';
 import { routeVisualTreatment } from '../visualTreatments/router';
 import { TreatmentTemplateType, TreatmentFamily } from '../visualTreatments/types';
+import { attachFinalSceneRenderContract } from './renderContract';
 
 export * from './scoringEngine';
 export * from './captionEngine';
@@ -181,6 +182,7 @@ export function buildIntelligentEditPlan(
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const ana: any = analysis[i] || {};
+    const aiCreativeIntent = (ana?.aiCreativeIntent || ana?.ai_creative_intent) as SceneEditPlan['aiCreativeIntent'] | undefined;
     const segDur = Math.max(0.5, seg.end - seg.start);
 
     // Determine Role using 6-stage marketing framework
@@ -205,7 +207,7 @@ export function buildIntelligentEditPlan(
     previousFatigue = scores.visual_fatigue_risk;
 
     // 1.5 Visual Evidence Director (ALCO Auto Motion V5)
-    const visualEvidenceDirective = directVisualEvidence({
+    let visualEvidenceDirective = directVisualEvidence({
       transcript: seg.text,
       role,
       adRole: ((analysis[i] as any)?.ad_role as AdRole) || (role as unknown as AdRole),
@@ -214,6 +216,30 @@ export function buildIntelligentEditPlan(
       totalScenes: segments.length,
       contentType,
     });
+
+    if (aiCreativeIntent) {
+      const aiPreferredVisual =
+        aiCreativeIntent.evidenceNeed === 'AUTHENTIC_SCREENSHOT' ? 'SCREENSHOT' :
+        aiCreativeIntent.evidenceNeed === 'AUTHENTIC_METRIC' ? 'METRIC' :
+        aiCreativeIntent.evidenceNeed === 'PRODUCT_DEMO' ? 'UI_DEMO' :
+        aiCreativeIntent.treatmentFamilySuggestion === 'DIAGRAM' ? 'DIAGRAM' :
+        aiCreativeIntent.visualNeed === 'NONE' ? 'PERSON' :
+        visualEvidenceDirective.preferredVisual;
+
+      visualEvidenceDirective = {
+        ...visualEvidenceDirective,
+        visualPurpose: aiCreativeIntent.visualPurpose || visualEvidenceDirective.visualPurpose,
+        preferredVisual: aiPreferredVisual,
+        requiredEvidence:
+          aiCreativeIntent.evidenceNeed && aiCreativeIntent.evidenceNeed !== 'NONE'
+            ? aiCreativeIntent.evidenceNeed
+            : visualEvidenceDirective.requiredEvidence,
+        genericBrollAllowed: aiCreativeIntent.restraintRecommended ? false : visualEvidenceDirective.genericBrollAllowed,
+        emphasisTarget: aiCreativeIntent.focalMessage || visualEvidenceDirective.emphasisTarget,
+        confidence: Math.max(visualEvidenceDirective.confidence, aiCreativeIntent.confidence || 0),
+        reason: `AI Creative Intent proposal translated through Visual Evidence guardrails. ${aiCreativeIntent.rationale || visualEvidenceDirective.reason}`,
+      };
+    }
 
     // 1.6 Visual Evidence Resolver (ALCO Auto Motion V5)
     const visualEvidenceResolution = resolveVisualEvidence({
@@ -243,6 +269,7 @@ export function buildIntelligentEditPlan(
       totalScenes: segments.length,
       recentTreatments: recentTreatments.slice(-3),
       recentFamilies: recentFamilies.slice(-3),
+      aiCreativeIntent,
     });
 
     // Record to rolling visual treatment history
@@ -252,6 +279,10 @@ export function buildIntelligentEditPlan(
     // 2. Decide Context-Aware Motion & Camera Dynamics
     const nextRole = analysis[i + 1]?.content_role;
     const previousMotionScale = scenes[i - 1]?.motion_scale;
+    const hasStructuredVisualTreatment =
+      visualTreatmentPlan.family !== 'TALKING_HEAD' &&
+      visualTreatmentPlan.template !== 'TALKING_HEAD_FOCUS' &&
+      visualTreatmentPlan.template !== 'BROLL_CUTAWAY';
     const motionResult = decideSceneMotion(
       role,
       scores,
@@ -262,7 +293,9 @@ export function buildIntelligentEditPlan(
       nextRole,
       seg.text,
       undefined,
-      previousMotionScale
+      previousMotionScale,
+      hasStructuredVisualTreatment,
+      aiCreativeIntent
     );
     previousMotion = motionResult.motion;
 
@@ -352,6 +385,7 @@ export function buildIntelligentEditPlan(
       speech_end: seg.end,
       speech_duration: segDur,
       role,
+      aiCreativeIntent,
       motion: motionResult.motion,
       motion_scale: talkingHeadFraming.is_talking_head ? talkingHeadFraming.smart_reframe_scale : motionResult.motion_scale,
       caption: captionText,
@@ -382,6 +416,17 @@ export function buildIntelligentEditPlan(
     };
 
     const enrichedScene = enrichSceneWithDecisionEngine(rawScene, i, segments.length, !!(userAssets && userAssets.length > 0), scenes);
+    enrichedScene.aiDecisionSurvival = {
+      ...enrichedScene.aiDecisionSurvival,
+      visualTreatment: {
+        status: aiCreativeIntent?.treatmentFamilySuggestion
+          ? (visualTreatmentPlan.rationale.startsWith('AI Creative Intent accepted') ? 'PRESERVED' : 'MODIFIED_BY_GUARDRAIL')
+          : 'FALLBACK',
+        proposed: aiCreativeIntent?.treatmentFamilySuggestion,
+        final: visualTreatmentPlan.template,
+        reason: visualTreatmentPlan.rationale,
+      },
+    };
     scenes.push(enrichedScene);
   }
 
@@ -421,7 +466,12 @@ export function buildIntelligentEditPlan(
     project: partialProject,
     totalDuration: duration,
   });
-  partialProject.scenes = qualityGateResult.validatedScenes;
+  partialProject.scenes = qualityGateResult.validatedScenes.map((scene, idx) =>
+    attachFinalSceneRenderContract(scene, idx)
+  );
+  partialProject.finalRenderContracts = partialProject.scenes
+    .map((scene) => scene.finalRenderContract)
+    .filter(Boolean) as NonNullable<AlcoEditingProject['finalRenderContracts']>;
   partialProject.creative_quality_report = qualityGateResult.report;
 
   // 7. Final Creative Validation Layer (Prioritas 4 & Step 9.6.1)

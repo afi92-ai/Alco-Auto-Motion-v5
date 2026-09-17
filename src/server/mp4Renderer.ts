@@ -4,6 +4,7 @@ import os from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { AlcoEditingProject, SceneEditPlan, RenderFailedStage, RenderParityDiagnostics, SoundEffectType } from '../types';
+import type { VisualTreatmentPlan } from '../visualTreatments/types';
 import { enrichSceneWithDecisionEngine, selectSfxPurposeForScene, selectSfxNameForPurpose, getSfxDensityLimit, selectSfxForScene, selectBestSfxLayerForScene } from '../engine/decisionEngine';
 import { SFX_CONFIGS, INTERNAL_LAYER_CONFIGS, getLayerTiming, SHARED_MAPPING_VERSION } from '../utils/sharedMediaMapping';
 import { getPublicHeadline, formatPublicAssHeadline, resolveHookStyle, resolveHookLayout, sanitizeCaptionText, shouldRenderUpperHeadline, shouldRenderInternalLayer } from '../utils/headlineSanitizer';
@@ -30,6 +31,8 @@ import {
   isEvidenceHoldActive,
   getEvidenceHoldWindow,
 } from '../engine/editingRhythmRuntime';
+import { getVisualTreatmentCompositionDecision } from '../engine/sceneCompositionEngine';
+import { applyFinalSceneRenderContract, attachFinalSceneRenderContract, hasValidFinalSceneRenderContract } from '../engine/renderContract';
 
 const execFileAsync = promisify(execFile);
 
@@ -480,6 +483,115 @@ function formatPunchyUpperHookText(scene: SceneEditPlan, _sIdx?: number): string
   return formatPublicAssHeadline(scene);
 }
 
+function escapeAssText(value: unknown): string {
+  return String(value ?? '')
+    .replace(/[{}]/g, '')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function compactAssText(value: unknown, maxChars: number = 34): string {
+  const text = escapeAssText(value);
+  return text.length > maxChars ? `${text.slice(0, Math.max(0, maxChars - 1)).trim()}…` : text;
+}
+
+function joinAssParts(parts: Array<unknown>, separator: string = '  •  ', maxChars: number = 42): string {
+  return parts
+    .map((part) => compactAssText(part, maxChars))
+    .filter(Boolean)
+    .join(separator);
+}
+
+function isAssetBackedTreatment(plan: VisualTreatmentPlan): boolean {
+  const params: any = plan.params || {};
+  return ['SCREENSHOT_ZOOM', 'HIGHLIGHT_BOX', 'PRODUCT_CARD', 'BROLL_CUTAWAY'].includes(plan.template) && Boolean(params.assetUrl);
+}
+
+function getVisualTreatmentLayerStyle(plan: VisualTreatmentPlan): 'TypographyLayer' | 'MotionGraphicLayer' | 'DataCardLayer' {
+  if (['NUMBER_COUNTER', 'PERCENTAGE_GROWTH', 'SIMPLE_BAR_CHART'].includes(plan.template)) return 'DataCardLayer';
+  if (['PROCESS_STEPS', 'ARROW_FLOW', 'TIMELINE', 'ICON_NETWORK', 'BEFORE_AFTER'].includes(plan.template)) return 'MotionGraphicLayer';
+  return 'TypographyLayer';
+}
+
+function getVisualTreatmentCounterBucket(plan: VisualTreatmentPlan): 'typography' | 'motion_graphic' | 'data_card' {
+  if (['NUMBER_COUNTER', 'PERCENTAGE_GROWTH', 'SIMPLE_BAR_CHART'].includes(plan.template)) return 'data_card';
+  if (['PROCESS_STEPS', 'ARROW_FLOW', 'TIMELINE', 'ICON_NETWORK', 'BEFORE_AFTER'].includes(plan.template)) return 'motion_graphic';
+  return 'typography';
+}
+
+function buildVisualTreatmentAssText(plan: VisualTreatmentPlan): string | null {
+  const p: any = plan.params || {};
+
+  switch (plan.template) {
+    case 'KEYWORD_POP':
+      return `{\\b1}{\\c&H0000E5FF&}${compactAssText(p.mainWord, 24)}${p.supportingText ? `\\N{\\fs24\\c&H00FFFFFF&}${compactAssText(p.supportingText, 32)}` : ''}`;
+    case 'CLAIM_CARD':
+      return `{\\b1}{\\c&H00818CF8&}${compactAssText(p.verifiedBadge || p.title || 'INSIGHT', 28)}\\N{\\fs28\\c&H00FFFFFF&}${compactAssText(p.claim, 54)}`;
+    case 'NUMBER_COUNTER':
+      return `{\\b1}{\\c&H0034D399&}${compactAssText(p.badgeText || 'METRIC', 18)}\\N{\\fs38}${compactAssText(p.formattedTarget || p.toValue, 22)}\\N{\\fs24\\c&H00CBD5E1&}${compactAssText(p.label || p.emphasis, 40)}`;
+    case 'PERCENTAGE_GROWTH':
+      return `{\\b1}{\\c&H0038BDF8&}${compactAssText(p.primaryText || 'PERTUMBUHAN', 30)}\\N{\\fs36}${compactAssText(p.fromValue, 14)}  →  ${compactAssText(p.toValue, 14)}${p.growthMultiplier ? `\\N{\\fs24\\c&H0034D399&}${compactAssText(p.growthMultiplier, 18)}` : ''}`;
+    case 'SIMPLE_BAR_CHART':
+      return `{\\b1}{\\c&H0034D399&}${compactAssText(p.title || 'DATA', 28)}\\N{\\fs25\\c&H00FFFFFF&}${joinAssParts((p.bars || []).map((bar: any) => `${bar.label}: ${bar.displayValue}`), '  |  ', 20)}`;
+    case 'ANIMATED_LIST':
+      return `{\\b1}{\\c&H0000E5FF&}${compactAssText(p.headline || 'POIN UTAMA', 30)}\\N{\\fs24\\c&H00FFFFFF&}${joinAssParts((p.items || []).slice(0, 4).map((item: any, idx: number) => `${idx + 1}. ${item.text}`), '\\N', 42)}`;
+    case 'PROCESS_STEPS':
+      return `{\\b1}{\\c&H0038BDF8&}${compactAssText(p.title || 'PROSES', 28)}\\N{\\fs24\\c&H00FFFFFF&}${joinAssParts((p.steps || []).slice(0, 4).map((step: any) => `${step.stepNumber || ''} ${step.title}`), '  →  ', 24)}`;
+    case 'ARROW_FLOW':
+      return `{\\b1}{\\c&H0038BDF8&}${compactAssText(p.title || 'FLOW', 28)}\\N{\\fs25\\c&H00FFFFFF&}${joinAssParts((p.nodes || []).slice(0, 5).map((node: any) => node.label), '  →  ', 18)}`;
+    case 'TIMELINE':
+      return `{\\b1}{\\c&H0038BDF8&}${compactAssText(p.title || 'TIMELINE', 28)}\\N{\\fs23\\c&H00FFFFFF&}${joinAssParts((p.milestones || []).slice(0, 4).map((m: any) => `${m.timeLabel}: ${m.title}`), '\\N', 36)}`;
+    case 'ICON_NETWORK':
+      return `{\\b1}{\\c&H00818CF8&}${compactAssText(p.centerNode?.label || 'SISTEM', 24)}\\N{\\fs23\\c&H00FFFFFF&}${joinAssParts((p.orbitNodes || []).slice(0, 6).map((node: any) => node.label), '  •  ', 18)}`;
+    case 'BEFORE_AFTER':
+      return `{\\b1}{\\c&H00F87171&}${compactAssText(p.beforeLabel || 'DULU', 12)}: ${compactAssText(p.beforeText, 28)}\\N{\\c&H0034D399&}${compactAssText(p.afterLabel || 'SEKARANG', 14)}: ${compactAssText(p.afterText, 28)}${p.improvementMetric ? `\\N{\\fs24\\c&H0000E5FF&}${compactAssText(p.improvementMetric, 24)}` : ''}`;
+    case 'PRODUCT_CARD':
+      return p.assetUrl
+        ? null
+        : `{\\b1}{\\c&H0000E5FF&}${compactAssText(p.badge || 'OFFER', 18)}\\N{\\fs30\\c&H00FFFFFF&}${compactAssText(p.productName, 36)}\\N{\\fs23}${joinAssParts((p.features || []).slice(0, 3), '  •  ', 22)}`;
+    case 'CTA_ACTION':
+      return `{\\b1}{\\c&H0000E5FF&}${compactAssText(p.headline, 34)}\\N{\\fs30\\c&H00FFFFFF&}[ ${compactAssText(p.actionButtonText, 24)} ]${p.urgencyNote ? `\\N{\\fs22\\c&H00CBD5E1&}${compactAssText(p.urgencyNote, 34)}` : ''}`;
+    default:
+      return null;
+  }
+}
+
+function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmentPlan, start: number, end: number): {
+  event: string;
+  bucket: 'typography' | 'motion_graphic' | 'data_card';
+} | null {
+  if (!plan || plan.family === 'TALKING_HEAD' || isAssetBackedTreatment(plan)) return null;
+
+  const text = buildVisualTreatmentAssText(plan);
+  if (!text) return null;
+
+  const decision = getVisualTreatmentCompositionDecision(scene, plan);
+  if (!decision.render) return null;
+
+  const style = getVisualTreatmentLayerStyle(plan);
+  const bucket = getVisualTreatmentCounterBucket(plan);
+  const duration = Math.max(0.8, Math.min(plan.duration || (end - start), end - start));
+  const vtStart = start + decision.startAfterSec;
+  const vtEnd = Math.min(end, vtStart + duration);
+  if (vtEnd <= vtStart + 0.3) return null;
+
+  const placement = decision.placement || plan.placement;
+  const alignment = placement === 'LOWER_THIRD'
+    ? '{\\an2\\pos(360,930)}'
+    : placement === 'UPPER_THIRD'
+    ? '{\\an8\\pos(360,210)}'
+    : placement === 'FULL_SCREEN'
+    ? '{\\an5\\pos(360,600)}'
+    : '{\\an5\\pos(360,560)}';
+  const anim = '{\\fad(100,160)\\fscx104\\fscy104\\t(0,180,\\fscx100\\fscy100)}';
+
+  return {
+    event: `Dialogue: 2,${formatAssTime(vtStart)},${formatAssTime(vtEnd)},${style},,0,0,0,,${alignment}${anim}${text}\n`,
+    bucket,
+  };
+}
+
 /**
  * Batch 2, 3, 4: Generate Modern Creator-Style ASS Subtitles & Safe Internal Visual Layers
  * - Upper Hook Text: 3-6 words max, top safe zone, no big box, thick stroke + shadow, pop-in animation
@@ -622,6 +734,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         const animText = `{\\fscx115\\fscy115\\t(0,180,\\fscx100\\fscy100)}{\\fad(80,130)}{\\b1}{\\c&H0034D399&}✦ {\\c&H00FFFFFF&}${headline}`;
         ass += `Dialogue: 2,${formatAssTime(timing.start)},${formatAssTime(timing.end)},${config.assStyleName},,0,0,0,,${animText}\n`;
         dataCardRenderedCount++;
+      }
+    }
+
+    const visualTreatmentEvent = scene.visual_treatment
+      ? buildVisualTreatmentAssEvent(scene, scene.visual_treatment as VisualTreatmentPlan, start, end)
+      : null;
+    if (visualTreatmentEvent) {
+      ass += visualTreatmentEvent.event;
+      if (visualTreatmentEvent.bucket === 'data_card') {
+        dataCardRenderedCount++;
+      } else if (visualTreatmentEvent.bucket === 'motion_graphic') {
+        motionGraphicRenderedCount++;
+      } else {
+        typographyRenderedCount++;
       }
     }
 
@@ -1367,19 +1493,24 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const lastSceneExtended = reconciliationRes.addedFallbackSceneCount > 0;
 
     const hasUserAssets = Boolean(req.project.user_proof_assets && req.project.user_proof_assets.length > 0);
-    const enrichedScenes: any[] = [];
+    const scenes: SceneEditPlan[] = [];
     for (let idx = 0; idx < rawScenes.length; idx++) {
-      const enriched = enrichSceneWithDecisionEngine(rawScenes[idx], idx, rawScenes.length, hasUserAssets, enrichedScenes);
-      // Strict rule for fallback continuation scenes: no SFX, no B-roll
-      if (enriched.role === 'continuation' || (rawScenes[idx] as any).role === 'continuation') {
+      const rawScene = rawScenes[idx];
+      if (hasValidFinalSceneRenderContract(rawScene)) {
+        scenes.push(applyFinalSceneRenderContract(rawScene));
+        continue;
+      }
+
+      const enriched = enrichSceneWithDecisionEngine(rawScene, idx, rawScenes.length, hasUserAssets, scenes);
+      // Legacy fallback only: fallback continuation scenes had historically been forced to clean A-roll here.
+      if (enriched.role === 'continuation' || (rawScene as any).role === 'continuation') {
         enriched.sound_effect = 'none';
         enriched.broll = null;
         enriched.brollFormat = 'none';
         enriched.visualDecision = 'KEEP_AROLL';
       }
-      enrichedScenes.push(enriched);
+      scenes.push(attachFinalSceneRenderContract(enriched, idx, 'legacy_fallback'));
     }
-    const scenes: SceneEditPlan[] = enrichedScenes;
 
     const targetFps = req.targetFps || 24;
     const targetW = req.width || 720;
@@ -1399,12 +1530,20 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
 
     for (let sIdx = 0; sIdx < scenes.length; sIdx++) {
       const sc = scenes[sIdx];
-      const brollUrl = sc.broll?.previewUrl || sc.broll?.sourceUrl || sc.visual_evidence?.userAssetUrl;
+      const treatmentAssetUrl = sc.visual_treatment && isAssetBackedTreatment(sc.visual_treatment as VisualTreatmentPlan)
+        ? (sc.visual_treatment.params as any)?.assetUrl
+        : undefined;
+      const brollUrl = sc.broll?.previewUrl || sc.broll?.sourceUrl || sc.visual_evidence?.userAssetUrl || treatmentAssetUrl;
       const decision = sc.visualDecision || 'KEEP_AROLL';
+      const hasAssetBackedTreatment = Boolean(treatmentAssetUrl);
 
       // Step 9.4B.2: Check generic B-roll suppression from composition profile
       const isGenericBrollSuppressed = sc.composition_profile?.suppressedElements?.includes('GENERIC_BROLL') && !sc.visual_evidence;
-      const allowsBrollOverlay = (['BROLL', 'PRODUCT_DEMO', 'SCREENSHOT', 'GRAPH', 'SPLIT_SCREEN'].includes(decision) || (Boolean(sc.visual_evidence) && isEvidenceHoldActive(sc, sc.start || 0))) && !isGenericBrollSuppressed;
+      const allowsBrollOverlay = (
+        ['BROLL', 'PRODUCT_DEMO', 'SCREENSHOT', 'GRAPH', 'SPLIT_SCREEN'].includes(decision) ||
+        (Boolean(sc.visual_evidence) && isEvidenceHoldActive(sc, sc.start || 0)) ||
+        hasAssetBackedTreatment
+      ) && !isGenericBrollSuppressed;
 
       if (brollUrl && allowsBrollOverlay) {
         brollPlannedCount++;
@@ -1523,7 +1662,46 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       const isCharDense = (text.length / sceneDur > 18);
       const isVoiceDense = isWordDense || isCharDense;
 
-      // Rule: Fallback continuation scenes MUST have no SFX
+      const contractSfx = sc.finalRenderContract?.sfx;
+      if (contractSfx?.approved && contractSfx.name && contractSfx.name !== 'none') {
+        const contractTime = Math.max(0, Number(contractSfx.absoluteTimeSec ?? (sc.start + (contractSfx.startOffsetSec || 0))));
+        const contractIntensity = contractSfx.intensity ?? 0.35;
+        const contractIntent = contractSfx.intent || contractSfx.purpose || 'approved_contract';
+        const contractReason = contractSfx.reason || 'Approved final render contract SFX cue.';
+        candidateSfx.push({
+          name: contractSfx.name,
+          timeSec: Number(contractTime.toFixed(3)),
+          sceneIndex: idx + 1,
+          intensity: contractIntensity,
+          intent: contractIntent,
+          reason: contractReason,
+        });
+        sfxPurposeListPerScene.push(`Scene ${idx + 1}: ${contractIntent} (${contractIntensity.toFixed(2)})`);
+        selectedSfxListPerScene.push(`Scene ${idx + 1}: ${contractSfx.name}`);
+
+        if (contractTime >= targetDuration) {
+          const reason = `Scene ${idx + 1} (${contractTime.toFixed(1)}s): Rejected by render safety because approved SFX starts outside target duration`;
+          skippedSfxReasons.push(reason);
+          intentionallySkippedSfx.push(reason);
+        } else if (!SFX_CONFIGS[contractSfx.name as SoundEffectType]) {
+          const reason = `Scene ${idx + 1} (${contractTime.toFixed(1)}s): Rejected by render safety because SFX "${contractSfx.name}" has no FFmpeg synthesis config`;
+          skippedSfxReasons.push(reason);
+          intentionallySkippedSfx.push(reason);
+        } else {
+          throttledSfxScenes.push({
+            ...sc,
+            selectedSfx: contractSfx.name,
+            intent: contractIntent,
+            sfxIntensity: contractIntensity,
+            sfxReason: contractReason,
+          });
+          sfxIntentList.push(`${contractIntent}:${contractSfx.name}`);
+          lastSfxTime = contractTime;
+        }
+        return;
+      }
+
+      // Legacy fallback only: continuation scenes had historically been treated as clean A-roll.
       let effect = 'none';
       let intent = 'none';
       let intensity = 0;
@@ -1621,6 +1799,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       name: string;
       delaySec: number;
       intensity: number;
+      sceneIndex?: number;
+      sceneId?: number | string;
     }> = [];
 
     const sfxLayersAppliedList: string[] = [];
@@ -1628,11 +1808,44 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const layeredSfxEligibleScenes: string[] = [];
 
     scenes.forEach((sc, idx) => {
+      const contractSfx = sc.finalRenderContract?.sfx;
       if (sc.sfxLayeredEligible) {
         layeredSfxEligibleScenes.push(`Scene ${idx + 1} (${sc.sfxLayeredPattern || 'Pattern'})`);
       }
 
-      if (sc.sfxLayered && sc.sfxLayers && sc.sfxLayers.length > 0) {
+      if (contractSfx?.approved && contractSfx.name && contractSfx.name !== 'none') {
+        const absoluteDelay = Math.max(0, Number(contractSfx.absoluteTimeSec ?? (sc.start + (contractSfx.startOffsetSec || 0))));
+        if (absoluteDelay >= targetDuration) {
+          const reason = `Scene ${idx + 1} (${absoluteDelay.toFixed(1)}s): Rejected by render safety because approved SFX starts outside target duration`;
+          sfxLayerSkipReasons.push(reason);
+          sc.finalRenderContract = {
+            ...sc.finalRenderContract,
+            renderSafety: {
+              status: 'REJECTED_FOR_RENDER_SAFETY',
+              reasons: [...(sc.finalRenderContract?.renderSafety?.reasons || []), reason],
+            },
+          };
+        } else if (!SFX_CONFIGS[contractSfx.name as SoundEffectType]) {
+          const reason = `Scene ${idx + 1} (${absoluteDelay.toFixed(1)}s): Rejected by render safety because SFX "${contractSfx.name}" has no FFmpeg synthesis config`;
+          sfxLayerSkipReasons.push(reason);
+          sc.finalRenderContract = {
+            ...sc.finalRenderContract,
+            renderSafety: {
+              status: 'REJECTED_FOR_RENDER_SAFETY',
+              reasons: [...(sc.finalRenderContract?.renderSafety?.reasons || []), reason],
+            },
+          };
+        } else {
+          allSfxToSynthesize.push({
+            name: contractSfx.name,
+            delaySec: absoluteDelay,
+            intensity: contractSfx.intensity ?? 0.35,
+            sceneIndex: idx + 1,
+            sceneId: sc.id,
+          });
+          sfxLayersAppliedList.push(`Scene ${idx + 1}: CONTRACT ${contractSfx.name} (+${Math.round((contractSfx.startOffsetSec || 0) * 1000)}ms)`);
+        }
+      } else if (sc.sfxLayered && sc.sfxLayers && sc.sfxLayers.length > 0) {
         const prioritizedLayers = selectBestSfxLayerForScene(sc.sfxLayers, sc, sc.sfxLayeredPattern);
         const layerDesc = prioritizedLayers.map(ly => `${ly.name} (${ly.offsetMs >= 0 ? '+' : ''}${ly.offsetMs}ms)`).join(', ');
         sfxLayersAppliedList.push(`Scene ${idx + 1}: ${layerDesc}`);
@@ -1645,6 +1858,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
               name: layer.name,
               delaySec: absoluteDelay,
               intensity: layer.intensity,
+              sceneIndex: idx + 1,
+              sceneId: sc.id,
             });
           }
         });
@@ -1659,11 +1874,16 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         // Standard unlayered, throttled sound effect
         const isThrottled = throttledSfxScenes.find(tsc => tsc.id === sc.id);
         if (isThrottled) {
-          const absoluteDelay = Math.max(0, sc.start);
+          const absoluteDelay = Math.max(
+            0,
+            sc.finalRenderContract?.sfx?.absoluteTimeSec ?? sc.start
+          );
           allSfxToSynthesize.push({
             name: isThrottled.selectedSfx,
             delaySec: absoluteDelay,
             intensity: isThrottled.sfxIntensity ?? 0.65,
+            sceneIndex: idx + 1,
+            sceneId: sc.id,
           });
         }
       }
@@ -2322,7 +2542,18 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     // SFX Parity & Matching Audit (Batch 5 - Strict Parity & 3-Stage SFX Pipeline)
     const approvedSfx: Array<{ name: string; timeSec: number; sceneIndex: number; intensity: number }> = [];
     scenes.forEach((sc, idx) => {
-      if (sc.sfxLayered && sc.sfxLayers && sc.sfxLayers.length > 0) {
+      const contractSfx = sc.finalRenderContract?.sfx;
+      if (contractSfx?.approved && contractSfx.name && contractSfx.name !== 'none') {
+        const delay = Math.max(0, Number(contractSfx.absoluteTimeSec ?? (sc.start + (contractSfx.startOffsetSec || 0))));
+        if (delay < targetDuration) {
+          approvedSfx.push({
+            name: contractSfx.name,
+            timeSec: Number(delay.toFixed(3)),
+            sceneIndex: idx + 1,
+            intensity: contractSfx.intensity ?? 0.35,
+          });
+        }
+      } else if (sc.sfxLayered && sc.sfxLayers && sc.sfxLayers.length > 0) {
         const prioritizedLayers = selectBestSfxLayerForScene(sc.sfxLayers, sc, sc.sfxLayeredPattern);
         prioritizedLayers.forEach((layer) => {
           const delay = Math.max(0, sc.start + layer.offsetMs / 1000.0);
@@ -2348,14 +2579,17 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       }
     });
 
-    const renderedSfx: Array<{ name: string; timeSec: number; sceneIndex: number; intensity: number }> = allSfxToSynthesize.map((item) => {
-      const matchedSceneIdx = scenes.findIndex(
-        s => Math.abs(s.start - item.delaySec) < 0.05 || (item.delaySec >= s.start && item.delaySec <= s.end)
-      );
+    const renderedSfx: Array<{ name: string; timeSec: number; sceneIndex: number; sceneId?: number | string; intensity: number }> = allSfxToSynthesize.map((item) => {
+      const matchedSceneIdx = item.sceneIndex
+        ? item.sceneIndex - 1
+        : scenes.findIndex(
+          s => Math.abs(s.start - item.delaySec) < 0.05 || (item.delaySec >= s.start && item.delaySec <= s.end)
+        );
       return {
         name: item.name,
         timeSec: Number(item.delaySec.toFixed(3)),
         sceneIndex: matchedSceneIdx >= 0 ? matchedSceneIdx + 1 : 1,
+        sceneId: item.sceneId,
         intensity: item.intensity,
       };
     });
@@ -2690,6 +2924,80 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       recommendedFix = 'Perbaiki ukuran/posisi caption, headline hook, atau sinkronisasi SFX dan B-roll sebelum export final.';
     }
 
+    const contractSceneTrace = scenes.map((scene, idx) => {
+      const contract = scene.finalRenderContract;
+      const contractPresent = contract?.contractVersion === 'final-scene-render-contract/v1';
+      const renderPath: 'CONTRACT' | 'LEGACY_FALLBACK' = contractPresent && contract?.source !== 'legacy_fallback' ? 'CONTRACT' : 'LEGACY_FALLBACK';
+      const approvedSfxName = contract?.sfx?.approved ? contract.sfx.name : 'none';
+      const sfxReached = candidateSfx.some((cue) => cue.sceneIndex === idx + 1 && cue.name === approvedSfxName);
+      const sfxSynthesized = renderedSfx.some((cue) =>
+        cue.name === approvedSfxName &&
+        (cue.sceneId !== undefined ? cue.sceneId === scene.id : cue.sceneIndex === idx + 1)
+      );
+      const sfxMixedByFfmpeg = sfxMixGraphApplied && sfxSynthesized;
+
+      return {
+        sceneIndex: idx + 1,
+        sceneId: scene.id,
+        contractPresent,
+        renderPath,
+        aiCreativeIntentPresent: Boolean(scene.aiCreativeIntent),
+        aiDecisionSurvival: {
+          visual: scene.aiDecisionSurvival?.visualTreatment?.status,
+          motion: scene.aiDecisionSurvival?.motion?.status,
+          sfx: scene.aiDecisionSurvival?.sfx?.status,
+        },
+        finalVisualDecision: scene.visualDecision,
+        finalVisualTreatment: scene.visual_treatment?.template || scene.visual_treatment?.family || 'none',
+        treatmentRendered: Boolean(contract?.visualTreatment?.render),
+        finalMotion: scene.motion,
+        restraintRecommended: Boolean(contract?.restraint?.recommended),
+        talkingHeadPriority: contract?.restraint?.talkingHeadPriority,
+        approvedSfx: approvedSfxName,
+        sfxTiming: contract?.sfx?.approved ? contract.sfx.absoluteTimeSec : undefined,
+        sfxVolume: contract?.sfx?.intensity,
+        sfxReachedMp4Renderer: sfxReached,
+        sfxSynthesized,
+        sfxMixedByFfmpeg,
+        renderSafetyStatus: contract?.renderSafety?.status || 'UNMODIFIED',
+        renderSafetyReasons: contract?.renderSafety?.reasons || [],
+      };
+    });
+    const legacyFallbackSceneIds = contractSceneTrace
+      .filter((item) => item.renderPath === 'LEGACY_FALLBACK')
+      .map((item) => item.sceneId);
+    const contractVersions = Array.from(new Set(scenes.map((scene) => scene.finalRenderContract?.contractVersion).filter(Boolean)));
+    const approvedSfxContractScenes = contractSceneTrace.filter((item) => item.approvedSfx && item.approvedSfx !== 'none');
+    const sfxRejectedByRenderSafetyScenes = approvedSfxContractScenes.filter((item) =>
+      item.renderSafetyStatus === 'REJECTED_FOR_RENDER_SAFETY' && item.renderSafetyReasons.length > 0
+    );
+    const sfxFailureScenes = approvedSfxContractScenes.filter((item) => !item.sfxReachedMp4Renderer || !item.sfxSynthesized || !item.sfxMixedByFfmpeg);
+    const sfxSurvivalStatus: 'NO_SFX_INTENTIONALLY' | 'SFX_SURVIVED' | 'SFX_LOST_DURING_RENDER' = approvedSfxContractScenes.length === 0
+      ? 'NO_SFX_INTENTIONALLY'
+      : sfxFailureScenes.length > 0
+      ? 'SFX_LOST_DURING_RENDER'
+      : 'SFX_SURVIVED';
+    const renderSafetyTrace = contractSceneTrace
+      .filter((item) => item.renderSafetyStatus && item.renderSafetyStatus !== 'UNMODIFIED')
+      .map((item) => ({
+        sceneIndex: item.sceneIndex,
+        sceneId: item.sceneId,
+        originalApprovedDecision: `visual=${item.finalVisualTreatment || 'none'}, motion=${item.finalMotion || 'none'}, sfx=${item.approvedSfx || 'none'}`,
+        rendererResult: item.renderSafetyStatus || 'UNMODIFIED',
+        technicalReason: item.renderSafetyReasons.length > 0 ? item.renderSafetyReasons.join('; ') : 'No technical render-safety reason recorded.',
+      }));
+    const visualTreatmentContractMatch = contractSceneTrace.every((item, idx) => {
+      const contractPlan = scenes[idx].finalRenderContract?.visualTreatment?.plan;
+      return !contractPlan || item.finalVisualTreatment === (contractPlan.template || contractPlan.family);
+    });
+    const motionContractMatch = contractSceneTrace.every((item, idx) =>
+      !scenes[idx].finalRenderContract?.motion?.preset || item.finalMotion === scenes[idx].finalRenderContract?.motion?.preset
+    );
+    const sfxContractMatch = sfxSurvivalStatus !== 'SFX_LOST_DURING_RENDER';
+    const restraintContractMatch = contractSceneTrace.every((item, idx) =>
+      item.restraintRecommended === Boolean(scenes[idx].finalRenderContract?.restraint?.recommended)
+    );
+
     const renderParity: RenderParityDiagnostics = {
       sourceMatched: !usedSyntheticFallback,
       motion: motionStatus,
@@ -2780,6 +3088,47 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       sfxBusPeakDb,
       finalMixPeakDb,
       sfxVoiceBalanceReason,
+      finalRenderContractTrace: {
+        totalSceneCount: scenes.length,
+        scenesWithContract: contractSceneTrace.filter((item) => item.contractPresent).length,
+        scenesWithoutContract: contractSceneTrace.filter((item) => !item.contractPresent).length,
+        normalContractPathCount: contractSceneTrace.filter((item) => item.renderPath === 'CONTRACT').length,
+        legacyFallbackPathCount: legacyFallbackSceneIds.length,
+        legacyFallbackSceneIds,
+        contractVersion: contractVersions.join(', ') || undefined,
+        legacyFallbackWarnings: legacyFallbackSceneIds.map((sceneId) =>
+          `WARNING: Scene ${sceneId} rendered through LEGACY_FALLBACK instead of FinalSceneRenderContract.`
+        ),
+        sceneTrace: contractSceneTrace,
+      },
+      sfxSurvivalTrace: {
+        aiSfxIntentCount: scenes.filter((scene) => scene.aiCreativeIntent?.sfxIntent && scene.aiCreativeIntent.sfxIntent !== 'none').length,
+        approvedSfxContractCount: approvedSfxContractScenes.length,
+        sfxReceivedByMp4RendererCount: contractSceneTrace.filter((item) => item.sfxReachedMp4Renderer).length,
+        sfxSynthesizedCount: contractSceneTrace.filter((item) => item.sfxSynthesized).length,
+        sfxMixedCount: contractSceneTrace.filter((item) => item.sfxMixedByFfmpeg).length,
+        sfxRejectedByRenderSafetyCount: sfxRejectedByRenderSafetyScenes.length,
+        status: sfxSurvivalStatus,
+        failureSceneIds: sfxFailureScenes.map((item) => item.sceneId),
+        failureDetails: sfxFailureScenes.map((item) =>
+          `Scene ${item.sceneId}: approved=${item.approvedSfx || 'none'}, reached=${item.sfxReachedMp4Renderer}, synthesized=${item.sfxSynthesized}, mixed=${item.sfxMixedByFfmpeg}`
+        ),
+      },
+      decisionContractParity: {
+        status: legacyFallbackSceneIds.length > 0
+          ? 'LEGACY_FALLBACK_PRESENT'
+          : (visualTreatmentContractMatch && motionContractMatch && sfxContractMatch && restraintContractMatch)
+          ? 'PASS'
+          : 'FAIL',
+        visualTreatmentContractMatch,
+        motionContractMatch,
+        sfxContractMatch,
+        restraintContractMatch,
+        reason: legacyFallbackSceneIds.length > 0
+          ? `Decision parity used legacy fallback for scene(s): ${legacyFallbackSceneIds.join(', ')}`
+          : 'DECISION PARITY only: final renderer consumed approved contracts without creative recalculation. This is not pixel-level visual presentation parity.',
+      },
+      renderSafetyTrace,
       hookTypographyRendered: assResult.hookTypographyRendered,
       hookText: assResult.hookText || undefined,
       hookSafeZone: assResult.hookSafeZone,

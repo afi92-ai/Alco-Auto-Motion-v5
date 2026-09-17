@@ -5,6 +5,7 @@ import {
   PreferredVisual,
   VisualEvidenceDirective,
   UserProofAsset,
+  AiCreativeIntent,
 } from '../types';
 
 export type TreatmentFamily =
@@ -362,4 +363,5 @@ export interface RouteTreatmentContext {
   totalScenes: number;
   recentTreatments?: TreatmentTemplateType[];
   recentFamilies?: TreatmentFamily[];
+  aiCreativeIntent?: AiCreativeIntent;
 }

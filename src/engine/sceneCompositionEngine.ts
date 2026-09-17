@@ -19,6 +19,8 @@ import {
   ContentRole,
   AdRole,
 } from '../types';
+import type { VisualTreatmentPlan } from '../visualTreatments/types';
+import { getPublicHeadline } from '../utils/headlineSanitizer';
 
 export type PrimaryAttentionElement =
   | 'TALENT_TALKING_HEAD'
@@ -61,13 +63,62 @@ export type SuppressedElement =
   | 'EXCESSIVE_CAPTION_HIGHLIGHTS'
   | 'SECONDARY_CARDS_IN_HOOK_WINDOW'
   | 'DOUBLE_UPPER_TEXT'
-  | 'UPPER_HEADLINE';
+  | 'UPPER_HEADLINE'
+  | 'VISUAL_TREATMENT';
 
 export type PriorityLevel = 'PRIMARY' | 'SECONDARY' | 'SUPPORT' | 'SUPPRESSED';
 
 export type CaptionTreatment = 'NORMAL' | 'COMPACT' | 'SUBDUED' | 'EMPHASIZED' | 'MINIMAL';
 
 export type HeadlineTreatment = 'SHOW' | 'DELAYED' | 'SUPPRESSED';
+
+export type CompositionRegion = 'UPPER' | 'CENTER' | 'LOWER' | 'SUBJECT' | 'FULL_FRAME';
+
+export interface CompositionRegionReservation {
+  region: CompositionRegion;
+  reservedBy: string;
+  priority: PriorityLevel;
+  untilSec?: number;
+  reason: string;
+}
+
+export interface SharedCompositionContract {
+  primaryFocalLayer: PrimaryAttentionElement;
+  reservedUpperRegion?: CompositionRegionReservation;
+  reservedCaptionRegion: CompositionRegionReservation;
+  subjectProtectionRegion?: CompositionRegionReservation;
+  treatmentAvailability: {
+    allowed: boolean;
+    preferredRegion: CompositionRegion;
+    startAfterSec: number;
+    maxConcurrentVisualLayers: number;
+    reason: string;
+  };
+  evidenceAvailability: {
+    allowed: boolean;
+    startAfterSec: number;
+    reason: string;
+  };
+  ctaProtection: {
+    active: boolean;
+    reason: string;
+  };
+  temporalOwnership: {
+    owner: 'HOOK' | 'CTA' | 'EVIDENCE' | 'TREATMENT' | 'CAPTION' | 'TALKING_HEAD';
+    startSec: number;
+    endSec: number;
+    reason: string;
+  };
+}
+
+export interface VisualTreatmentLayerDecision {
+  render: boolean;
+  startAfterSec: number;
+  placement: VisualTreatmentPlan['placement'];
+  reason: string;
+}
+
+const UPPER_HEADLINE_OWNERSHIP_SEC = 2.8;
 
 export interface SceneCompositionProfile {
   primaryAttention: PrimaryAttentionElement;
@@ -88,6 +139,7 @@ export interface SceneCompositionProfile {
   headlineTreatment: HeadlineTreatment;
   hookFocalLockActive: boolean;
   hookFocalLockDurationSec: number;
+  sharedComposition?: SharedCompositionContract;
 
   reason: string;
 }
@@ -152,10 +204,97 @@ export function applyAttentionBudget(profile: SceneCompositionProfile): SceneCom
   const supporting = profile.supportingElements.slice(0, 2); // Max 2 supporting items (e.g. caption + subtle motion)
   const maxLayers = Math.min(profile.maxVisualLayers, 3);
 
-  return {
+  const budgeted: SceneCompositionProfile = {
     ...profile,
     supportingElements: supporting,
     maxVisualLayers: maxLayers,
+  };
+
+  return {
+    ...budgeted,
+    sharedComposition: buildSharedCompositionContract(budgeted),
+  };
+}
+
+function buildSharedCompositionContract(profile: SceneCompositionProfile): SharedCompositionContract {
+  const hookLockSec = profile.hookFocalLockActive ? (profile.hookFocalLockDurationSec || 1.2) : 0;
+  const upperHeadlineOwnershipSec = profile.headlinePriority !== 'SUPPRESSED' ? UPPER_HEADLINE_OWNERSHIP_SEC : 0;
+  const upperReserved = profile.headlinePriority !== 'SUPPRESSED' || hookLockSec > 0;
+  const talkingHeadPrimary = profile.talkingHeadPriority === 'PRIMARY';
+  const ctaActive = profile.primaryAttention === 'CTA_ACTION_BADGE';
+  const treatmentSuppressed = profile.suppressedElements.includes('VISUAL_TREATMENT');
+
+  const treatmentAllowed =
+    !treatmentSuppressed &&
+    !ctaActive &&
+    profile.maxVisualLayers > 1 &&
+    profile.compositionDensity !== 'MINIMAL';
+
+  return {
+    primaryFocalLayer: profile.primaryAttention,
+    reservedUpperRegion: upperReserved
+      ? {
+          region: 'UPPER',
+          reservedBy: profile.secondaryAttention === 'UPPER_HEADLINE' ? 'UPPER_HEADLINE' : 'HOOK_FOCAL_LOCK',
+          priority: profile.headlinePriority === 'SUPPRESSED' ? 'SUPPORT' : profile.headlinePriority,
+          untilSec: Math.max(hookLockSec, upperHeadlineOwnershipSec) || undefined,
+          reason: hookLockSec > 0
+            ? 'Opening hook owns upper attention before secondary cards may enter.'
+            : 'Upper headline has textual focal ownership for this scene.',
+        }
+      : undefined,
+    reservedCaptionRegion: {
+      region: 'LOWER',
+      reservedBy: 'CAPTION',
+      priority: profile.captionPriority,
+      reason: 'Lower caption area remains reserved for spoken-message readability.',
+    },
+    subjectProtectionRegion: talkingHeadPrimary
+      ? {
+          region: 'SUBJECT',
+          reservedBy: 'TALKING_HEAD',
+          priority: profile.talkingHeadPriority,
+          reason: 'Talking-head delivery is the primary visual; large text-heavy cards should avoid the subject region.',
+        }
+      : undefined,
+    treatmentAvailability: {
+      allowed: treatmentAllowed,
+      preferredRegion: upperReserved || talkingHeadPrimary ? 'CENTER' : 'UPPER',
+      startAfterSec: Math.max(hookLockSec, upperHeadlineOwnershipSec),
+      maxConcurrentVisualLayers: Math.max(0, profile.maxVisualLayers - 1),
+      reason: treatmentAllowed
+        ? 'Visual treatments may support the focal message after reserved attention windows are respected.'
+        : 'Visual treatment is suppressed by the scene attention budget.',
+    },
+    evidenceAvailability: {
+      allowed: profile.evidencePriority !== 'SUPPRESSED',
+      startAfterSec: hookLockSec,
+      reason: profile.evidencePriority === 'SUPPRESSED'
+        ? 'Evidence is not the focal layer for this scene.'
+        : 'Evidence can render after focal-lock timing is respected.',
+    },
+    ctaProtection: {
+      active: ctaActive,
+      reason: ctaActive
+        ? 'CTA scene protects one stable action message from competing overlays.'
+        : 'CTA protection is inactive for this scene.',
+    },
+    temporalOwnership: {
+      owner: ctaActive
+        ? 'CTA'
+        : hookLockSec > 0
+        ? 'HOOK'
+        : profile.evidencePriority === 'PRIMARY'
+        ? 'EVIDENCE'
+        : talkingHeadPrimary
+        ? 'TALKING_HEAD'
+        : 'CAPTION',
+      startSec: 0,
+      endSec: Math.max(hookLockSec, upperHeadlineOwnershipSec),
+      reason: hookLockSec > 0
+        ? 'Hook focal lock owns the opening attention window.'
+        : 'No delayed opening lock is required for this scene.',
+    },
   };
 }
 
@@ -594,6 +733,157 @@ export function shouldRenderEvidenceLayer(
   }
 
   return true;
+}
+
+function getSceneElapsed(scene: Partial<SceneEditPlan> | any, currentTime?: number): number | undefined {
+  if (typeof currentTime !== 'number') return undefined;
+  return currentTime - (Number(scene?.start) || 0);
+}
+
+function getTreatmentText(plan?: VisualTreatmentPlan): string {
+  const p: any = plan?.params || {};
+  return [
+    p.mainWord,
+    p.supportingText,
+    p.claim,
+    p.title,
+    p.headline,
+    p.primaryText,
+    p.productName,
+    p.caption,
+    p.calloutText,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f]+/gi, ' ')
+    .trim();
+}
+
+function hasDuplicateSemanticText(scene: Partial<SceneEditPlan> | any, plan?: VisualTreatmentPlan): boolean {
+  const treatmentText = getTreatmentText(plan);
+  if (!treatmentText) return false;
+
+  const headline = getPublicHeadline(scene).toLowerCase();
+  if (!headline) return false;
+
+  const treatmentWords = new Set(treatmentText.split(/\s+/).filter((w) => w.length >= 4));
+  const headlineWords = headline.split(/\s+/).filter((w) => w.length >= 4);
+  if (headlineWords.length === 0 || treatmentWords.size === 0) return false;
+
+  const overlaps = headlineWords.filter((w) => treatmentWords.has(w)).length;
+  return overlaps >= Math.min(2, headlineWords.length);
+}
+
+function isTextHeavyTreatment(plan?: VisualTreatmentPlan): boolean {
+  if (!plan) return false;
+  return [
+    'KEYWORD_POP',
+    'CLAIM_CARD',
+    'ANIMATED_LIST',
+    'PROCESS_STEPS',
+    'ARROW_FLOW',
+    'TIMELINE',
+    'ICON_NETWORK',
+    'BEFORE_AFTER',
+    'PRODUCT_CARD',
+    'CTA_ACTION',
+  ].includes(plan.template);
+}
+
+function toTreatmentPlacement(region: CompositionRegion): VisualTreatmentPlan['placement'] {
+  if (region === 'LOWER') return 'LOWER_THIRD';
+  if (region === 'CENTER' || region === 'SUBJECT') return 'CENTER';
+  if (region === 'FULL_FRAME') return 'FULL_SCREEN';
+  return 'UPPER_THIRD';
+}
+
+export function getVisualTreatmentCompositionDecision(
+  scene: Partial<SceneEditPlan> | any,
+  plan?: VisualTreatmentPlan,
+  currentTime?: number
+): VisualTreatmentLayerDecision {
+  if (!scene || !plan || plan.family === 'TALKING_HEAD') {
+    return { render: false, startAfterSec: 0, placement: 'CENTER', reason: 'No visual treatment is available for this frame.' };
+  }
+
+  const profile = scene.composition_profile as SceneCompositionProfile | undefined;
+  if (!profile) {
+    return { render: true, startAfterSec: 0, placement: plan.placement, reason: 'No composition profile available; legacy treatment rendering is preserved.' };
+  }
+
+  const shared = profile.sharedComposition || buildSharedCompositionContract(profile);
+  if (!shared.treatmentAvailability.allowed || isElementSuppressed('VISUAL_TREATMENT', profile)) {
+    return {
+      render: false,
+      startAfterSec: shared.treatmentAvailability.startAfterSec,
+      placement: plan.placement,
+      reason: shared.treatmentAvailability.reason,
+    };
+  }
+
+  if (shared.ctaProtection.active && plan.template !== 'CTA_ACTION') {
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: plan.placement,
+      reason: shared.ctaProtection.reason,
+    };
+  }
+
+  const hasUpperHeadline = profile.headlinePriority !== 'SUPPRESSED' && Boolean(getPublicHeadline(scene));
+  const textHeavy = isTextHeavyTreatment(plan);
+  const duplicateText = hasDuplicateSemanticText(scene, plan);
+  const startAfterSec = hasUpperHeadline && textHeavy
+    ? Math.max(shared.treatmentAvailability.startAfterSec, profile.hookFocalLockDurationSec || 0)
+    : shared.treatmentAvailability.startAfterSec;
+  const elapsed = getSceneElapsed(scene, currentTime);
+
+  if (elapsed !== undefined && elapsed < startAfterSec) {
+    return {
+      render: false,
+      startAfterSec,
+      placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
+      reason: 'Hook temporal ownership is active; visual treatment waits until the focal lock releases.',
+    };
+  }
+
+  if (duplicateText && hasUpperHeadline && profile.talkingHeadPriority === 'PRIMARY') {
+    return {
+      render: false,
+      startAfterSec,
+      placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
+      reason: 'Text-heavy treatment duplicates the upper headline while talking-head delivery is primary.',
+    };
+  }
+
+  const placement = hasUpperHeadline && textHeavy
+    ? toTreatmentPlacement(shared.treatmentAvailability.preferredRegion)
+    : plan.placement;
+
+  return {
+    render: true,
+    startAfterSec,
+    placement,
+    reason: startAfterSec > 0
+      ? 'Visual treatment is allowed after the hook-owned opening window.'
+      : 'Visual treatment is allowed by the shared composition contract.',
+  };
+}
+
+export function shouldRenderVisualTreatmentLayer(
+  scene: Partial<SceneEditPlan> | any,
+  plan?: VisualTreatmentPlan,
+  currentTime?: number
+): boolean {
+  return getVisualTreatmentCompositionDecision(scene, plan, currentTime).render;
+}
+
+export function getVisualTreatmentTimingOffsetSec(
+  scene: Partial<SceneEditPlan> | any,
+  plan?: VisualTreatmentPlan
+): number {
+  return getVisualTreatmentCompositionDecision(scene, plan).startAfterSec;
 }
 
 /**

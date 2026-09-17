@@ -1,4 +1,4 @@
-import { MotionPreset, ContentRole, TransitionType, SoundEffectType, CameraDynamics, SceneIntelligenceScore, ContentType, EditingIntensity } from '../types';
+import { MotionPreset, ContentRole, TransitionType, SoundEffectType, CameraDynamics, SceneIntelligenceScore, ContentType, EditingIntensity, AiCreativeIntent } from '../types';
 
 export interface MotionDecisionResult {
   motion: MotionPreset;
@@ -27,7 +27,8 @@ export function decideSceneMotion(
   sceneText?: string,
   editingIntensity?: EditingIntensity,
   previousMotionScale?: number,
-  hasVisualLayerActive?: boolean
+  hasVisualLayerActive?: boolean,
+  aiCreativeIntent?: AiCreativeIntent
 ): MotionDecisionResult {
   const style = (contentType || 'meta_ads') as string;
   const isFastTikTok = style === 'fast_tiktok' || style === 'reels_tiktok';
@@ -42,6 +43,44 @@ export function decideSceneMotion(
   const isQuestion = cleanText.includes('?') || cleanText.startsWith('kenapa') || cleanText.startsWith('bagaimana') || cleanText.startsWith('mengapa') || cleanText.startsWith('tahu gak');
   const isCalmEducational = isEducational || isStorytelling || isCleanCreator;
   const isUrgent = cleanText.includes('sekarang') || cleanText.includes('stop') || cleanText.includes('bahaya') || cleanText.includes('terbukti') || cleanText.includes('rahasia');
+  const aiMotionIntent = aiCreativeIntent?.motionIntent;
+
+  if (aiMotionIntent) {
+    const aiMotionMap: Record<string, MotionPreset> = {
+      STATIC: 'normal',
+      SUBTLE_PUSH: 'slow_zoom_in',
+      PUNCH: 'punch_zoom',
+      PAN: previousMotion === 'pan_left' ? 'pan_right' : 'pan_left',
+      REVEAL: 'slow_zoom_out',
+      HOLD: 'normal',
+    };
+    const requestedMotion = aiMotionMap[aiMotionIntent] || 'normal';
+    const ctaNeedsStability = (index === totalScenes - 1 || role === 'cta') && requestedMotion === 'punch_zoom';
+    const visualLayerNeedsStability = hasVisualLayerActive && requestedMotion === 'punch_zoom';
+    const finalAiMotion = ctaNeedsStability || visualLayerNeedsStability ? 'slow_zoom_in' : requestedMotion;
+    const scale =
+      finalAiMotion === 'punch_zoom' ? (isFastTikTok ? 1.18 : 1.14) :
+      finalAiMotion === 'slow_zoom_in' ? 1.06 :
+      finalAiMotion === 'slow_zoom_out' ? 1.06 :
+      finalAiMotion.startsWith('pan') ? 1.05 :
+      1.0;
+
+    return {
+      motion: finalAiMotion,
+      motion_scale: scale,
+      transition: finalAiMotion === 'punch_zoom' && (isFastTikTok || isMetaAds) ? 'flash' : 'cut',
+      sound_effect: 'none',
+      camera_dynamics: {
+        zoomSpeed: finalAiMotion === 'punch_zoom' ? 'instant' : 'linear',
+        intensity: finalAiMotion === 'punch_zoom' ? 'high' : 'subtle',
+        focalPoint: finalAiMotion.startsWith('pan') ? 'center' : 'speaker_eyes',
+      },
+      isStaticFraming: finalAiMotion === 'normal',
+      directorNote: ctaNeedsStability || visualLayerNeedsStability
+        ? `AI Motion Intent modified by guardrail: ${aiMotionIntent} translated to ${finalAiMotion} for CTA/readability stability.`
+        : `AI Motion Intent accepted: ${aiMotionIntent} translated to supported preset ${finalAiMotion}.`,
+    };
+  }
 
   // Check if previous scene had aggressive or punch motion
   const previousWasAggressive = previousMotion === 'punch_zoom' || (previousMotionScale !== undefined && previousMotionScale >= 1.15);
@@ -118,33 +157,18 @@ export function decideSceneMotion(
   // Direct, decisive closing re-frame without mechanical repetition
   // =========================================================================
   if (index === totalScenes - 1 || role === 'cta') {
-    if (previousMotion === 'punch_zoom') {
-      return {
-        motion: 'slow_zoom_in',
-        motion_scale: 1.12,
-        transition: 'zoom_cut',
-        sound_effect: isCleanCreator ? 'none' : 'ding',
-        camera_dynamics: {
-          zoomSpeed: 'linear',
-          intensity: 'high',
-          focalPoint: 'speaker_eyes',
-        },
-        directorNote: 'Contextual CTA: Smooth zoom-in focus locks audience eye-contact into final action call.',
-      };
-    }
-
-    const ctaScale = isFastTikTok ? 1.18 : 1.14;
+    const ctaScale = isFastTikTok ? 1.08 : 1.06;
     return {
-      motion: 'punch_zoom',
+      motion: 'slow_zoom_in',
       motion_scale: ctaScale,
-      transition: isCleanCreator ? 'cut' : 'flash',
-      sound_effect: isCleanCreator ? 'none' : 'pop',
+      transition: isCleanCreator ? 'cut' : 'zoom_cut',
+      sound_effect: isCleanCreator ? 'none' : 'ding',
       camera_dynamics: {
-        zoomSpeed: 'instant',
-        intensity: 'punch',
-        focalPoint: 'center',
+        zoomSpeed: 'linear',
+        intensity: 'subtle',
+        focalPoint: 'speaker_eyes',
       },
-      directorNote: 'Contextual CTA: Decisive re-frame pushes final conversion instruction before video loop.',
+      directorNote: 'CTA Stability Contract: Smooth final zoom keeps the action clear without aggressive punch motion.',
     };
   }
 

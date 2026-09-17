@@ -7,6 +7,7 @@ import { getPublicHeadline, resolveHookStyle, resolveHookLayout, getHookFontConf
 import {
   shouldRenderBrollLayer,
   shouldRenderEvidenceLayer,
+  getVisualTreatmentCompositionDecision,
   getEffectiveCaptionTreatment,
   isElementSuppressed,
 } from '../engine/sceneCompositionEngine';
@@ -92,6 +93,16 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   const lastTimeUpdateTimestampRef = useRef<number>(Date.now());
 
   const currentScene = scenes[activeSceneIndex] || scenes[0];
+  const finalRenderContract = currentScene?.finalRenderContract;
+  const visualTreatmentPlan = finalRenderContract?.visualTreatment?.plan || currentScene?.visual_treatment;
+  const visualTreatmentDecision = finalRenderContract?.visualTreatment
+    ? finalRenderContract.visualTreatment
+    : visualTreatmentPlan
+    ? getVisualTreatmentCompositionDecision(currentScene, visualTreatmentPlan, currentTime)
+    : null;
+  const visualTreatmentLocalTime = visualTreatmentPlan
+    ? Math.max(0, currentTime - (currentScene?.start || 0) - (visualTreatmentDecision?.startAfterSec || 0))
+    : 0;
 
   useEffect(() => {
     setHasVideoError(false);
@@ -273,7 +284,25 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     if (isPlaying && enableSfx && activeSceneIndex !== lastTriggeredSceneRef.current) {
       lastTriggeredSceneRef.current = activeSceneIndex;
       
-      if (currentScene?.sfxLayered && currentScene.sfxLayers && currentScene.sfxLayers.length > 0) {
+      const contractSfx = finalRenderContract?.sfx;
+      const contractLayers = contractSfx?.layers;
+      if (contractSfx?.approved && contractLayers && contractLayers.length > 0) {
+        contractLayers.forEach((layer) => {
+          const delay = Math.max(0, layer.offsetMs);
+          const playVol = Math.min(0.25, Math.max(0.08, layer.intensity * 0.25));
+          if (delay === 0) {
+            playSoundEffect(layer.name, playVol);
+          } else {
+            setTimeout(() => {
+              if (lastTriggeredSceneRef.current === activeSceneIndex) {
+                playSoundEffect(layer.name, playVol);
+              }
+            }, delay);
+          }
+        });
+      } else if (contractSfx?.approved && contractSfx.name && contractSfx.name !== 'none') {
+        playSoundEffect(contractSfx.name, contractSfx.intensity ?? 0.35);
+      } else if (currentScene?.sfxLayered && currentScene.sfxLayers && currentScene.sfxLayers.length > 0) {
         const prioritizedLayers = selectBestSfxLayerForScene(currentScene.sfxLayers, currentScene, currentScene.sfxLayeredPattern);
         const hasNegativeOffsets = prioritizedLayers.some(ly => ly.offsetMs < 0);
         const shiftMs = hasNegativeOffsets ? 500 : 0;
@@ -291,7 +320,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
             }, delay);
           }
         });
-      } else if (currentScene) {
+      } else if (currentScene && !finalRenderContract) {
         const decision = selectSfxForScene(currentScene, activeSceneIndex);
         const sfx = decision.effect;
         const intensity = decision.intensity;
@@ -300,7 +329,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
         }
       }
     }
-  }, [activeSceneIndex, isPlaying, enableSfx, currentScene]);
+  }, [activeSceneIndex, isPlaying, enableSfx, currentScene, finalRenderContract]);
 
   const handleTimeUpdate = () => {
     const video = videoRef.current;
@@ -1106,10 +1135,11 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
               {renderUpperHookHeadline()}
               {renderSafeInternalVisualLayer()}
               {renderVisualEvidenceOverlay()}
-              {viewMode !== 'raw' && currentScene?.visual_treatment && (
+              {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && (
                 <VisualTreatmentOverlay
-                  plan={currentScene.visual_treatment}
-                  currentTimeInScene={Math.max(0, currentTime - (currentScene?.start || 0))}
+                  plan={visualTreatmentPlan}
+                  currentTimeInScene={visualTreatmentLocalTime}
+                  placementOverride={visualTreatmentDecision.placement}
                 />
               )}
               {renderActiveCaptions()}
@@ -1180,10 +1210,11 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
             {renderUpperHookHeadline()}
             {renderSafeInternalVisualLayer()}
             {renderVisualEvidenceOverlay()}
-            {viewMode !== 'raw' && currentScene?.visual_treatment && (
+            {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && (
               <VisualTreatmentOverlay
-                plan={currentScene.visual_treatment}
-                currentTimeInScene={Math.max(0, currentTime - (currentScene?.start || 0))}
+                plan={visualTreatmentPlan}
+                currentTimeInScene={visualTreatmentLocalTime}
+                placementOverride={visualTreatmentDecision.placement}
               />
             )}
             {renderActiveCaptions()}

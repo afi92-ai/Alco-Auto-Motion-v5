@@ -4,6 +4,7 @@ import { sanitizeCaptionText } from '../utils/headlineSanitizer';
 import {
   shouldRenderBrollLayer,
   shouldRenderEvidenceLayer,
+  getVisualTreatmentCompositionDecision,
   getEffectiveCaptionTreatment,
   isElementSuppressed,
 } from './sceneCompositionEngine';
@@ -670,11 +671,14 @@ export function renderFrameToCanvas(
   }
 
   // 5.5 Draw Visual Treatment Overlay (ALCO Auto Motion V5 Visual Treatment Library)
-  if (scene?.visual_treatment) {
+  const visualTreatmentDecision = scene?.visual_treatment
+    ? getVisualTreatmentCompositionDecision(scene, scene.visual_treatment, currentTime)
+    : null;
+  if (scene?.visual_treatment && visualTreatmentDecision?.render) {
     drawVisualTreatmentOnCanvas(
       ctx,
       scene.visual_treatment,
-      sceneElapsed,
+      Math.max(0, sceneElapsed - visualTreatmentDecision.startAfterSec),
       preloadedAssets?.evidenceImages,
       isSafeMode,
       720,

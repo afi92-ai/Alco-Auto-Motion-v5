@@ -28,11 +28,13 @@ import { VisualTreatmentPlan } from '../types';
 interface VisualTreatmentOverlayProps {
   plan?: VisualTreatmentPlan;
   currentTimeInScene: number;
+  placementOverride?: VisualTreatmentPlan['placement'];
 }
 
 export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
   plan,
   currentTimeInScene,
+  placementOverride,
 }) => {
   if (!plan || plan.family === 'TALKING_HEAD') return null;
 
@@ -54,9 +56,9 @@ export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
 
   // Placement class
   const positionClass =
-    plan.placement === 'UPPER_THIRD'
+    (placementOverride || plan.placement) === 'UPPER_THIRD'
       ? 'top-8 sm:top-10'
-      : plan.placement === 'LOWER_THIRD'
+      : (placementOverride || plan.placement) === 'LOWER_THIRD'
       ? 'bottom-20'
       : 'top-20 sm:top-24';
 

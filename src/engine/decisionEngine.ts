@@ -573,6 +573,27 @@ export function selectSfxIntentForEditing(
   const textUpper = text.toUpperCase();
   const brollFmt = scene.brollFormat || 'none';
   const trans = scene.transition || 'cut';
+  const aiSfxIntent = scene.aiCreativeIntent?.sfxIntent;
+
+  if (aiSfxIntent && aiSfxIntent !== 'none' && SFX_INTENT_MAP[aiSfxIntent as SFXIntent]) {
+    const candidates = SFX_INTENT_MAP[aiSfxIntent as SFXIntent];
+    const name = candidates[0] || 'none';
+    return {
+      intent: aiSfxIntent as SFXIntent,
+      name,
+      intensity: scene.aiCreativeIntent?.editingIntensityIntent === 'HIGH' ? 0.55 : 0.38,
+      reason: `AI SFX intent accepted as creative proposal: ${aiSfxIntent}. ALCO cooldown, density, and voice safety still apply downstream.`,
+    };
+  }
+
+  if (aiSfxIntent === 'none') {
+    return {
+      intent: 'none',
+      name: 'none',
+      intensity: 0,
+      reason: 'AI Creative Intent requested clean voice-first audio with no SFX.',
+    };
+  }
 
   // 1. Hook opening pattern interrupt
   if (role === 'hook' || index === 0 || textUpper.startsWith('STOP') || textUpper.startsWith('JANGAN')) {
@@ -1187,11 +1208,22 @@ export function enrichSceneWithDecisionEngine(
         scene.visual_evidence?.userAssetUrl)
   );
 
+  const hasStructuredNativeVisualTreatment = Boolean(
+    scene.visual_treatment &&
+      scene.visual_treatment.family !== 'TALKING_HEAD' &&
+      scene.visual_treatment.template !== 'TALKING_HEAD_FOCUS' &&
+      scene.visual_treatment.template !== 'BROLL_CUTAWAY'
+  );
+
   // Rule 6: If !hasValidUserAsset, visualDecision is restricted to KEEP_AROLL, PUNCH_IN, TEXT_EMPHASIS
   let visualDecision = determineVisualDecision(brollNeed, brollType, hasValidUserAsset);
 
+  if (!hasValidUserAsset && hasStructuredNativeVisualTreatment) {
+    visualDecision = 'TEXT_EMPHASIS';
+  }
+
   // Rule 4: scene problem without asset => PUNCH_IN + typography
-  if (!hasValidUserAsset && (adRole === 'problem' || adRole === 'agitate')) {
+  if (!hasValidUserAsset && !hasStructuredNativeVisualTreatment && (adRole === 'problem' || adRole === 'agitate')) {
     visualDecision = 'PUNCH_IN';
   }
 
@@ -1267,7 +1299,7 @@ export function enrichSceneWithDecisionEngine(
     const sfxProjectedRatio = (sfxScenesSoFar.length + 1) / totalScenes;
     const isExceedingDensity = sfxProjectedRatio > 0.55 || sfxScenesSoFar.length >= SFX_EDITING_CONFIG.maxSfxPerShortVideo;
 
-    const isNonExemptScene = index > 0 && index !== totalScenes - 1 && adRole !== 'cta';
+    const isNonExemptScene = index > 0;
 
     if (isNonExemptScene) {
       if (timeSinceLastSfx < SFX_EDITING_CONFIG.minSfxGapSeconds) {
@@ -1298,7 +1330,7 @@ export function enrichSceneWithDecisionEngine(
   const rawCaption = (scene.caption || '').trim();
   const captionWords = rawCaption ? rawCaption.split(/\s+/).filter(Boolean).length : 0;
   const wordsPerSecond = captionWords / sceneDuration;
-  if (sfxName !== 'none' && wordsPerSecond > SFX_EDITING_CONFIG.voiceSafetyWordsPerSecondLimit && adRole !== 'hook' && index > 0 && adRole !== 'cta') {
+  if (sfxName !== 'none' && wordsPerSecond > SFX_EDITING_CONFIG.voiceSafetyWordsPerSecondLimit && adRole !== 'hook' && index > 0) {
     sfxName = 'none';
     selectedSfxIntent = 'none';
     sfxIntensity = 0;
@@ -1499,9 +1531,43 @@ export function enrichSceneWithDecisionEngine(
 
   // Run layering pass
   const layeringResult = determineSfxLayers(baseScene, index, allEnrichedScenesSoFar, totalScenes);
+  const aiIntent = scene.aiCreativeIntent;
+  const aiMotionProposal = aiIntent?.motionIntent;
+  const aiSfxProposal = aiIntent?.sfxIntent;
 
   return {
     ...baseScene,
+    aiDecisionSurvival: {
+      ...baseScene.aiDecisionSurvival,
+      motion: {
+        status: aiMotionProposal
+          ? (
+              String(scene.director_note || '').includes('AI Motion Intent modified by guardrail') || finalMotion !== scene.motion
+                ? 'MODIFIED_BY_GUARDRAIL'
+                : 'PRESERVED'
+            )
+          : 'FALLBACK',
+        proposed: aiMotionProposal,
+        final: finalMotion,
+        reason: aiMotionProposal
+          ? `AI motion intent ${aiMotionProposal} resolved to supported motion ${finalMotion}. ${budgetEval.simplified ? 'Effect budget modified the result.' : 'No additional motion guardrail modification required.'}`
+          : 'No AI motion intent supplied; deterministic Motion Director fallback used.',
+      },
+      sfx: {
+        status: aiSfxProposal
+          ? (
+              selectedSfxIntent === aiSfxProposal && (aiSfxProposal === 'none' || sfxName !== 'none')
+                ? 'PRESERVED'
+                : 'MODIFIED_BY_GUARDRAIL'
+            )
+          : 'FALLBACK',
+        proposed: aiSfxProposal,
+        final: `${selectedSfxIntent}:${sfxName}`,
+        reason: aiSfxProposal
+          ? sfxReason
+          : 'No AI SFX intent supplied; deterministic SFX selector fallback used.',
+      },
+    },
     sfxLayered: layeringResult.sfxLayered,
     sfxLayers: layeringResult.sfxLayers,
     sfxLayerSkipReason: layeringResult.sfxLayerSkipReason,

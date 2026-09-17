@@ -9,6 +9,7 @@ import {
   formatCaptionByMode,
 } from './src/engine/index.ts';
 import { enrichSceneWithDecisionEngine } from './src/engine/decisionEngine.ts';
+import { attachFinalSceneRenderContract } from './src/engine/renderContract.ts';
 import { renderProjectMp4, getRenderedFilePath, resolveFfmpegBinaries } from './src/server/mp4Renderer.ts';
 import {
   ALCO_APP_ID,
@@ -1032,7 +1033,27 @@ app.post('/api/generate-edit-plan', async (req, res) => {
   const apiKey = resolveApiKey(req);
 
   try {
-    const prompt = `You are Alco Video Engine's AI Editing Director.
+    const prompt = `You are Alco Video Engine's AI Creative Editing Director for 9:16 Meta Ads, Instagram Reels, and TikTok-style short-form videos.
+Think like a senior short-form video editor, not a preset mapper.
+
+Your job is to decide creative intent:
+- WHAT deserves attention in each scene?
+- WHY does it deserve attention?
+- Does the scene need an additional visual treatment, or is clean talking-head stronger?
+- What authentic evidence is needed before showing proof?
+- What general treatment family fits the scene?
+- What motion character and editing intensity fit the moment?
+- What should stay visually clean or avoid competing with the speaker/caption?
+
+Important creative restraint:
+- NOT every scene needs an overlay.
+- NOT every hook needs the same treatment.
+- NOT every problem scene needs the same zoom.
+- NOT every explanation needs a Claim Card.
+- NOT every CTA needs aggressive motion.
+- Never request fabricated screenshots, fake proof, fake metrics, or fake products.
+- Do not provide CSS, pixel coordinates, z-index, FFmpeg instructions, or renderer layout.
+
 Generate a structured, high-conversion, professional editing blueprint for a 9:16 talking-head video.
 
 Rules for Director Decisions:
@@ -1045,12 +1066,12 @@ Rules for Director Decisions:
    - "normal": Balanced 1.0 baseline framing when displaying heavy visual overlays or resting pacing.
 
 2. SHORT-FORM RETENTION & PACING RULES:
-   - Scene 1 (0-3s Hook): MUST use punch_zoom (scale 1.20) + whoosh sound effect + flash/cut. NEVER use normal or slow zoom for hook. Direct eye-contact, no full-screen B-roll covering the face in first 3s!
-   - Problem / Pain Point: Use slow_zoom_in to build emotional gravity.
-   - Solution / Transformation: Use slow_zoom_out or zoom_cut for visual release.
-   - Proof / Numbers: Use pan_left or pan_right with ding sound effect.
-   - CTA (Closing): Use punch_zoom or high-focus slow_zoom_in with pop/whoosh.
-   - Avoid consecutive monotonous motions. Contrast camera movements to reset visual fatigue every 3-4s.
+   - Scene 1 (0-3s Hook): Choose the motion character that best serves the spoken hook. Strong contrast or shock may use punch_zoom; calm authority may use SUBTLE_PUSH or HOLD. Direct eye-contact and clarity matter more than automatic aggression.
+   - Problem / Pain Point: Often benefits from gradual focus, but do not force zoom if the speaker emotion is already strong.
+   - Solution / Transformation: Often benefits from release/reveal, but keep it steady when readability or explanation is more important.
+   - Proof / Numbers: Evidence/readability should dominate; avoid motion that fights data.
+   - CTA (Closing): Prefer stable, decisive focus. Do not request aggressive motion unless the CTA truly needs urgency.
+   - Avoid consecutive monotonous motions. Use contrast only when it improves viewer comprehension.
 
 3. CAPTION VERBATIM FIDELITY & HIGHLIGHT WORDS:
    - caption: MUST preserve the exact spoken transcript words from the segment verbatim. Never summarize, rewrite, or chop spoken words unless explicitly asked. Voice-caption synchrony is highest priority!
@@ -1059,6 +1080,10 @@ Rules for Director Decisions:
 4. B-ROLL VISUAL INTENT:
    - visual_intent: "proof" | "metaphor" | "process" | "contrast" | "product" | "result" | "urgency" | "none"
    - broll_framing: "pip" (picture-in-picture) | "full" (full frame overlay) | "split" (split screen comparison) | null
+
+5. AI CREATIVE INTENT:
+   For each scene, include aiCreativeIntent. This is creative direction, not layout.
+   Use it to explain focal message, visual need, restraint, evidence need, general treatment family, motion character, SFX intent, intensity, pacing, talking-head priority, coexistence guidance, confidence, and rationale.
 
 Input Data:
 - Content Type: ${contentType || 'meta_ads'}
@@ -1157,6 +1182,59 @@ Generate the complete editing plan JSON.`;
                   ],
                 },
                 director_note: { type: Type.STRING, description: 'Short reasoning for this edit decision' },
+                aiCreativeIntent: {
+                  type: Type.OBJECT,
+                  properties: {
+                    focalMessage: { type: Type.STRING },
+                    visualNeed: {
+                      type: Type.STRING,
+                      enum: ['NONE', 'TEXT_EMPHASIS', 'STRUCTURED_VISUAL', 'AUTHENTIC_EVIDENCE', 'CTA_FOCUS'],
+                    },
+                    visualPurpose: {
+                      type: Type.STRING,
+                      enum: ['CONTEXT', 'PROOF', 'DEMO', 'EXPLANATION', 'EMOTION', 'OFFER', 'CTA'],
+                    },
+                    restraintRecommended: { type: Type.BOOLEAN },
+                    evidenceNeed: {
+                      type: Type.STRING,
+                      enum: ['NONE', 'AUTHENTIC_SCREENSHOT', 'AUTHENTIC_METRIC', 'PRODUCT_DEMO', 'USER_ASSET', 'TRANSCRIPT_ONLY'],
+                    },
+                    treatmentFamilySuggestion: {
+                      type: Type.STRING,
+                      enum: ['TALKING_HEAD', 'KINETIC_TYPOGRAPHY', 'METRIC', 'DIAGRAM', 'SCREENSHOT', 'PRODUCT', 'CTA', 'NONE'],
+                    },
+                    motionIntent: {
+                      type: Type.STRING,
+                      enum: ['STATIC', 'SUBTLE_PUSH', 'PUNCH', 'PAN', 'REVEAL', 'HOLD'],
+                    },
+                    sfxIntent: {
+                      type: Type.STRING,
+                      enum: ['hook_interrupt', 'punch_emphasis', 'transition', 'data_reveal', 'proof_pop', 'ui_click', 'success', 'cta_push', 'tension', 'soft_reset', 'none'],
+                    },
+                    editingIntensityIntent: {
+                      type: Type.STRING,
+                      enum: ['LOW', 'MEDIUM', 'HIGH'],
+                    },
+                    pacingIntent: {
+                      type: Type.STRING,
+                      enum: ['CALM', 'BALANCED', 'FAST', 'HOLD_FOR_READABILITY'],
+                    },
+                    talkingHeadPriority: {
+                      type: Type.STRING,
+                      enum: ['LOW', 'MEDIUM', 'HIGH'],
+                    },
+                    coexistenceGuidance: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.STRING,
+                        enum: ['AVOID_COMPETING_TEXT', 'PRESERVE_TALKING_HEAD', 'EVIDENCE_SHOULD_DOMINATE', 'KEEP_VISUALLY_CLEAN', 'CAPTION_ONLY_SUPPORT'],
+                      },
+                    },
+                    confidence: { type: Type.NUMBER },
+                    rationale: { type: Type.STRING },
+                  },
+                  required: ['visualNeed', 'restraintRecommended', 'treatmentFamilySuggestion', 'motionIntent', 'editingIntensityIntent', 'talkingHeadPriority', 'confidence', 'rationale'],
+                },
               },
               required: [
                 'id',
@@ -1184,9 +1262,13 @@ Generate the complete editing plan JSON.`;
     // Enrich with intelligence scores and stock catalog matching
     if (parsed.scenes && Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
       const effectiveCaptionMode = captionMode || 'verbatim';
+      const analysisWithAiIntent = safeAnalysis.map((item: any, idx: number) => ({
+        ...item,
+        aiCreativeIntent: parsed.scenes?.[idx]?.aiCreativeIntent,
+      }));
       const basePlan = buildIntelligentEditPlan(
         safeSegments,
-        safeAnalysis,
+        analysisWithAiIntent,
         contentType,
         goal,
         cta,
@@ -1229,7 +1311,7 @@ Generate the complete editing plan JSON.`;
         };
 
         const enriched = enrichSceneWithDecisionEngine(merged, idx, parsed.scenes.length, hasUserAssets, mergedScenes);
-        mergedScenes.push(enriched);
+        mergedScenes.push(attachFinalSceneRenderContract(enriched, idx));
       }
 
       return res.json({

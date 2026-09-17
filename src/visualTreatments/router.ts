@@ -65,6 +65,177 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
   const productContent = extractProductContent(transcript, ctx.emphasisTarget);
   const claimContent = extractClaimContent(transcript, ctx.emphasisTarget);
   const networkContent = extractNetworkContent(transcript, ctx.emphasisTarget);
+  const aiIntent = ctx.aiCreativeIntent;
+  const aiFamily = aiIntent?.treatmentFamilySuggestion;
+  const aiVisualNeed = aiIntent?.visualNeed;
+  const aiWantsCleanTalkingHead =
+    aiIntent?.restraintRecommended === true ||
+    aiVisualNeed === 'NONE' ||
+    aiFamily === 'TALKING_HEAD' ||
+    aiFamily === 'NONE' ||
+    aiIntent?.coexistenceGuidance?.includes('PRESERVE_TALKING_HEAD') ||
+    aiIntent?.coexistenceGuidance?.includes('KEEP_VISUALLY_CLEAN');
+
+  if (aiWantsCleanTalkingHead && role !== 'cta' && adRole !== 'cta') {
+    return {
+      family: 'TALKING_HEAD',
+      template: 'TALKING_HEAD_FOCUS',
+      duration: Math.min(duration, 2.5),
+      params: {
+        type: 'TALKING_HEAD_FOCUS',
+        duration: Math.min(duration, 2.5),
+        framing: 'PRESENTER_CENTERED',
+        subtleZoom: true,
+      },
+      rationale: `AI Creative Intent accepted: ${aiIntent?.rationale || 'clean talking-head focus is stronger than an additional overlay.'}`,
+      sourceDirective: directive,
+      evidenceResolved: false,
+      requiresHold: false,
+      placement: 'FULL_SCREEN',
+    };
+  }
+
+  if (aiFamily === 'METRIC' && metricContent.confidence >= 0.7) {
+    if (metricContent.isPercentageGrowth && metricContent.fromValue && metricContent.toValue) {
+      return {
+        family: 'METRIC_ANIMATION',
+        template: 'PERCENTAGE_GROWTH',
+        duration: Math.max(2.2, Math.min(duration, 3.0)),
+        params: buildPercentageGrowthParams(ctx, metricContent),
+        rationale: `AI Creative Intent accepted as validated metric treatment: ${aiIntent?.rationale || 'verified transcript metric supports visual emphasis.'}`,
+        sourceDirective: directive,
+        evidenceResolved: false,
+        requiresHold: true,
+        placement: 'CENTER',
+      };
+    }
+
+    if (metricContent.isComparison && metricContent.fromValue && metricContent.toValue) {
+      return {
+        family: 'METRIC_ANIMATION',
+        template: 'SIMPLE_BAR_CHART',
+        duration: Math.max(2.2, Math.min(duration, 3.0)),
+        params: buildSimpleBarChartParams(ctx, metricContent),
+        rationale: `AI Creative Intent accepted as validated comparison metric: ${aiIntent?.rationale || 'real comparative metric supports chart treatment.'}`,
+        sourceDirective: directive,
+        evidenceResolved: false,
+        requiresHold: true,
+        placement: 'CENTER',
+      };
+    }
+
+    return {
+      family: 'METRIC_ANIMATION',
+      template: 'NUMBER_COUNTER',
+      duration: Math.max(2.2, Math.min(duration, 3.0)),
+      params: buildNumberCounterParams(ctx, metricContent),
+      rationale: `AI Creative Intent accepted as validated number counter: ${aiIntent?.rationale || 'real numeric claim supports metric treatment.'}`,
+      sourceDirective: directive,
+      evidenceResolved: false,
+      requiresHold: true,
+      placement: 'CENTER',
+    };
+  }
+
+  if (aiFamily === 'SCREENSHOT' && resolution.status === 'EXACT_EVIDENCE' && resolution.resolvedAsset) {
+    return {
+      family: 'SCREENSHOT_HIGHLIGHT',
+      template: directive?.motionIntent === 'HOLD_AND_HIGHLIGHT' ? 'HIGHLIGHT_BOX' : 'SCREENSHOT_ZOOM',
+      duration: Math.max(2.4, Math.min(duration, 3.2)),
+      params: directive?.motionIntent === 'HOLD_AND_HIGHLIGHT' ? buildHighlightBoxParams(ctx) : buildScreenshotZoomParams(ctx),
+      rationale: `AI Creative Intent accepted with authentic evidence: ${aiIntent?.rationale || 'verified user asset supports screenshot treatment.'}`,
+      sourceDirective: directive,
+      evidenceResolved: true,
+      requiresHold: true,
+      placement: 'CENTER',
+    };
+  }
+
+  if (aiFamily === 'DIAGRAM') {
+    if (processContent.confidence >= 0.7) {
+      return {
+        family: 'DIAGRAM_FLOW',
+        template: 'ARROW_FLOW',
+        duration: Math.min(duration, 3.0),
+        params: buildArrowFlowParams(ctx, processContent),
+        rationale: `AI Creative Intent accepted as validated diagram flow: ${aiIntent?.rationale || 'extractable process supports diagram treatment.'}`,
+        sourceDirective: directive,
+        evidenceResolved: false,
+        requiresHold: false,
+        placement: 'CENTER',
+      };
+    }
+    if (networkContent.confidence >= 0.7 && networkContent.nodes.length >= 3) {
+      return {
+        family: 'ANIMATED_ILLUSTRATION',
+        template: 'ICON_NETWORK',
+        duration: Math.min(duration, 3.2),
+        params: buildIconNetworkParams(ctx, networkContent),
+        rationale: `AI Creative Intent accepted as validated system diagram: ${aiIntent?.rationale || 'extractable network nodes support diagram treatment.'}`,
+        sourceDirective: directive,
+        evidenceResolved: false,
+        requiresHold: false,
+        placement: 'CENTER',
+      };
+    }
+  }
+
+  if (aiFamily === 'KINETIC_TYPOGRAPHY' && ctx.emphasisTarget) {
+    return {
+      family: 'KINETIC_TYPOGRAPHY',
+      template: 'KEYWORD_POP',
+      duration: Math.min(duration, 2.0),
+      params: buildKeywordPopParams(ctx, { mainWord: ctx.emphasisTarget.toUpperCase() }),
+      rationale: `AI Creative Intent accepted as concise text emphasis: ${aiIntent?.rationale || 'AI requested lightweight text emphasis.'}`,
+      sourceDirective: directive,
+      evidenceResolved: false,
+      requiresHold: false,
+      placement: 'UPPER_THIRD',
+    };
+  }
+
+  if (aiFamily === 'CTA' || aiVisualNeed === 'CTA_FOCUS') {
+    return {
+      family: 'CTA',
+      template: 'CTA_ACTION',
+      duration: Math.min(duration, 2.8),
+      params: buildCtaActionParams(ctx, ctaContent),
+      rationale: `AI Creative Intent accepted as CTA focus: ${aiIntent?.rationale || 'AI requested decisive action focus.'}`,
+      sourceDirective: directive,
+      evidenceResolved: false,
+      requiresHold: true,
+      placement: 'UPPER_THIRD',
+    };
+  }
+
+  if (aiFamily === 'PRODUCT') {
+    return {
+      family: 'PRODUCT_SHOWCASE',
+      template: 'PRODUCT_CARD',
+      duration: Math.min(duration, 3.2),
+      params: buildProductCardParams(ctx, productContent),
+      rationale: `AI Creative Intent accepted as product focus: ${aiIntent?.rationale || 'AI requested product/showcase focus.'}`,
+      sourceDirective: directive,
+      evidenceResolved: resolution.status === 'EXACT_EVIDENCE',
+      requiresHold: true,
+      placement: 'UPPER_THIRD',
+    };
+  }
+
+  // 2. HOOK MOMENT (0-3s)
+  if (role === 'hook' || adRole === 'hook') {
+    return {
+      family: 'KINETIC_TYPOGRAPHY',
+      template: 'KEYWORD_POP',
+      duration: Math.min(duration, 2.0),
+      params: buildKeywordPopParams(ctx),
+      rationale: '0-3s Hook pattern interrupt: deploying high-energy Keyword Pop punch.',
+      sourceDirective: directive,
+      evidenceResolved: false,
+      requiresHold: false,
+      placement: 'UPPER_THIRD',
+    };
+  }
 
   // 2. CTA MOMENT
   if (role === 'cta' || adRole === 'cta' || visualPurpose === 'CTA') {
@@ -412,21 +583,6 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
       duration: Math.min(duration, 2.8),
       params: buildClaimCardParams(ctx, claimContent),
       rationale: 'Conceptual insight detected: deploying Claim Card.',
-      sourceDirective: directive,
-      evidenceResolved: false,
-      requiresHold: false,
-      placement: 'UPPER_THIRD',
-    };
-  }
-
-  // 8. HOOK MOMENT (0-3s)
-  if (role === 'hook' || adRole === 'hook') {
-    return {
-      family: 'KINETIC_TYPOGRAPHY',
-      template: 'KEYWORD_POP',
-      duration: Math.min(duration, 2.0),
-      params: buildKeywordPopParams(ctx),
-      rationale: '0-3s Hook pattern interrupt: deploying high-energy Keyword Pop punch.',
       sourceDirective: directive,
       evidenceResolved: false,
       requiresHold: false,

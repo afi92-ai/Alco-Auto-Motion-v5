@@ -43,6 +43,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { fixWebmDuration } from '../engine/webmDurationFixer';
+import { attachFinalSceneRenderContract } from '../engine/renderContract';
 import { reconcileScenesToSourceDuration } from '../utils/sceneDurationReconciler';
 import { probeEncodedVideoBlob, VideoProbeResult } from '../engine/videoProber';
 import { ffmpegWasmExportService, EnvironmentDiagnostics } from '../engine/ffmpegWasmExportService';
@@ -612,6 +613,33 @@ export function buildRenderDiagnosticReport(
 
   const serverDiag = diag?.diagnostics || {};
   const parity = diag?.renderParity || serverDiag?.renderParity;
+  const contractTrace = parity?.finalRenderContractTrace;
+  const sfxSurvival = parity?.sfxSurvivalTrace;
+  const decisionParity = parity?.decisionContractParity;
+  const renderSafetyTrace = parity?.renderSafetyTrace || [];
+  const contractSceneLines = contractTrace?.sceneTrace?.flatMap((scene) => [
+    `Scene ${scene.sceneIndex}:`,
+    `  - Contract Present: ${scene.contractPresent ? 'YES' : 'NO'}`,
+    `  - Render Path: ${scene.renderPath}`,
+    `  - AI Creative Intent Present: ${scene.aiCreativeIntentPresent ? 'YES' : 'NO'}`,
+    `  - AI Decision Survival Visual: ${scene.aiDecisionSurvival?.visual || 'N/A'}`,
+    `  - AI Decision Survival Motion: ${scene.aiDecisionSurvival?.motion || 'N/A'}`,
+    `  - AI Decision Survival SFX: ${scene.aiDecisionSurvival?.sfx || 'N/A'}`,
+    `  - Final Visual Decision: ${scene.finalVisualDecision || 'N/A'}`,
+    `  - Final Visual Treatment: ${scene.finalVisualTreatment || 'none'}`,
+    `  - Treatment Rendered: ${scene.treatmentRendered ? 'YES' : 'NO'}`,
+    `  - Final Motion: ${scene.finalMotion || 'N/A'}`,
+    `  - Restraint Recommended: ${scene.restraintRecommended ? 'YES' : 'NO'}`,
+    `  - Talking Head Priority: ${scene.talkingHeadPriority || 'N/A'}`,
+    `  - Approved SFX: ${scene.approvedSfx || 'none'}`,
+    `  - SFX Timing: ${scene.sfxTiming !== undefined ? `${scene.sfxTiming.toFixed(3)}s` : 'N/A'}`,
+    `  - SFX Volume: ${scene.sfxVolume !== undefined ? scene.sfxVolume.toFixed(2) : 'N/A'}`,
+    `  - SFX Reached MP4 Renderer: ${scene.sfxReachedMp4Renderer ? 'YES' : 'NO'}`,
+    `  - SFX Synthesized: ${scene.sfxSynthesized ? 'YES' : 'NO'}`,
+    `  - SFX Mixed By FFmpeg: ${scene.sfxMixedByFfmpeg ? 'YES' : 'NO'}`,
+    `  - Render Safety Status: ${scene.renderSafetyStatus || 'UNMODIFIED'}`,
+    `  - Render Safety Reasons: ${scene.renderSafetyReasons && scene.renderSafetyReasons.length > 0 ? scene.renderSafetyReasons.join('; ') : 'None'}`,
+  ]) || [];
 
   const finalReadiness = evaluateFinalExportReadiness(
     context.auditResult || null,
@@ -824,6 +852,46 @@ export function buildRenderDiagnosticReport(
     `- Hook-Caption Collision: ${parity?.hookCaptionCollision !== undefined ? (parity.hookCaptionCollision ? 'YES (CRITICAL)' : 'NO (Top-Bottom Safe Split)') : 'NO'}`,
     `- Final Visual Polish Score: ${parity?.finalVisualPolishScore !== undefined ? `${parity.finalVisualPolishScore} / 100` : '100 / 100'}`,
     `- Recommended Design Fix: ${parity?.recommendedDesignFix || 'None (Fully Certified)'}`,
+    '',
+    '5.1. FINAL RENDER CONTRACT RUNTIME TRACE:',
+    `- Total Scene Count: ${contractTrace?.totalSceneCount ?? context.project.scenes.length}`,
+    `- Scenes With Final Render Contract: ${contractTrace?.scenesWithContract ?? context.project.scenes.filter((s) => Boolean(s.finalRenderContract)).length}`,
+    `- Scenes Without Final Render Contract: ${contractTrace?.scenesWithoutContract ?? context.project.scenes.filter((s) => !s.finalRenderContract).length}`,
+    `- Normal Contract Path Count: ${contractTrace?.normalContractPathCount ?? 'N/A'}`,
+    `- Legacy Fallback Path Count: ${contractTrace?.legacyFallbackPathCount ?? 'N/A'}`,
+    `- Legacy Fallback Scene IDs: ${contractTrace?.legacyFallbackSceneIds && contractTrace.legacyFallbackSceneIds.length > 0 ? contractTrace.legacyFallbackSceneIds.join(', ') : 'None'}`,
+    `- Contract Version: ${contractTrace?.contractVersion || 'N/A'}`,
+    ...(contractTrace?.legacyFallbackWarnings && contractTrace.legacyFallbackWarnings.length > 0 ? contractTrace.legacyFallbackWarnings : []),
+    ...(contractSceneLines.length > 0 ? contractSceneLines : ['- Per Scene Contract Trace: N/A']),
+    '',
+    '5.2. SFX SURVIVAL SUMMARY:',
+    `- AI SFX Intent Count: ${sfxSurvival?.aiSfxIntentCount ?? 'N/A'}`,
+    `- Approved SFX Contract Count: ${sfxSurvival?.approvedSfxContractCount ?? 'N/A'}`,
+    `- SFX Received By MP4 Renderer Count: ${sfxSurvival?.sfxReceivedByMp4RendererCount ?? 'N/A'}`,
+    `- SFX Synthesized Count: ${sfxSurvival?.sfxSynthesizedCount ?? 'N/A'}`,
+    `- SFX Mixed Count: ${sfxSurvival?.sfxMixedCount ?? 'N/A'}`,
+    `- SFX Rejected By Render Safety Count: ${sfxSurvival?.sfxRejectedByRenderSafetyCount ?? 'N/A'}`,
+    `- SFX Survival Status: ${sfxSurvival?.status || 'N/A'}`,
+    ...(sfxSurvival?.status === 'SFX_LOST_DURING_RENDER' ? [
+      'SFX SURVIVAL FAILURE',
+      `- Affected Scene IDs: ${sfxSurvival.failureSceneIds.length > 0 ? sfxSurvival.failureSceneIds.join(', ') : 'N/A'}`,
+      `- Failure Details: ${sfxSurvival.failureDetails.length > 0 ? sfxSurvival.failureDetails.join(' | ') : 'N/A'}`,
+    ] : []),
+    ...(sfxSurvival?.status === 'NO_SFX_INTENTIONALLY' ? ['- SFX Zero-State: NO_SFX_INTENTIONALLY, not a parity pass by empty comparison.'] : []),
+    '',
+    '5.3. DECISION CONTRACT PARITY:',
+    `- Decision Contract Parity Status: ${decisionParity?.status || 'N/A'}`,
+    '- Parity Type: DECISION PARITY ONLY (not pixel-level visual presentation parity)',
+    `- Visual Treatment Contract Match: ${decisionParity ? (decisionParity.visualTreatmentContractMatch ? 'YES' : 'NO') : 'N/A'}`,
+    `- Motion Contract Match: ${decisionParity ? (decisionParity.motionContractMatch ? 'YES' : 'NO') : 'N/A'}`,
+    `- SFX Contract Match: ${decisionParity ? (decisionParity.sfxContractMatch ? 'YES' : 'NO') : 'N/A'}`,
+    `- Restraint Contract Match: ${decisionParity ? (decisionParity.restraintContractMatch ? 'YES' : 'NO') : 'N/A'}`,
+    `- Decision Parity Reason: ${decisionParity?.reason || 'N/A'}`,
+    '',
+    '5.4. RENDER SAFETY TRACE:',
+    ...(renderSafetyTrace.length > 0
+      ? renderSafetyTrace.map((item) => `- Scene ${item.sceneId}: original approved decision [${item.originalApprovedDecision}] -> renderer result [${item.rendererResult}] because ${item.technicalReason}`)
+      : ['- No renderer safety modification/rejection recorded.']),
     '',
     '5.5. FINAL MP4 FRAME SAMPLING & VISUAL OVERLAY QA:',
     `- Final Frame Audit Passed: ${parity?.finalFrameAuditPassed !== undefined ? (parity.finalFrameAuditPassed ? 'PASSED (100% Certified Frame Quality)' : 'FAILED') : 'PASSED'}`,
@@ -2310,12 +2378,24 @@ echo "Render Selesai: output_alco_24fps.mp4"
       setRenderProgress(25);
 
       const sourceDur = detectedSourceDuration || currentProject.total_duration || 24;
-      let projectToRender = currentProject;
+      let projectToRender: AlcoEditingProject = {
+        ...currentProject,
+        scenes: currentProject.scenes.map((scene, idx) => attachFinalSceneRenderContract(scene, idx)),
+      };
+      projectToRender.finalRenderContracts = projectToRender.scenes
+        .map((scene) => scene.finalRenderContract)
+        .filter(Boolean) as NonNullable<AlcoEditingProject['finalRenderContracts']>;
       if (renderDurationMode === 'full_duration') {
-        const reconciliation = reconcileScenesToSourceDuration(currentProject.scenes, sourceDur);
+        const reconciliation = reconcileScenesToSourceDuration(projectToRender.scenes, sourceDur);
+        const reconciledScenes = reconciliation.reconciledScenes.map((scene, idx) =>
+          attachFinalSceneRenderContract(scene, idx, scene.finalRenderContract?.source || 'legacy_fallback')
+        );
         projectToRender = {
-          ...currentProject,
-          scenes: reconciliation.reconciledScenes,
+          ...projectToRender,
+          scenes: reconciledScenes,
+          finalRenderContracts: reconciledScenes
+            .map((scene) => scene.finalRenderContract)
+            .filter(Boolean) as NonNullable<AlcoEditingProject['finalRenderContracts']>,
           total_duration: reconciliation.finalTargetDuration,
         };
       }
@@ -3253,7 +3333,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
     detail: exportReadyDetail,
   };
 
-  const preRenderChecklist = [
+  const blockingPreRenderChecklist = [
     sourceVideoCheck,
     audioCheck,
     hookCheck,
@@ -3262,10 +3342,14 @@ echo "Render Selesai: output_alco_24fps.mp4"
     sfxCheck,
     creativeQualityCheck,
     renderCertificationCheck,
+  ];
+
+  const preRenderChecklist = [
+    ...blockingPreRenderChecklist,
     exportReadyCheck,
   ];
 
-  const hasFailCheck = preRenderChecklist.some((c) => c.status === 'FAIL');
+  const hasFailCheck = blockingPreRenderChecklist.some((c) => c.status === 'FAIL');
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 overflow-y-auto">
