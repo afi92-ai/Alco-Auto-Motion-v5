@@ -18,8 +18,10 @@ import {
   UserProofAsset,
   ContentRole,
   AdRole,
+  SubjectSpatialAnalysis,
+  SpatialRegionId,
 } from '../types';
-import type { VisualTreatmentPlan } from '../visualTreatments/types';
+import type { VisualTreatmentPlan, TreatmentPlacement } from '../visualTreatments/types';
 import { getPublicHeadline } from '../utils/headlineSanitizer';
 
 export type PrimaryAttentionElement =
@@ -72,7 +74,16 @@ export type CaptionTreatment = 'NORMAL' | 'COMPACT' | 'SUBDUED' | 'EMPHASIZED' |
 
 export type HeadlineTreatment = 'SHOW' | 'DELAYED' | 'SUPPRESSED';
 
-export type CompositionRegion = 'UPPER' | 'CENTER' | 'LOWER' | 'SUBJECT' | 'FULL_FRAME';
+export type CompositionRegion =
+  | 'UPPER'
+  | 'CENTER'
+  | 'LOWER'
+  | 'SUBJECT'
+  | 'FULL_FRAME'
+  | 'UPPER_LEFT'
+  | 'UPPER_RIGHT'
+  | 'SIDE_LEFT'
+  | 'SIDE_RIGHT';
 
 export interface CompositionRegionReservation {
   region: CompositionRegion;
@@ -114,7 +125,8 @@ export interface SharedCompositionContract {
 export interface VisualTreatmentLayerDecision {
   render: boolean;
   startAfterSec: number;
-  placement: VisualTreatmentPlan['placement'];
+  placement: TreatmentPlacement;
+  spatialPlacement?: SpatialRegionId;
   reason: string;
 }
 
@@ -140,6 +152,7 @@ export interface SceneCompositionProfile {
   hookFocalLockActive: boolean;
   hookFocalLockDurationSec: number;
   sharedComposition?: SharedCompositionContract;
+  spatialAnalysis?: SubjectSpatialAnalysis;
 
   reason: string;
 }
@@ -223,12 +236,46 @@ function buildSharedCompositionContract(profile: SceneCompositionProfile): Share
   const talkingHeadPrimary = profile.talkingHeadPriority === 'PRIMARY';
   const ctaActive = profile.primaryAttention === 'CTA_ACTION_BADGE';
   const treatmentSuppressed = profile.suppressedElements.includes('VISUAL_TREATMENT');
+  const spatial = profile.spatialAnalysis;
 
+  // Spatial awareness: if talent dominates frame (close-up / minimal negative space)
+  const isDominantTalent = Boolean(spatial?.isCloseUpOrDominant);
   const treatmentAllowed =
     !treatmentSuppressed &&
     !ctaActive &&
     profile.maxVisualLayers > 1 &&
     profile.compositionDensity !== 'MINIMAL';
+
+  // Determine preferred negative space region dynamically
+  let preferredRegion: CompositionRegion = 'UPPER';
+  if (spatial && spatial.is_talking_head) {
+    switch (spatial.recommendedPlacement) {
+      case 'upper_left':
+        preferredRegion = 'UPPER_LEFT';
+        break;
+      case 'upper_right':
+        preferredRegion = 'UPPER_RIGHT';
+        break;
+      case 'side_left':
+        preferredRegion = 'SIDE_LEFT';
+        break;
+      case 'side_right':
+        preferredRegion = 'SIDE_RIGHT';
+        break;
+      case 'lower_safe':
+        preferredRegion = 'LOWER';
+        break;
+      case 'center':
+        preferredRegion = 'CENTER';
+        break;
+      case 'upper':
+      default:
+        preferredRegion = isDominantTalent ? 'LOWER' : 'UPPER';
+        break;
+    }
+  } else if (upperReserved || talkingHeadPrimary) {
+    preferredRegion = 'CENTER';
+  }
 
   return {
     primaryFocalLayer: profile.primaryAttention,
@@ -249,21 +296,21 @@ function buildSharedCompositionContract(profile: SceneCompositionProfile): Share
       priority: profile.captionPriority,
       reason: 'Lower caption area remains reserved for spoken-message readability.',
     },
-    subjectProtectionRegion: talkingHeadPrimary
+    subjectProtectionRegion: (talkingHeadPrimary || Boolean(spatial?.is_talking_head))
       ? {
           region: 'SUBJECT',
           reservedBy: 'TALKING_HEAD',
           priority: profile.talkingHeadPriority,
-          reason: 'Talking-head delivery is the primary visual; large text-heavy cards should avoid the subject region.',
+          reason: spatial?.note || 'Talking-head delivery is the primary visual; protected head/face region must not be overlapped.',
         }
       : undefined,
     treatmentAvailability: {
       allowed: treatmentAllowed,
-      preferredRegion: upperReserved || talkingHeadPrimary ? 'CENTER' : 'UPPER',
+      preferredRegion,
       startAfterSec: Math.max(hookLockSec, upperHeadlineOwnershipSec),
       maxConcurrentVisualLayers: Math.max(0, profile.maxVisualLayers - 1),
       reason: treatmentAllowed
-        ? 'Visual treatments may support the focal message after reserved attention windows are respected.'
+        ? `Visual treatments allowed via Subject-Aware negative space [${preferredRegion}].`
         : 'Visual treatment is suppressed by the scene attention budget.',
     },
     evidenceAvailability: {
@@ -307,6 +354,16 @@ export function evaluateSceneComposition(
   options: CompositionEvaluationOptions = {}
 ): SceneCompositionProfile {
   const { availableUserAssets = [], index = 0, totalScenes = 1 } = options;
+  const spatialAnalysis = scene.spatial_analysis;
+
+  const budgetWithSpatial = (
+    p: Omit<SceneCompositionProfile, 'sharedComposition' | 'spatialAnalysis'>
+  ): SceneCompositionProfile => {
+    return applyAttentionBudget({
+      ...p,
+      spatialAnalysis,
+    });
+  };
 
   const role: ContentRole = scene.role || 'explanation';
   const adRole: AdRole = scene.adRole || 'insight';
@@ -343,7 +400,7 @@ export function evaluateSceneComposition(
 
     const secondary: SecondaryAttentionElement = hasUpperHeadline ? 'UPPER_HEADLINE' : 'NONE';
 
-    return applyAttentionBudget({
+    return budgetWithSpatial({
       primaryAttention: primary,
       secondaryAttention: secondary,
       supportingElements: ['CAPTION_NORMAL', 'SUBTLE_MOTION'],
@@ -373,7 +430,7 @@ export function evaluateSceneComposition(
       ? 'TALENT_TALKING_HEAD'
       : 'PROBLEM_EMOTION';
 
-    return applyAttentionBudget({
+    return budgetWithSpatial({
       primaryAttention: primary,
       secondaryAttention: 'PROBLEM_STATEMENT',
       supportingElements: ['CAPTION_NORMAL', 'SUBTLE_MOTION'],
@@ -407,7 +464,7 @@ export function evaluateSceneComposition(
           ? 'EVIDENCE_CARD'
           : 'EVIDENCE_SCREENSHOT';
 
-      return applyAttentionBudget({
+      return budgetWithSpatial({
         primaryAttention: proofType,
         secondaryAttention: 'KEY_METRIC_CLAIM',
         supportingElements: ['CAPTION_SUBDUED'],
@@ -437,7 +494,7 @@ export function evaluateSceneComposition(
       ? 'DATA_CARD_FALLBACK'
       : (hasTalkingHead ? 'TALENT_TALKING_HEAD' : 'EVIDENCE_METRIC');
 
-    return applyAttentionBudget({
+    return budgetWithSpatial({
       primaryAttention: fallbackPrimary,
       secondaryAttention: 'KEY_METRIC_CLAIM',
       supportingElements: ['CAPTION_COMPACT'],
@@ -463,7 +520,7 @@ export function evaluateSceneComposition(
   // 4. SOLUTION / DEMO SCENE HIERARCHY
   if (isSolutionOrDemo) {
     if (demoAssetAvailable) {
-      return applyAttentionBudget({
+      return budgetWithSpatial({
         primaryAttention: 'PRODUCT_DEMO',
         secondaryAttention: 'KEY_BENEFIT',
         supportingElements: ['CAPTION_COMPACT'],
@@ -491,7 +548,7 @@ export function evaluateSceneComposition(
       ? 'RELEVANT_BROLL'
       : (hasTalkingHead ? 'TALENT_TALKING_HEAD' : 'TALENT_TALKING_HEAD');
 
-    return applyAttentionBudget({
+    return budgetWithSpatial({
       primaryAttention: solutionPrimary,
       secondaryAttention: 'SOLUTION_HEADLINE',
       supportingElements: ['CAPTION_NORMAL'],
@@ -515,7 +572,7 @@ export function evaluateSceneComposition(
 
   // 5. OFFER SCENE HIERARCHY
   if (isOffer) {
-    return applyAttentionBudget({
+    return budgetWithSpatial({
       primaryAttention: 'OFFER_VALUE_STACK',
       secondaryAttention: 'MAIN_BENEFIT_ANCHOR',
       supportingElements: ['CAPTION_MINIMAL'],
@@ -541,7 +598,7 @@ export function evaluateSceneComposition(
 
   // 6. CTA SCENE HIERARCHY
   if (isCta) {
-    return applyAttentionBudget({
+    return budgetWithSpatial({
       primaryAttention: 'CTA_ACTION_BADGE',
       secondaryAttention: 'OFFER_REMINDER',
       supportingElements: ['CAPTION_MINIMAL'],
@@ -618,7 +675,7 @@ export function evaluateSceneComposition(
     suppressedForDefault.push('GENERIC_BROLL');
   }
 
-  return applyAttentionBudget({
+  return budgetWithSpatial({
     primaryAttention: defaultPrimary,
     secondaryAttention: defaultSecondary,
     supportingElements: ['CAPTION_NORMAL'],
@@ -791,10 +848,14 @@ function isTextHeavyTreatment(plan?: VisualTreatmentPlan): boolean {
   ].includes(plan.template);
 }
 
-function toTreatmentPlacement(region: CompositionRegion): VisualTreatmentPlan['placement'] {
+function toTreatmentPlacement(region: CompositionRegion): TreatmentPlacement {
   if (region === 'LOWER') return 'LOWER_THIRD';
   if (region === 'CENTER' || region === 'SUBJECT') return 'CENTER';
   if (region === 'FULL_FRAME') return 'FULL_SCREEN';
+  if (region === 'UPPER_LEFT') return 'UPPER_LEFT';
+  if (region === 'UPPER_RIGHT') return 'UPPER_RIGHT';
+  if (region === 'SIDE_LEFT') return 'SIDE_LEFT';
+  if (region === 'SIDE_RIGHT') return 'SIDE_RIGHT';
   return 'UPPER_THIRD';
 }
 
@@ -831,6 +892,17 @@ export function getVisualTreatmentCompositionDecision(
     };
   }
 
+  const spatial = profile.spatialAnalysis || scene.spatial_analysis;
+  // If dominant talent occupies frame with minimal negative space, suppress large multi-line list / flow overlays
+  if (spatial?.isCloseUpOrDominant && (plan.template === 'ANIMATED_LIST' || plan.template === 'ICON_NETWORK' || plan.template === 'BEFORE_AFTER')) {
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: 'LOWER_THIRD',
+      reason: 'Subject-Aware Protection: Dominant close-up talent requires clean talking-head delivery without large occluding graphics.',
+    };
+  }
+
   const hasUpperHeadline = profile.headlinePriority !== 'SUPPRESSED' && Boolean(getPublicHeadline(scene));
   const textHeavy = isTextHeavyTreatment(plan);
   const duplicateText = hasDuplicateSemanticText(scene, plan);
@@ -844,6 +916,7 @@ export function getVisualTreatmentCompositionDecision(
       render: false,
       startAfterSec,
       placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
+      spatialPlacement: spatial?.recommendedPlacement,
       reason: 'Hook temporal ownership is active; visual treatment waits until the focal lock releases.',
     };
   }
@@ -853,21 +926,26 @@ export function getVisualTreatmentCompositionDecision(
       render: false,
       startAfterSec,
       placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
+      spatialPlacement: spatial?.recommendedPlacement,
       reason: 'Text-heavy treatment duplicates the upper headline while talking-head delivery is primary.',
     };
   }
 
-  const placement = hasUpperHeadline && textHeavy
-    ? toTreatmentPlacement(shared.treatmentAvailability.preferredRegion)
-    : plan.placement;
+  let resolvedPlacement: TreatmentPlacement = plan.placement;
+  if (shared.treatmentAvailability.preferredRegion) {
+    resolvedPlacement = toTreatmentPlacement(shared.treatmentAvailability.preferredRegion);
+  } else if (hasUpperHeadline && textHeavy) {
+    resolvedPlacement = toTreatmentPlacement(shared.treatmentAvailability.preferredRegion);
+  }
 
   return {
     render: true,
     startAfterSec,
-    placement,
+    placement: resolvedPlacement,
+    spatialPlacement: spatial?.recommendedPlacement,
     reason: startAfterSec > 0
       ? 'Visual treatment is allowed after the hook-owned opening window.'
-      : 'Visual treatment is allowed by the shared composition contract.',
+      : 'Visual treatment is placed in safe negative space by the subject-aware composition engine.',
   };
 }
 

@@ -39,8 +39,13 @@ export function buildFinalSceneRenderContract(
       render: visualTreatmentDecision.render,
       startAfterSec: visualTreatmentDecision.startAfterSec,
       placement: visualTreatmentDecision.placement,
+      spatialPlacement: visualTreatmentDecision.spatialPlacement || scene.spatial_analysis?.recommendedPlacement,
+      spatialAnchor: scene.spatial_analysis?.availableNegativeSpaces?.find(
+        (ns) => ns.region === (visualTreatmentDecision.spatialPlacement || scene.spatial_analysis?.recommendedPlacement)
+      )?.bounds,
       reason: visualTreatmentDecision.reason,
     },
+    spatialAnalysis: scene.spatial_analysis,
     motion: {
       preset: scene.motion,
       scale: scene.motion_scale,
@@ -60,6 +65,7 @@ export function buildFinalSceneRenderContract(
       text: headlineText,
       style: scene.hook_style,
       layout: scene.hook_layout,
+      spatialPlacement: scene.spatial_analysis?.recommendedPlacement || 'upper',
     },
     captions: {
       caption: scene.caption,

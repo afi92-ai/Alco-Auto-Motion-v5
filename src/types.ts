@@ -277,13 +277,58 @@ export interface VisualCorrectionProfile {
 export interface TalkingHeadFraming {
   is_talking_head: boolean;
   confidence: number; // 0.0 to 1.0
-  face_center: { x: number; y: number }; // e.g. { x: 50, y: 34 }
+  face_center?: { x: number; y: number }; // e.g. { x: 50, y: 34 }
   eyeline_y_percent: number; // Upper 1/3 rule (ideal: 33%)
-  headroom_percent: number; // Headroom buffer (ideal: 12-15%)
+  headroom_percent?: number; // Headroom buffer (ideal: 12-15%)
   smart_reframe_scale: number; // Scaled to prevent face cutoffs (1.05x - 1.22x)
-  crop_shift_offset: { x: number; y: number }; // Calibrated offset to keep eyes centered
+  crop_shift_offset?: { x: number; y: number }; // Calibrated offset to keep eyes centered
+  head_safe_zone?: { top: number; bottom: number; left: number; right: number };
+  overlay_safe_placement?: 'upper' | 'lower_safe' | 'suppress';
   framing_mode: 'close_up_impact' | 'medium_talking_head' | 'wide_talking_head' | 'broll_overlay' | 'safe_fallback';
   protection_status: 'EYELINE_LOCKED' | 'FACE_SAFEGUARDED' | 'SAFE_FALLBACK';
+  note: string;
+}
+
+export type SpatialRegionId =
+  | 'upper'
+  | 'upper_left'
+  | 'upper_right'
+  | 'side_left'
+  | 'side_right'
+  | 'lower_safe'
+  | 'center'
+  | 'suppressed';
+
+export interface NormalizedRect {
+  x: number; // 0..100 percentage from left
+  y: number; // 0..100 percentage from top
+  width: number; // 0..100 percentage
+  height: number; // 0..100 percentage
+}
+
+export interface NegativeSpaceRegion {
+  region: SpatialRegionId;
+  bounds: NormalizedRect;
+  areaRatio: number; // 0..1 percentage of total canvas area
+  score: number; // 0..1 quality score for text/overlay readability
+  suitableFor: Array<'headline' | 'card' | 'badge' | 'caption'>;
+  description: string;
+}
+
+export interface SubjectSpatialAnalysis {
+  is_talking_head: boolean;
+  confidence: number; // 0..1
+  subjectBounds: NormalizedRect;
+  headProtectedRegion: NormalizedRect;
+  upperBodyRegion?: NormalizedRect;
+  safeClearancePadding: number; // % padding around head/subject (e.g. 5%)
+  occupancyRatio: number; // 0..1 proportion of frame filled by subject
+  isCloseUpOrDominant: boolean; // true if talent dominates frame (close-up or minimal negative space)
+  availableNegativeSpaces: NegativeSpaceRegion[];
+  recommendedPlacement: SpatialRegionId;
+  alternativePlacements: SpatialRegionId[];
+  overlayCapacity: 'FULL' | 'COMPACT_ONLY' | 'SIDE_ONLY' | 'MINIMAL_OR_SUPPRESS';
+  crowdingPenalty: number; // 0..1
   note: string;
 }
 
@@ -540,12 +585,15 @@ export interface FinalSceneRenderContract {
     speechEnd?: number;
     speechDuration?: number;
   };
+  spatialAnalysis?: SubjectSpatialAnalysis;
   visualDecision?: VisualDecision;
   visualTreatment?: {
     plan?: VisualTreatmentPlan;
     render: boolean;
     startAfterSec: number;
     placement?: VisualTreatmentPlan['placement'];
+    spatialPlacement?: SpatialRegionId;
+    spatialAnchor?: NormalizedRect;
     reason: string;
   };
   motion: {
@@ -567,6 +615,7 @@ export interface FinalSceneRenderContract {
     text?: string;
     style?: HookTextStyle;
     layout?: HookTextLayout;
+    spatialPlacement?: SpatialRegionId;
   };
   captions?: {
     caption: string;
@@ -648,6 +697,7 @@ export interface SceneEditPlan {
   camera_dynamics: CameraDynamics;
   editing_rhythm?: EditingRhythm;
   talking_head_framing?: TalkingHeadFraming;
+  spatial_analysis?: SubjectSpatialAnalysis;
   visual_correction?: VisualCorrectionProfile;
   headline?: string;
   key_phrase?: string;

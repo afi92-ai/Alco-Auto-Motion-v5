@@ -334,6 +334,16 @@ export interface VisualEvidenceResolution {
   reason: string;
 }
 
+export type TreatmentPlacement =
+  | 'CENTER'
+  | 'UPPER_THIRD'
+  | 'LOWER_THIRD'
+  | 'FULL_SCREEN'
+  | 'UPPER_LEFT'
+  | 'UPPER_RIGHT'
+  | 'SIDE_LEFT'
+  | 'SIDE_RIGHT';
+
 export interface VisualTreatmentPlan {
   family: TreatmentFamily;
   template: TreatmentTemplateType;
@@ -343,7 +353,7 @@ export interface VisualTreatmentPlan {
   sourceDirective?: VisualEvidenceDirective;
   evidenceResolved: boolean;
   requiresHold: boolean;
-  placement: 'CENTER' | 'UPPER_THIRD' | 'LOWER_THIRD' | 'FULL_SCREEN';
+  placement: TreatmentPlacement;
   variant?: VisualVariant;
 }
 

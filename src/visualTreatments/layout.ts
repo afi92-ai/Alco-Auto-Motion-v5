@@ -1,6 +1,14 @@
 import { TreatmentTemplateType, VisualVariant } from './types';
 
-export type PlacementType = 'UPPER_THIRD' | 'CENTER' | 'LOWER_THIRD' | 'FULL_SCREEN';
+export type PlacementType =
+  | 'UPPER_THIRD'
+  | 'CENTER'
+  | 'LOWER_THIRD'
+  | 'FULL_SCREEN'
+  | 'UPPER_LEFT'
+  | 'UPPER_RIGHT'
+  | 'SIDE_LEFT'
+  | 'SIDE_RIGHT';
 
 export interface Rect {
   x: number;
@@ -61,8 +69,8 @@ export function getSafeArea(
 }
 
 /**
- * Calculates centered and clamped rectangle for card placement.
- * Ensures the card stays strictly inside the safe area and never collides with bottom captions.
+ * Calculates positioned and clamped rectangle for card placement.
+ * Ensures the card stays strictly inside the safe area and negative space bounds.
  */
 export function getPlacementRect(
   placement: PlacementType,
@@ -74,12 +82,32 @@ export function getPlacementRect(
   const safe = getSafeArea(containerWidth, containerHeight);
   const scaleY = containerHeight / 1280;
 
-  const clampedW = Math.min(cardWidth, safe.usableWidth);
-  const clampedH = Math.min(cardHeight, safe.usableHeight);
-  const x = (containerWidth - clampedW) / 2;
+  const isFlank = placement === 'UPPER_LEFT' || placement === 'UPPER_RIGHT' || placement === 'SIDE_LEFT' || placement === 'SIDE_RIGHT';
+  const maxW = isFlank ? safe.usableWidth * 0.58 : safe.usableWidth;
 
+  const clampedW = Math.min(cardWidth, maxW);
+  const clampedH = Math.min(cardHeight, safe.usableHeight);
+
+  let x = (containerWidth - clampedW) / 2;
   let y: number;
+
   switch (placement) {
+    case 'UPPER_LEFT':
+      x = safe.left;
+      y = SAFE_AREA_CONFIG.UPPER_THIRD_Y * scaleY;
+      break;
+    case 'UPPER_RIGHT':
+      x = safe.right - clampedW;
+      y = SAFE_AREA_CONFIG.UPPER_THIRD_Y * scaleY;
+      break;
+    case 'SIDE_LEFT':
+      x = safe.left;
+      y = (SAFE_AREA_CONFIG.CENTER_Y + 40) * scaleY;
+      break;
+    case 'SIDE_RIGHT':
+      x = safe.right - clampedW;
+      y = (SAFE_AREA_CONFIG.CENTER_Y + 40) * scaleY;
+      break;
     case 'UPPER_THIRD':
       y = SAFE_AREA_CONFIG.UPPER_THIRD_Y * scaleY;
       break;

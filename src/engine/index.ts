@@ -24,6 +24,7 @@ import { runCreativeQualityGate } from './creativeQualityGate';
 import { runRenderCertification } from './renderCertification';
 import { STYLE_PRESET_PROFILES, getStyleProfile } from './styleProfiles';
 import { analyzeTalkingHeadScene, analyzeProjectTalkingHeadDominance } from './talkingHeadDirector';
+import { analyzeSubjectSpatialLayout } from './spatialAnalysisEngine';
 import { analyzeSceneVisualCorrection, summarizeProjectVisualQuality } from './lightingDirector';
 import { enrichSceneWithDecisionEngine } from './decisionEngine';
 import { recordAssetUsage } from './assetMatcher';
@@ -369,11 +370,25 @@ export function buildIntelligentEditPlan(
       visualEvidence
     );
 
-    // 9. Calculate Caption Display Mode
+    // 9. Calculate Subject Spatial Analysis & Negative Space
+    const spatialAnalysis = analyzeSubjectSpatialLayout(
+      {
+        id: seg.id || i + 1,
+        start: seg.start,
+        end: seg.end,
+        role,
+        caption: captionText,
+      } as Partial<SceneEditPlan>,
+      talkingHeadFraming,
+      brollDecision.broll,
+      visualEvidence
+    );
+
+    // 10. Calculate Caption Display Mode
     const captionDisplayMode = determineCaptionDisplayMode(role, captionGrammar, visualEvidence?.type);
 
     // Combine director notes
-    const combinedDirectorNote = [motionResult.directorNote, brollDecision.directorNote, editingRhythm.description, talkingHeadFraming.note, visualCorrection.note]
+    const combinedDirectorNote = [motionResult.directorNote, brollDecision.directorNote, editingRhythm.description, talkingHeadFraming.note, visualCorrection.note, spatialAnalysis.note]
       .filter(Boolean)
       .join(' ');
 
@@ -409,6 +424,7 @@ export function buildIntelligentEditPlan(
       editing_rhythm: editingRhythm,
       talking_head_framing: talkingHeadFraming,
       visual_correction: visualCorrection,
+      spatial_analysis: spatialAnalysis,
       asset_match: brollDecision.matchResult,
       visual_evidence_directive: visualEvidenceDirective,
       visual_evidence_resolution: visualEvidenceResolution,
