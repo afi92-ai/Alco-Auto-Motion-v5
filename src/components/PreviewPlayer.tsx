@@ -20,6 +20,7 @@ import {
   getCaptionPositionMetrics,
   calculateCaptionFontSize,
   getHighlightColorCategory,
+  resolveSceneSpeechTiming,
 } from '../engine/captionEngine';
 import { getFaceSafeOverlayPlacement } from '../engine/talkingHeadDirector';
 import { TALKING_HEAD_MOTION_CONFIG, resolveTalkingHeadMotionProfile, clampScale } from '../config/talkingHeadMotionConfig';
@@ -102,8 +103,8 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     ? getVisualTreatmentCompositionDecision(currentScene, visualTreatmentPlan, currentTime)
     : null;
   const visualTreatmentLocalTime = visualTreatmentPlan
-    ? Math.max(0, currentTime - (currentScene?.start || 0) - (visualTreatmentDecision?.startAfterSec || 0))
-    : 0;
+    ? currentTime - (currentScene?.start || 0) - (visualTreatmentDecision?.startAfterSec || 0)
+    : -1;
 
   useEffect(() => {
     setHasVideoError(false);
@@ -603,7 +604,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       return null;
     };
 
-    // Render Upper Hook Headline (Sanitized 3-6 words, Central HOOK_TEXT_STYLE_CONFIG, Pop-in 0.20s, Top Safe Zone)
+    // Render Upper Hook Headline (Strictly driven by FinalSceneRenderContract when present)
     const renderUpperHookHeadline = () => {
       if (viewMode === 'raw' || !currentScene) return null;
       const contractHeadline = currentScene.finalRenderContract?.headline;
@@ -617,11 +618,11 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       // Show during first 2.8 seconds of the scene (priority 0-3s hook)
       if (sceneElapsed < 0 || sceneElapsed > Math.min(2.8, sceneEnd - sceneStart)) return null;
 
-      const headline = getPublicHeadline(currentScene);
+      const headline = contractHeadline ? contractHeadline.text : getPublicHeadline(currentScene);
       if (!headline) return null;
 
-      const style = resolveHookStyle(currentScene);
-      const layout = resolveHookLayout(currentScene);
+      const style = contractHeadline?.style || resolveHookStyle(currentScene);
+      const layout = contractHeadline?.layout || resolveHookLayout(currentScene);
       const fontConfig = getHookFontConfig(style);
 
       const words = headline.split(' ').filter(Boolean);
@@ -635,11 +636,12 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
         highlightIdx = words.length > 2 ? Math.floor(words.length / 2) : words.length - 1;
       }
 
-      // Check face protection positioning
       const isCloseUpFace = currentScene.talking_head_framing?.framing_mode === 'close_up_impact' ||
         (currentScene.talking_head_framing?.eyeline_y_percent !== undefined && currentScene.talking_head_framing.eyeline_y_percent < 28);
 
-      const contractPlacement = contractHeadline?.spatialPlacement && contractHeadline.spatialPlacement !== 'suppressed'
+      const approvedAnchor = contractHeadline?.spatialAnchor;
+      const hasApprovedAnchor = Boolean(approvedAnchor && approvedAnchor.width > 0 && approvedAnchor.height > 0);
+      const contractPlacement = !hasApprovedAnchor && contractHeadline?.spatialPlacement && contractHeadline.spatialPlacement !== 'suppressed'
         ? getSpatialPlacementClasses(contractHeadline.spatialPlacement)
         : null;
       const topPositionClass = contractPlacement?.containerClass || (isCloseUpFace ? 'top-3 sm:top-4' : 'top-6 sm:top-8 md:top-10');
@@ -647,7 +649,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       // Pop-in Animation (0.20s ease-out, scale 0.92 -> 1.00, translateY 12px -> 0px, opacity 0 -> 1)
       const animDuration = (fontConfig.animDurationMs || 200) / 1000;
       const animProgress = Math.min(1, Math.max(0, sceneElapsed / animDuration));
-      
+
       const exitStart = Math.min(2.6, sceneEnd - sceneStart - 0.3);
       let opacity = 1;
       if (sceneElapsed < animDuration) {
@@ -659,32 +661,72 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       const scale = sceneElapsed < animDuration ? 0.92 + (1.00 - 0.92) * Math.sin(animProgress * Math.PI / 2) : 1.0;
       const translateY = sceneElapsed < animDuration ? 12 * (1 - Math.sin(animProgress * Math.PI / 2)) : 0;
 
-      let alignClass = contractPlacement?.alignClass || 'items-center text-center';
-      if (layout === 'left_editorial') {
+      const sp = contractHeadline?.spatialPlacement;
+      let alignClass =
+        sp === 'upper_left' || sp === 'side_left'
+          ? 'items-start text-left justify-center'
+          : sp === 'upper_right' || sp === 'side_right'
+          ? 'items-end text-right justify-center'
+          : contractPlacement?.alignClass || 'items-center text-center justify-center';
+      if (!hasApprovedAnchor && layout === 'left_editorial') {
         alignClass = 'items-start text-left pl-6 sm:pl-10 pr-12';
       }
 
       // Exact resolution scale calculation (720p base canvas -> frameWidth px)
-      const scaleFactor = (frameWidth || 340) / 720;
+      const effectiveFrameWidth = frameWidth || 340;
+      const effectiveFrameHeight = Math.round(effectiveFrameWidth * (16 / 9));
+      const scaleFactor = effectiveFrameWidth / 720;
       const baseTargetPt = isCloseUpFace ? fontConfig.fontSize.assPtFaceProtected : fontConfig.fontSize.assPt;
       const minPreviewPx = style === 'fast_tiktok' ? 32 :
                            (style === 'clean_creator' || style === 'premium_authority') ? 30 : 28;
 
-      const mainFontSizePx = Math.max(minPreviewPx, Math.round(baseTargetPt * scaleFactor));
-      const splitTopPx = Math.max(minPreviewPx + 4, Math.round(baseTargetPt * 1.25 * scaleFactor));
-      const splitBottomPx = Math.max(16, Math.round(baseTargetPt * 0.65 * scaleFactor));
-      const stackedPx = Math.max(minPreviewPx - 2, Math.round(baseTargetPt * 0.92 * scaleFactor));
+      let mainFontSizePx = Math.max(minPreviewPx, Math.round(baseTargetPt * scaleFactor));
+      if (hasApprovedAnchor && approvedAnchor) {
+        const anchorWpx = (approvedAnchor.width / 100) * effectiveFrameWidth;
+        const anchorHpx = (approvedAnchor.height / 100) * effectiveFrameHeight;
+        const estimatedLineCount = layout === 'stacked_punch' || layout === 'split_emphasis' ? 2 : (approvedAnchor.width < 55 ? 2 : 1);
+        const maxCharsPerLine = Math.max(4, Math.ceil(headline.length / estimatedLineCount));
+        const maxFontByWidth = (anchorWpx * 0.88) / (maxCharsPerLine * 0.62);
+        const maxFontByHeight = (anchorHpx * 0.82) / (estimatedLineCount * (fontConfig.lineHeight || 1.15));
+        const maxAllowedPx = Math.max(12, Math.floor(Math.min(maxFontByWidth, maxFontByHeight)));
+        mainFontSizePx = Math.min(mainFontSizePx, maxAllowedPx);
+      }
+
+      const splitTopPx = Math.max(14, Math.round(mainFontSizePx * 1.15));
+      const splitBottomPx = Math.max(11, Math.round(mainFontSizePx * 0.68));
+      const stackedPx = Math.max(12, Math.round(mainFontSizePx * 0.92));
+
+      const containerPositionClass = hasApprovedAnchor
+        ? `absolute overflow-hidden px-1.5 flex flex-col ${alignClass} z-40 pointer-events-none transition-all duration-150`
+        : `absolute ${topPositionClass} ${contractPlacement ? '' : 'inset-x-0'} px-3 sm:px-6 flex flex-col ${alignClass} z-40 pointer-events-none transition-all duration-150`;
+
+      const containerStyle: React.CSSProperties = hasApprovedAnchor && approvedAnchor
+        ? {
+            left: `${approvedAnchor.x}%`,
+            top: `${approvedAnchor.y}%`,
+            width: `${approvedAnchor.width}%`,
+            height: `${approvedAnchor.height}%`,
+            opacity,
+            transform: `translateY(${translateY}px) scale(${scale})`,
+          }
+        : {
+            opacity,
+            transform: `translateY(${translateY}px) scale(${scale})`,
+          };
 
       return (
         <div
-          className={`absolute ${topPositionClass} ${contractPlacement ? '' : 'inset-x-0'} px-3 sm:px-6 flex flex-col ${alignClass} z-40 pointer-events-none transition-all duration-150`}
-          style={{
-            opacity,
-            transform: `translateY(${translateY}px) scale(${scale})`,
-          }}
+          className={containerPositionClass}
+          style={containerStyle}
         >
           <h2
-            className={`${fontConfig.strokeClassTailwind} text-center ${layout === 'left_editorial' ? 'text-left' : ''} max-w-[96%] select-none font-bold uppercase`}
+            className={`${fontConfig.strokeClassTailwind} ${
+              sp === 'upper_left' || sp === 'side_left' || layout === 'left_editorial'
+                ? 'text-left'
+                : sp === 'upper_right' || sp === 'side_right'
+                ? 'text-right'
+                : 'text-center'
+            } max-w-full select-none font-bold uppercase break-words`}
             style={{
               fontFamily: fontConfig.fontFamily,
               letterSpacing: fontConfig.letterSpacing,
@@ -693,7 +735,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
             }}
           >
             {layout === 'split_emphasis' ? (
-              <div className="flex flex-col items-center">
+              <div className={`flex flex-col ${sp === 'upper_left' || sp === 'side_left' ? 'items-start' : sp === 'upper_right' || sp === 'side_right' ? 'items-end' : 'items-center'}`}>
                 <span
                   className={`${fontConfig.highlightTailwind} uppercase font-black drop-shadow-[0_0_12px_rgba(250,204,21,0.8)]`}
                   style={{ fontSize: `${splitTopPx}px` }}
@@ -708,7 +750,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                 </span>
               </div>
             ) : layout === 'stacked_punch' && words.length > 2 ? (
-              <div className="flex flex-col items-center space-y-0.5" style={{ fontSize: `${stackedPx}px` }}>
+              <div className={`flex flex-col ${sp === 'upper_left' || sp === 'side_left' ? 'items-start' : sp === 'upper_right' || sp === 'side_right' ? 'items-end' : 'items-center'} space-y-0.5`} style={{ fontSize: `${stackedPx}px` }}>
                 <span className="uppercase">
                   {words.slice(0, Math.ceil(words.length / 2)).map((word, idx) => {
                     const isHL = idx === highlightIdx;
@@ -716,7 +758,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                       <span
                         key={idx}
                         className={isHL ? `${fontConfig.highlightTailwind} font-black inline-block transform scale-105 transition-transform drop-shadow-[0_0_14px_rgba(250,204,21,0.85)]` : fontConfig.baseTextColorTailwind}
-                        style={isHL ? { fontSize: '1.12em' } : undefined}
+                        style={isHL ? { fontSize: '1.08em' } : undefined}
                       >
                         {word}{' '}
                       </span>
@@ -731,7 +773,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                       <span
                         key={idx}
                         className={isHL ? `${fontConfig.highlightTailwind} font-black inline-block transform scale-105 transition-transform drop-shadow-[0_0_14px_rgba(250,204,21,0.85)]` : fontConfig.baseTextColorTailwind}
-                        style={isHL ? { fontSize: '1.12em' } : undefined}
+                        style={isHL ? { fontSize: '1.08em' } : undefined}
                       >
                         {word}{' '}
                       </span>
@@ -748,7 +790,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                     <span
                       key={idx}
                       className={isHL ? `${fontConfig.highlightTailwind} font-black inline-block transform scale-105 transition-transform drop-shadow-[0_0_14px_rgba(250,204,21,0.85)]` : fontConfig.baseTextColorTailwind}
-                      style={isHL ? { fontSize: '1.12em' } : undefined}
+                      style={isHL ? { fontSize: '1.08em' } : undefined}
                     >
                       {word}{' '}
                     </span>
@@ -761,52 +803,56 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       );
     };
 
-  // Render Real-Time Dynamic Short Video Captions (Face-Safe, Max 2 Lines, Adaptive Safe Zone)
+  // Render Real-Time Dynamic Short Video Captions (Strictly bounded by valid caption interval & contract)
   const renderActiveCaptions = () => {
     if (viewMode === 'raw' || !currentScene?.caption || currentScene.role === 'continuation') return null;
+    if (currentScene.finalRenderContract?.captions?.render === false) return null;
 
-    const speechStart = typeof currentScene.speech_start === 'number' ? currentScene.speech_start : currentScene.start;
-    const speechEnd = typeof currentScene.speech_end === 'number' ? currentScene.speech_end : currentScene.end;
-    const speechDur = typeof currentScene.speech_duration === 'number' && currentScene.speech_duration > 0
-      ? currentScene.speech_duration
-      : Math.max(0.1, speechEnd - speechStart);
+    const contractTiming = currentScene.finalRenderContract?.timing;
+    const contractCaptions = currentScene.finalRenderContract?.captions;
+    const resolvedTiming = resolveSceneSpeechTiming(currentScene);
+
+    const speechStart = contractTiming?.speechStart ?? resolvedTiming.speechStart;
+    const speechDur = contractTiming?.speechDuration ?? resolvedTiming.speechDuration;
+    const timingSource = contractTiming?.timingSource ?? contractCaptions?.timingSource ?? resolvedTiming.timingSource;
+    const wordTimings = contractCaptions?.wordTimings || currentScene.word_timings;
     const speechElapsed = currentTime - speechStart;
 
-    // Silence gap & boundary protection: do not display captions during leading/trailing visual gap
-    if (speechElapsed < -0.05 || speechElapsed > speechDur + 0.15) {
+    if (speechElapsed < 0 || speechElapsed > speechDur) {
       return null;
     }
 
-    const text = currentScene.caption;
+    const text = contractCaptions?.text || currentScene.caption;
     const grammar = currentScene.caption_grammar || 'KEYWORD_EMPHASIS';
     const role = currentScene.role || 'explanation';
     const intensity = currentScene.editing_intensity || 'MEDIUM';
 
-    const displayMode = currentScene.caption_display_mode || determineCaptionDisplayMode(role, grammar, currentScene.visual_evidence?.type, activeSceneIndex);
+    const displayMode = contractCaptions?.displayMode || currentScene.caption_display_mode || determineCaptionDisplayMode(role, grammar, currentScene.visual_evidence?.type, activeSceneIndex);
 
-    // Dynamic Time-Chunking: Returns active 3-5 word page (wrapped in max 2 lines, 2-3 words per line)
+    // Dynamic Time-Chunking: Strictly hides outside valid chunk intervals
     const { activeChunk, activeWordIdx, isWithinSpeechWindow } = getActiveCaptionChunk(
       text,
-      currentScene.word_timings,
-      Math.max(0, speechElapsed),
+      wordTimings,
+      speechElapsed,
       speechDur,
-      displayMode
+      displayMode,
+      timingSource
     );
 
-    if (!isWithinSpeechWindow && (speechElapsed < 0 || speechElapsed > speechDur)) {
+    if (!isWithinSpeechWindow || !activeChunk.text) {
       return null;
     }
 
     const wrappedLines = activeChunk.wrappedLines;
 
-    // Step 9.2: Adaptive Positioning & Collision Avoidance
-    const hasUpperHead = shouldRenderUpperHeadline(currentScene);
+    const hasUpperHead = currentScene.finalRenderContract?.headline
+      ? Boolean(currentScene.finalRenderContract.headline.render && currentScene.finalRenderContract.headline.spatialPlacement !== 'suppressed')
+      : shouldRenderUpperHeadline(currentScene);
     const hasEvidence = Boolean(currentScene.visual_evidence);
     const hasBrollMedia = Boolean(currentScene.broll);
-    const adaptivePosition = currentScene.caption_adaptive_position || resolveCaptionAdaptivePosition(currentScene, hasUpperHead, hasEvidence, hasBrollMedia);
+    const adaptivePosition = contractCaptions?.adaptivePosition || currentScene.caption_adaptive_position || resolveCaptionAdaptivePosition(currentScene, hasUpperHead, hasEvidence, hasBrollMedia);
     const posMetrics = getCaptionPositionMetrics(adaptivePosition);
 
-    // Step 9.2: Typography Rule & Font Size Intelligence
     const fontMetrics = calculateCaptionFontSize(
       text,
       wrappedLines.length,
@@ -814,8 +860,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       displayMode
     );
 
-    // Step 9.4B.2: Composition Profile Caption Treatment
-    const captionTreatment = getEffectiveCaptionTreatment(currentScene);
+    const captionTreatment = contractCaptions?.treatment || getEffectiveCaptionTreatment(currentScene);
     const suppressExcessiveHighlights = isElementSuppressed('EXCESSIVE_CAPTION_HIGHLIGHTS', currentScene.composition_profile);
 
     let containerPos = posMetrics.posClass;
@@ -849,16 +894,31 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     }
 
     const customPosY = currentScene.captionPositionY ?? (currentScene as any).caption_position_y;
+    const reservedCaptionRegion = contractCaptions?.reservedRegion || currentScene.spatial_analysis?.reservedCaptionRegion;
+    const useReservedBounds = Boolean(
+      !(typeof customPosY === 'number' && customPosY > 0) &&
+      reservedCaptionRegion &&
+      reservedCaptionRegion.width > 0 &&
+      reservedCaptionRegion.height > 0
+    );
+
     const customPosStyle: React.CSSProperties = typeof customPosY === 'number' && customPosY > 0
       ? { top: `${customPosY}%`, transform: 'translateY(-50%)', left: '0.75rem', right: '0.75rem' }
+      : useReservedBounds && reservedCaptionRegion
+      ? {
+          left: `${reservedCaptionRegion.x}%`,
+          top: `${reservedCaptionRegion.y}%`,
+          width: `${reservedCaptionRegion.width}%`,
+          height: `${reservedCaptionRegion.height}%`,
+        }
       : {};
 
     return (
       <div
         style={customPosStyle}
-        className={`absolute ${typeof customPosY === 'number' && customPosY > 0 ? '' : containerPos} flex flex-col items-center justify-center text-center pointer-events-none z-30 transition-all duration-200`}
+        className={`absolute ${(typeof customPosY === 'number' && customPosY > 0) || useReservedBounds ? '' : containerPos} flex flex-col items-center justify-center text-center pointer-events-none z-30 transition-all duration-200`}
       >
-        <div className={`px-2 py-1 max-w-[96%] ${containerStyle}`}>
+        <div className={`px-2 py-1 max-w-full ${containerStyle}`}>
           <div
             className={`leading-snug text-white flex flex-col items-center justify-center space-y-1.5 ${fontMetrics.fontWeight} ${fontMetrics.tracking}`}
             style={{
@@ -871,7 +931,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                 {line.words.map((wObj) => {
                   const i = wObj.globalIndex;
                   const word = wObj.word;
-                  const wt = currentScene.word_timings?.[i];
+                  const wt = wordTimings?.[i];
                   const isHighlight = Boolean(wt?.isHighlight) && !suppressExcessiveHighlights;
                   const isCurrentlySpoken = i === activeWordIdx;
                   const cat = wt?.marketingCategory || 'general';
@@ -1141,11 +1201,14 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
               {renderUpperHookHeadline()}
               {renderSafeInternalVisualLayer()}
               {renderVisualEvidenceOverlay()}
-              {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && (
+              {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
                 <VisualTreatmentOverlay
                   plan={visualTreatmentPlan}
                   currentTimeInScene={visualTreatmentLocalTime}
                   placementOverride={visualTreatmentDecision.placement}
+                  spatialAnchor={visualTreatmentDecision.spatialAnchor}
+                  renderOverride={visualTreatmentDecision.render}
+                  suppressed={visualTreatmentDecision.spatialPlacement === 'suppressed'}
                 />
               )}
               {renderActiveCaptions()}
@@ -1216,11 +1279,14 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
             {renderUpperHookHeadline()}
             {renderSafeInternalVisualLayer()}
             {renderVisualEvidenceOverlay()}
-            {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && (
+            {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
               <VisualTreatmentOverlay
                 plan={visualTreatmentPlan}
                 currentTimeInScene={visualTreatmentLocalTime}
                 placementOverride={visualTreatmentDecision.placement}
+                spatialAnchor={visualTreatmentDecision.spatialAnchor}
+                renderOverride={visualTreatmentDecision.render}
+                suppressed={visualTreatmentDecision.spatialPlacement === 'suppressed'}
               />
             )}
             {renderActiveCaptions()}

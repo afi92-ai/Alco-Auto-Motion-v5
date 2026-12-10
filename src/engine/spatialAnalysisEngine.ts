@@ -18,6 +18,7 @@ import {
   NormalizedRect,
   SpatialRegionId,
 } from '../types';
+import { calculateCaptionLineWrapping, resolveCaptionAdaptivePosition } from './captionEngine';
 
 /**
  * Computes bounding rectangle intersection area
@@ -49,13 +50,70 @@ function shrinkRectByPadding(rect: NormalizedRect, padding: number): NormalizedR
   };
 }
 
+/**
+ * Computes conservative normalized 0..100 caption reservation bounds when captions are active.
+ * Respects adaptive placement (LOWER / CENTER-LOW / UPPER-LOW), line count, font size, and breathing clearance.
+ */
+export function buildReservedCaptionRegion(
+  scene?: Partial<SceneEditPlan> | any,
+  hasUpperHeadline: boolean = false,
+  hasVisualEvidence: boolean = false,
+  hasBroll: boolean = false
+): NormalizedRect | undefined {
+  const cleanCaption = String(scene?.caption || '').replace(/\s+/g, ' ').trim();
+  if (!cleanCaption) return undefined;
+
+  const position =
+    scene?.caption_adaptive_position ||
+    resolveCaptionAdaptivePosition(scene, hasUpperHeadline, hasVisualEvidence, hasBroll);
+
+  const lines = calculateCaptionLineWrapping(cleanCaption, 3, false);
+  const lineCount = Math.max(1, Math.min(3, lines.length || (cleanCaption.split(/\s+/).length > 3 ? 2 : 1)));
+  const fontPt = Number(scene?.caption_font_size_pt || 42);
+  const fontScaleFactor = fontPt > 44 ? 1.1 : fontPt < 36 ? 0.9 : 1.0;
+
+  // Height includes 2-3% padding box + vertical clearance above caption text
+  const rawHeight = (lineCount === 1 ? 13 : lineCount === 2 ? 18 : 22) * fontScaleFactor;
+  const height = Math.round(Math.min(26, Math.max(12, rawHeight)) * 10) / 10;
+
+  let y = 74;
+  if (position === 'UPPER-LOW' || position === 'UPPER_LOW') {
+    y = Math.max(46, Math.round((62 - height) * 10) / 10);
+  } else if (position === 'CENTER-LOW' || position === 'CENTER_LOW') {
+    y = Math.max(54, Math.round((76 - height) * 10) / 10);
+  } else {
+    // LOWER spans both Preview (~bottom-12..16 + padding) and ASS (~y:72..92)
+    y = Math.max(66, Math.round((91 - height) * 10) / 10);
+  }
+
+  return {
+    x: 6,
+    y,
+    width: 88,
+    height,
+  };
+}
+
 function pushValidatedNegativeSpace(
   regions: NegativeSpaceRegion[],
   candidate: NegativeSpaceRegion,
   headProtectedRegion: NormalizedRect,
   clearancePadding: number,
-  isTalkingHead: boolean
+  isTalkingHead: boolean,
+  reservedCaptionRegion?: NormalizedRect
 ): void {
+  if (reservedCaptionRegion && reservedCaptionRegion.width > 0 && reservedCaptionRegion.height > 0) {
+    const captionWithClearance: NormalizedRect = {
+      x: Math.max(0, reservedCaptionRegion.x - 1),
+      y: Math.max(0, reservedCaptionRegion.y - 2),
+      width: Math.min(100, reservedCaptionRegion.width + 2),
+      height: Math.min(100, reservedCaptionRegion.height + 3),
+    };
+    if (calculateRectOverlapArea(candidate.bounds, captionWithClearance) > 0) {
+      return;
+    }
+  }
+
   if (!isTalkingHead || headProtectedRegion.width <= 0 || headProtectedRegion.height <= 0) {
     regions.push(candidate);
     return;
@@ -76,7 +134,7 @@ function pushValidatedNegativeSpace(
     ...candidate,
     bounds: shrinkRectByPadding(candidate.bounds, Math.min(2, clearancePadding / 2)),
     score: Math.round(candidate.score * 100) / 100,
-    description: `${candidate.description} Heuristic subject-protected rectangle verified clear of estimated head region.`,
+    description: `${candidate.description} Heuristic subject-protected rectangle verified clear of estimated head region and active caption zone.`,
   });
 }
 
@@ -87,7 +145,8 @@ export function computeNegativeSpaceRegions(
   subjectBounds: NormalizedRect,
   headProtectedRegion: NormalizedRect,
   occupancyRatio: number,
-  cropX: number
+  cropX: number,
+  reservedCaptionRegion?: NormalizedRect
 ): NegativeSpaceRegion[] {
   const regions: NegativeSpaceRegion[] = [];
   const isTalkingHead = headProtectedRegion.width > 0 && headProtectedRegion.height > 0;
@@ -108,7 +167,7 @@ export function computeNegativeSpaceRegions(
     score: Math.round(upperScore * 100) / 100,
     suitableFor: ['headline', 'badge', 'card'],
     description: 'Top center negative space above speaker head with headroom clearance.',
-  }, headProtectedRegion, clearancePadding, isTalkingHead);
+  }, headProtectedRegion, clearancePadding, isTalkingHead, reservedCaptionRegion);
 
   // 2. Upper-Left Negative Space (Y: 6% - 30%, X: 4% - 44%)
   const leftClearance = headProtectedRegion.x;
@@ -125,7 +184,7 @@ export function computeNegativeSpaceRegions(
     score: Math.round(upperLeftScore * 100) / 100,
     suitableFor: ['headline', 'badge', 'card'],
     description: 'Upper-left negative space corridor with strong horizontal clearance from speaker.',
-  }, headProtectedRegion, clearancePadding, isTalkingHead);
+  }, headProtectedRegion, clearancePadding, isTalkingHead, reservedCaptionRegion);
 
   // 3. Upper-Right Negative Space (Y: 6% - 30%, X: 56% - 96%)
   const rightClearance = 100 - (headProtectedRegion.x + headProtectedRegion.width);
@@ -142,7 +201,7 @@ export function computeNegativeSpaceRegions(
     score: Math.round(upperRightScore * 100) / 100,
     suitableFor: ['headline', 'badge', 'card'],
     description: 'Upper-right negative space corridor with strong horizontal clearance from speaker.',
-  }, headProtectedRegion, clearancePadding, isTalkingHead);
+  }, headProtectedRegion, clearancePadding, isTalkingHead, reservedCaptionRegion);
 
   // 4. Side-Left Negative Space (Y: 24% - 56%, X: 4% - 38%)
   const sideLeftScore = subjectBounds.x >= 32
@@ -158,7 +217,7 @@ export function computeNegativeSpaceRegions(
     score: Math.round(sideLeftScore * 100) / 100,
     suitableFor: ['card', 'badge'],
     description: 'Mid-height flank on the left side of talent.',
-  }, headProtectedRegion, clearancePadding, isTalkingHead);
+  }, headProtectedRegion, clearancePadding, isTalkingHead, reservedCaptionRegion);
 
   // 5. Side-Right Negative Space (Y: 24% - 56%, X: 62% - 96%)
   const sideRightEdge = subjectBounds.x + subjectBounds.width;
@@ -175,18 +234,29 @@ export function computeNegativeSpaceRegions(
     score: Math.round(sideRightScore * 100) / 100,
     suitableFor: ['card', 'badge'],
     description: 'Mid-height flank on the right side of talent.',
-  }, headProtectedRegion, clearancePadding, isTalkingHead);
+  }, headProtectedRegion, clearancePadding, isTalkingHead, reservedCaptionRegion);
 
-  // 6. Lower Safe Zone (Y: 70% - 84%, X: 8% - 92%)
+  // 6. Lower Safe Zone (never overlaps active reservedCaptionRegion or protected head)
   const lowerSafeScore = occupancyRatio < 0.60 ? 0.90 : 0.75;
-  pushValidatedNegativeSpace(regions, {
-    region: 'lower_safe',
-    bounds: { x: 8, y: 70, width: 84, height: 14 },
-    areaRatio: 0.12,
-    score: Math.round(lowerSafeScore * 100) / 100,
-    suitableFor: ['caption', 'card', 'badge'],
-    description: 'Lower third buffer above caption reservation with minimum face intrusion risk.',
-  }, headProtectedRegion, clearancePadding, isTalkingHead);
+  const lowerSafeBounds: NormalizedRect = reservedCaptionRegion
+    ? {
+        x: 8,
+        y: Math.max(54, Math.round((reservedCaptionRegion.y - 14) * 10) / 10),
+        width: 84,
+        height: 11,
+      }
+    : { x: 8, y: 70, width: 84, height: 14 };
+
+  if (!reservedCaptionRegion || lowerSafeBounds.y + lowerSafeBounds.height <= reservedCaptionRegion.y - 2) {
+    pushValidatedNegativeSpace(regions, {
+      region: 'lower_safe',
+      bounds: lowerSafeBounds,
+      areaRatio: 0.10,
+      score: Math.round(lowerSafeScore * 100) / 100,
+      suitableFor: ['card', 'badge', 'headline'],
+      description: 'Lower safe band strictly above reserved caption corridor with head clearance.',
+    }, headProtectedRegion, clearancePadding, isTalkingHead, reservedCaptionRegion);
+  }
 
   // 7. Center Negative Space (Only valid for non-dominant talent / b-roll)
   const centerScore = occupancyRatio < 0.25 ? 0.95 : 0.10;
@@ -197,7 +267,7 @@ export function computeNegativeSpaceRegions(
     score: Math.round(centerScore * 100) / 100,
     suitableFor: ['card', 'headline'],
     description: 'Central viewport area, reserved for low-occupancy or B-roll frames.',
-  }, headProtectedRegion, clearancePadding, isTalkingHead);
+  }, headProtectedRegion, clearancePadding, isTalkingHead, reservedCaptionRegion);
 
   return regions;
 }
@@ -214,27 +284,31 @@ export function analyzeSubjectSpatialLayout(
   const isFullBroll = broll?.overlay_style === 'full' || Boolean(scene.broll?.sourceUrl && scene.broll?.overlay_style === 'full');
   const isScreenProof = visualEvidence?.type === 'SCREEN_DEMO' || visualEvidence?.type === 'SCREEN_PROOF';
   const isTalkingHead = Boolean(framing?.is_talking_head && framing?.protection_status !== 'SAFE_FALLBACK' && !isFullBroll && !isScreenProof);
+  const reservedCaptionRegion = buildReservedCaptionRegion(scene, false, Boolean(visualEvidence), Boolean(broll));
 
   // 1. Fallback for non-talking head scenes (Full B-roll or Screen Recordings)
   if (!isTalkingHead) {
     const fullBounds: NormalizedRect = { x: 0, y: 0, width: 100, height: 100 };
     const emptyProtected: NormalizedRect = { x: 0, y: 0, width: 0, height: 0 };
-    const negativeSpaces = computeNegativeSpaceRegions(fullBounds, emptyProtected, 0, 0);
+    const negativeSpaces = computeNegativeSpaceRegions(fullBounds, emptyProtected, 0, 0, reservedCaptionRegion);
 
     return {
       is_talking_head: false,
       confidence: 0.95,
       subjectBounds: fullBounds,
       headProtectedRegion: emptyProtected,
+      reservedCaptionRegion,
+      subjectProtectionMethod: 'none',
+      isFaceDetection: false,
       safeClearancePadding: 0,
       occupancyRatio: 0,
       isCloseUpOrDominant: false,
       availableNegativeSpaces: negativeSpaces,
       recommendedPlacement: 'upper',
-      alternativePlacements: ['center', 'lower_safe'],
+      alternativePlacements: ['center', 'lower_safe'].filter((r) => negativeSpaces.some((n) => n.region === r)) as SpatialRegionId[],
       overlayCapacity: 'FULL',
       crowdingPenalty: 0,
-      note: 'Non-talking head frame: Full canvas available for flexible layout and visual treatments.',
+      note: 'Non-talking head frame: Full canvas available with hard caption reservation enforced.',
     };
   }
 
@@ -298,8 +372,14 @@ export function analyzeSubjectSpatialLayout(
 
   const isCloseUp = framingMode === 'close_up_impact' || scale >= 1.22 || occupancyRatio >= 0.46;
 
-  // 7. Calculate Available Negative Spaces
-  const negativeSpaces = computeNegativeSpaceRegions(subjectBounds, headProtectedRegion, occupancyRatio, cropX);
+  // 7. Calculate Available Negative Spaces respecting hard caption reservation
+  const negativeSpaces = computeNegativeSpaceRegions(
+    subjectBounds,
+    headProtectedRegion,
+    occupancyRatio,
+    cropX,
+    reservedCaptionRegion
+  );
 
   // 8. Resolve Recommended Placement and Overlay Capacity
   let overlayCapacity: SubjectSpatialAnalysis['overlayCapacity'] = 'FULL';
@@ -315,31 +395,27 @@ export function analyzeSubjectSpatialLayout(
 
   // Sort negative spaces by score descending
   const sortedSpaces = [...negativeSpaces].sort((a, b) => b.score - a.score);
-  let recommendedPlacement: SpatialRegionId = 'upper';
+  let recommendedPlacement: SpatialRegionId = 'suppressed';
   const alternativePlacements: SpatialRegionId[] = [];
   const hasPlacement = (region: SpatialRegionId) => negativeSpaces.some((space) => space.region === region);
   const chooseFirstAvailable = (preferred: SpatialRegionId[], fallback: SpatialRegionId = 'suppressed'): SpatialRegionId =>
     preferred.find(hasPlacement) || sortedSpaces[0]?.region || fallback;
 
   if (isCloseUp) {
-    // When talent is close up / dominant, prioritize upper with face protection or lower safe
     if (headProtectedRegion.y >= 14 && hasPlacement('upper')) {
       recommendedPlacement = 'upper';
       alternativePlacements.push('lower_safe');
     } else {
-      recommendedPlacement = chooseFirstAvailable(['lower_safe', 'upper']);
-      alternativePlacements.push('upper');
+      recommendedPlacement = chooseFirstAvailable(['upper_left', 'upper_right', 'lower_safe', 'upper'], 'suppressed');
+      alternativePlacements.push('upper', 'lower_safe');
     }
   } else if (cropX > 1.0 || headProtectedRegion.x >= 32) {
-    // Talent shifted right -> negative space opens on the left
-    recommendedPlacement = chooseFirstAvailable(['upper_left', 'side_left', 'lower_safe']);
+    recommendedPlacement = chooseFirstAvailable(['upper_left', 'side_left', 'upper', 'lower_safe'], 'suppressed');
     alternativePlacements.push('side_left', 'upper', 'lower_safe');
   } else if (cropX < -1.0 || (headProtectedRegion.x + headProtectedRegion.width) <= 68) {
-    // Talent shifted left -> negative space opens on the right
-    recommendedPlacement = chooseFirstAvailable(['upper_right', 'side_right', 'lower_safe']);
+    recommendedPlacement = chooseFirstAvailable(['upper_right', 'side_right', 'upper', 'lower_safe'], 'suppressed');
     alternativePlacements.push('side_right', 'upper', 'lower_safe');
   } else {
-    // Talent centered -> choose highest scoring region
     recommendedPlacement = sortedSpaces[0]?.region || 'suppressed';
     sortedSpaces.slice(1, 4).forEach((s) => alternativePlacements.push(s.region));
   }
@@ -356,6 +432,9 @@ export function analyzeSubjectSpatialLayout(
     subjectBounds,
     headProtectedRegion,
     upperBodyRegion,
+    reservedCaptionRegion,
+    subjectProtectionMethod: 'heuristic_subject_estimate',
+    isFaceDetection: false,
     safeClearancePadding: clearancePadding,
     occupancyRatio,
     isCloseUpOrDominant: isCloseUp,
@@ -365,8 +444,8 @@ export function analyzeSubjectSpatialLayout(
     overlayCapacity,
     crowdingPenalty,
     note: isCloseUp
-      ? `Subject-Aware Analysis: Dominant close-up talent (${Math.round(occupancyRatio * 100)}% occupancy). Heuristic protected head rectangle is enforced; clean talking-head delivery is preferred when no clear region fits.`
-      : `Subject-Aware Analysis: Active speaker detected. Heuristic negative space available at [${recommendedPlacement.toUpperCase()}]. Estimated head protected within X:${headProtectedRegion.x}%-${Math.round(headProtectedRegion.x + headProtectedRegion.width)}%, Y:${headProtectedRegion.y}%-${Math.round(headProtectedRegion.y + headProtectedRegion.height)}%.`,
+      ? `Subject-Aware Heuristic Estimate: Dominant close-up talent (${Math.round(occupancyRatio * 100)}% occupancy). Protected head region + caption reservation enforced; clean talking-head delivery prioritized.`
+      : `Subject-Aware Heuristic Estimate: Active speaker region estimated (not pixel face detection). Recommended negative space [${recommendedPlacement.toUpperCase()}] clear of head X:${headProtectedRegion.x}%-${Math.round(headProtectedRegion.x + headProtectedRegion.width)}%, Y:${headProtectedRegion.y}%-${Math.round(headProtectedRegion.y + headProtectedRegion.height)}% and caption zone.`,
   };
 }
 

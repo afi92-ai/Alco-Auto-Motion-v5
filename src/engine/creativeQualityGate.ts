@@ -26,6 +26,7 @@ import {
 import {
   getEvidenceHoldWindow,
 } from './editingRhythmRuntime';
+import { validateSceneCaptionTiming } from './captionEngine';
 
 // Re-export types for direct module consumption
 export type {
@@ -484,6 +485,74 @@ function validateCaptionVsVisual(
         autoFixAvailable: false,
       });
     }
+  }
+
+  // 8. Unified Caption Timing & Estimated 3.5s Single-Word Guard (without truncating valid long actual speech)
+  const timingVal = validateSceneCaptionTiming(scene);
+  if (timingVal.intervalViolations.length > 0 || timingVal.durationViolations.length > 0) {
+    const details = [
+      ...timingVal.intervalViolations.map((v) => v.reason),
+      ...timingVal.durationViolations.map(
+        (v) => `chunk "${v.text}" (${v.wordCount}w) estimated duration ${v.durationSec.toFixed(1)}s > 3.5s`
+      ),
+    ].join('; ');
+    issues.push({
+      code: 'CAPTION_TIMING_INVALID',
+      severity: 'BLOCKING',
+      category: 'CAPTION',
+      message: `Scene #${scene.id}: ${details}`,
+      sceneId: scene.id,
+      autoFixAvailable: false,
+    });
+  }
+  if (timingVal.wordCountViolations.length > 0 || timingVal.lineCountViolations.length > 0) {
+    const details = [
+      ...timingVal.wordCountViolations.map((v) => `chunk "${v.text}" has ${v.wordCount}w > 5`),
+      ...timingVal.lineCountViolations.map((v) => `chunk "${v.text}" has ${v.lineCount} lines > 2`),
+    ].join('; ');
+    issues.push({
+      code: 'CAPTION_DENSITY_EXCEEDED',
+      severity: 'WARNING',
+      category: 'CAPTION',
+      message: `Scene #${scene.id}: ${details}`,
+      sceneId: scene.id,
+      autoFixAvailable: false,
+    });
+  }
+  if (timingVal.longActualSpeechWarnings.length > 0) {
+    const details = timingVal.longActualSpeechWarnings
+      .map((w) => `chunk "${w.text}" actual speech spans ${w.durationSec.toFixed(1)}s`)
+      .join('; ');
+    issues.push({
+      code: 'CAPTION_LONG_ACTUAL_SPEECH',
+      severity: 'INFO',
+      category: 'CAPTION',
+      message: `Scene #${scene.id}: Actual speech > 3.5s preserved without truncation (${details}).`,
+      sceneId: scene.id,
+      autoFixAvailable: false,
+    });
+  }
+}
+
+function validateSpatialCompositionContract(
+  scene: SceneEditPlan,
+  issues: CreativeQualityIssue[]
+) {
+  const spatialVal = scene.finalRenderContract?.spatialValidation || scene.spatial_validation;
+  if (!spatialVal) return;
+
+  const contractHeadline = scene.finalRenderContract?.headline;
+  const contractVt = scene.finalRenderContract?.visualTreatment;
+  const nothingActive = contractHeadline && contractVt && !contractHeadline.render && !contractVt.render;
+  if (!spatialVal.passed && !nothingActive) {
+    issues.push({
+      code: 'SPATIAL_COMPOSITION_COLLISION',
+      severity: 'BLOCKING',
+      category: 'COMPOSITION',
+      message: `Scene #${scene.id}: Spatial collision detected (${spatialVal.reasons.join('; ') || 'safe zone violation'}).`,
+      sceneId: scene.id,
+      autoFixAvailable: false,
+    });
   }
 }
 
@@ -1283,6 +1352,9 @@ export function runCreativeQualityGate(
 
     // Renderer Parity
     validateRendererParity(originalScene, issues);
+
+    // Spatial Composition Contract Ownership & Collision Check
+    validateSpatialCompositionContract(originalScene, issues);
   }
 
   // 4. Calculate Final Report Score & Classification

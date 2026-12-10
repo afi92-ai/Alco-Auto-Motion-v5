@@ -24,7 +24,11 @@ import {
 } from '../types';
 import type { VisualTreatmentPlan, TreatmentPlacement } from '../visualTreatments/types';
 import { getPublicHeadline } from '../utils/headlineSanitizer';
-import { isRectClearOfProtectedZone } from './spatialAnalysisEngine';
+import {
+  isRectClearOfProtectedZone,
+  calculateRectOverlapArea,
+  buildReservedCaptionRegion,
+} from './spatialAnalysisEngine';
 
 export type PrimaryAttentionElement =
   | 'TALENT_TALKING_HEAD'
@@ -130,6 +134,9 @@ export interface VisualTreatmentLayerDecision {
   placement: TreatmentPlacement;
   spatialPlacement?: SpatialRegionId;
   spatialAnchor?: NormalizedRect;
+  maxAnimationScale?: number;
+  estimatedBoundsUsed?: boolean;
+  suppressionReason?: string;
   reason: string;
 }
 
@@ -886,59 +893,196 @@ function toCompositionRegion(region?: SpatialRegionId): CompositionRegion {
   return 'UPPER';
 }
 
+export function expandRectByScale(rect: NormalizedRect, maxScale: number = 1.0): NormalizedRect {
+  const safeScale = Math.max(1.0, maxScale || 1.0);
+  if (safeScale <= 1.001) return { ...rect };
+  const cx = rect.x + rect.width / 2;
+  const cy = rect.y + rect.height / 2;
+  const width = Math.min(100, Number((rect.width * safeScale).toFixed(2)));
+  const height = Math.min(100, Number((rect.height * safeScale).toFixed(2)));
+  return {
+    x: Math.max(0, Math.min(100 - width, Number((cx - width / 2).toFixed(2)))),
+    y: Math.max(0, Math.min(100 - height, Number((cy - height / 2).toFixed(2)))),
+    width,
+    height,
+  };
+}
+
+export function isWithinPlatformSafeZone(rect: NormalizedRect): boolean {
+  return rect.x >= 3.5 && rect.x + rect.width <= 96.5 && rect.y >= 4.5 && rect.y + rect.height <= 90.5;
+}
+
+export interface SpatialFitValidationOptions {
+  maxAnimationScale?: number;
+  reservedCaptionRegion?: NormalizedRect;
+  occupiedRegions?: NormalizedRect[];
+}
+
 function estimateTextFit(
   text: string,
   anchor: NormalizedRect | undefined,
   category: 'headline' | 'compact_card' | 'large_card',
-  spatial?: SubjectSpatialAnalysis
-): { fits: boolean; reason: string } {
+  spatial?: SubjectSpatialAnalysis,
+  options?: SpatialFitValidationOptions
+): {
+  fits: boolean;
+  approvedBounds?: NormalizedRect;
+  maxAnimationScale: number;
+  estimatedBoundsUsed: boolean;
+  platformSafeZonePassed: boolean;
+  subjectSafeZonePassed: boolean;
+  captionClearancePassed: boolean;
+  layerOverlapFree: boolean;
+  reason: string;
+} {
+  const maxScale = options?.maxAnimationScale ?? (category === 'headline' ? 1.18 : 1.05);
   const clean = text.replace(/\s+/g, ' ').trim();
-  if (!clean) return { fits: true, reason: 'No text payload requires spatial fit.' };
-  if (!anchor) return { fits: false, reason: 'No validated negative-space anchor is available.' };
+  if (!anchor) {
+    return {
+      fits: false,
+      maxAnimationScale: maxScale,
+      estimatedBoundsUsed: true,
+      platformSafeZonePassed: false,
+      subjectSafeZonePassed: false,
+      captionClearancePassed: false,
+      layerOverlapFree: false,
+      reason: 'No validated negative-space anchor is available.',
+    };
+  }
 
-  const fontHeightPct = category === 'headline' ? 5.2 : category === 'compact_card' ? 4.4 : 5.8;
+  const fontHeightPct = category === 'headline' ? 5.0 : category === 'compact_card' ? 4.4 : 5.6;
   const maxCharsPerLine = Math.max(8, Math.floor(anchor.width * (category === 'headline' ? 1.35 : 1.05)));
-  const estimatedLines = Math.max(1, Math.ceil(clean.length / maxCharsPerLine));
-  const requiredHeight = estimatedLines * fontHeightPct + (category === 'large_card' ? 7 : 4);
-  const fitsWidth = clean.length <= maxCharsPerLine * (category === 'headline' ? 2 : 4);
-  const fitsHeight = requiredHeight <= anchor.height;
-  const clearOfHead = !spatial?.is_talking_head || isRectClearOfProtectedZone(anchor, spatial.headProtectedRegion, 0);
+  const estimatedLines = clean ? Math.max(1, Math.ceil(clean.length / maxCharsPerLine)) : 1;
+  const requiredHeight = clean ? estimatedLines * fontHeightPct + (category === 'large_card' ? 6 : 3.5) : anchor.height;
+  const fitsWidth = !clean || clean.length <= maxCharsPerLine * (category === 'headline' ? 2 : 4);
+  const fitsHeight = requiredHeight <= anchor.height + 0.5;
+
+  // Use conservative approved bounds inside candidate anchor
+  const boundedHeight = Math.min(anchor.height, Math.max(Math.min(anchor.height, 9), Number(requiredHeight.toFixed(1))));
+  const approvedBounds: NormalizedRect = {
+    x: Number(anchor.x.toFixed(1)),
+    y: Number(anchor.y.toFixed(1)),
+    width: Number(anchor.width.toFixed(1)),
+    height: boundedHeight,
+  };
+
+  const scaledBounds = expandRectByScale(approvedBounds, maxScale);
+  const platformSafeZonePassed = isWithinPlatformSafeZone(scaledBounds);
+
+  let subjectSafeZonePassed = true;
+  if (spatial?.is_talking_head && spatial.headProtectedRegion && spatial.headProtectedRegion.width > 0) {
+    const pad = Math.min(4, Math.max(2, (spatial.safeClearancePadding || 4) * 0.5));
+    const headWithPad: NormalizedRect = {
+      x: Math.max(0, spatial.headProtectedRegion.x - pad),
+      y: Math.max(0, spatial.headProtectedRegion.y - pad),
+      width: Math.min(100, spatial.headProtectedRegion.width + pad * 2),
+      height: Math.min(100, spatial.headProtectedRegion.height + pad * 2),
+    };
+    subjectSafeZonePassed = isRectClearOfProtectedZone(scaledBounds, headWithPad, 0);
+  }
+
+  const reservedCaption = options?.reservedCaptionRegion ?? spatial?.reservedCaptionRegion;
+  let captionClearancePassed = true;
+  if (reservedCaption && reservedCaption.width > 0 && reservedCaption.height > 0) {
+    const captionWithPad: NormalizedRect = {
+      x: Math.max(0, reservedCaption.x - 1),
+      y: Math.max(0, reservedCaption.y - 1.5),
+      width: Math.min(100, reservedCaption.width + 2),
+      height: Math.min(100, reservedCaption.height + 2.5),
+    };
+    captionClearancePassed = calculateRectOverlapArea(scaledBounds, captionWithPad) === 0;
+  }
+
+  const occupiedRegions = options?.occupiedRegions || [];
+  const layerOverlapFree = occupiedRegions.every((occ) => calculateRectOverlapArea(scaledBounds, occ) === 0);
+
+  const fits =
+    fitsWidth &&
+    fitsHeight &&
+    platformSafeZonePassed &&
+    subjectSafeZonePassed &&
+    captionClearancePassed &&
+    layerOverlapFree;
 
   return {
-    fits: fitsWidth && fitsHeight && clearOfHead,
-    reason: `Estimated ${category} fit: chars=${clean.length}, lines=${estimatedLines}, region=${Math.round(anchor.width)}x${Math.round(anchor.height)}%, requiredHeight=${Math.round(requiredHeight)}%, subjectProtectedClear=${clearOfHead}.`,
+    fits,
+    approvedBounds: fits ? approvedBounds : undefined,
+    maxAnimationScale: maxScale,
+    estimatedBoundsUsed: true,
+    platformSafeZonePassed,
+    subjectSafeZonePassed,
+    captionClearancePassed,
+    layerOverlapFree,
+    reason: `Estimated ${category} fit (scale ${maxScale.toFixed(2)}x): chars=${clean.length}, lines=${estimatedLines}, region=${Math.round(anchor.width)}x${Math.round(anchor.height)}%, requiredH=${Math.round(requiredHeight)}%, platformSafe=${platformSafeZonePassed}, subjectClear=${subjectSafeZonePassed}, captionClear=${captionClearancePassed}, layerClear=${layerOverlapFree}.`,
   };
+}
+
+function getFallbackCandidates(reservedCaption?: NormalizedRect): Array<{ region: SpatialRegionId; bounds: NormalizedRect }> {
+  const candidates: Array<{ region: SpatialRegionId; bounds: NormalizedRect }> = [
+    { region: 'upper', bounds: { x: 12, y: 6, width: 76, height: 14 } },
+    { region: 'upper_left', bounds: { x: 5, y: 6, width: 40, height: 22 } },
+    { region: 'upper_right', bounds: { x: 55, y: 6, width: 40, height: 22 } },
+    { region: 'side_left', bounds: { x: 5, y: 26, width: 34, height: 28 } },
+    { region: 'side_right', bounds: { x: 61, y: 26, width: 34, height: 28 } },
+    { region: 'center', bounds: { x: 12, y: 28, width: 76, height: 30 } },
+  ];
+  if (reservedCaption) {
+    const lowerY = Math.max(52, Math.round((reservedCaption.y - 14) * 10) / 10);
+    if (lowerY + 11 <= reservedCaption.y - 1.5) {
+      candidates.push({ region: 'lower_safe', bounds: { x: 8, y: lowerY, width: 84, height: 11 } });
+    }
+  } else {
+    candidates.push({ region: 'lower_safe', bounds: { x: 8, y: 70, width: 84, height: 14 } });
+  }
+  return candidates;
 }
 
 function findValidatedAnchor(
   spatial: SubjectSpatialAnalysis | undefined,
   preferred: SpatialRegionId | undefined,
   text: string,
-  category: 'headline' | 'compact_card' | 'large_card'
+  category: 'headline' | 'compact_card' | 'large_card',
+  options?: SpatialFitValidationOptions
 ): { placement: SpatialRegionId; anchor?: NormalizedRect; fit: ReturnType<typeof estimateTextFit> } {
-  if (!spatial) {
-    return {
-      placement: preferred || 'upper',
-      anchor: undefined,
-      fit: { fits: true, reason: 'No spatial analysis available; legacy placement retained.' },
-    };
-  }
+  const maxScale = options?.maxAnimationScale ?? (category === 'headline' ? 1.18 : 1.05);
+  const reservedCaption = options?.reservedCaptionRegion ?? spatial?.reservedCaptionRegion;
 
-  const candidates = [
-    preferred,
-    spatial.recommendedPlacement,
-    ...(spatial.alternativePlacements || []),
-    'lower_safe',
-  ].filter(Boolean) as SpatialRegionId[];
-  const uniqueCandidates = Array.from(new Set(candidates));
+  const availableSpaces =
+    spatial?.availableNegativeSpaces && spatial.availableNegativeSpaces.length > 0
+      ? spatial.availableNegativeSpaces
+      : getFallbackCandidates(reservedCaption).map((c) => ({
+          region: c.region,
+          bounds: c.bounds,
+          areaRatio: 0.12,
+          score: 0.8,
+          suitableFor: ['headline', 'card', 'badge'] as Array<'headline' | 'card' | 'badge' | 'caption'>,
+          description: 'Platform-safe layout candidate',
+        }));
 
-  for (const placement of uniqueCandidates) {
+  const candidateRegions = Array.from(
+    new Set(
+      [
+        preferred,
+        spatial?.recommendedPlacement,
+        ...(spatial?.alternativePlacements || []),
+        ...availableSpaces.map((s) => s.region),
+      ].filter(Boolean) as SpatialRegionId[]
+    )
+  );
+
+  let lastReason = 'No spatial candidate available.';
+  for (const placement of candidateRegions) {
     if (placement === 'suppressed') continue;
-    const region = spatial.availableNegativeSpaces.find((space) => space.region === placement);
+    const region = availableSpaces.find((space) => space.region === placement);
     if (!region) continue;
-    const fit = estimateTextFit(text, region.bounds, category, spatial);
-    if (fit.fits) {
-      return { placement, anchor: region.bounds, fit };
+    const fit = estimateTextFit(text, region.bounds, category, spatial, {
+      ...options,
+      maxAnimationScale: maxScale,
+      reservedCaptionRegion: reservedCaption,
+    });
+    lastReason = fit.reason;
+    if (fit.fits && fit.approvedBounds) {
+      return { placement, anchor: fit.approvedBounds, fit };
     }
   }
 
@@ -947,40 +1091,55 @@ function findValidatedAnchor(
     anchor: undefined,
     fit: {
       fits: false,
-      reason: `No heuristic subject-protected negative-space region can fit ${category} text without intersecting the estimated head rectangle.`,
+      maxAnimationScale: maxScale,
+      estimatedBoundsUsed: true,
+      platformSafeZonePassed: false,
+      subjectSafeZonePassed: !spatial?.is_talking_head,
+      captionClearancePassed: false,
+      layerOverlapFree: false,
+      reason: `No valid spatial corridor fits ${category} without violating head protection, caption reservation, layer overlap, or platform safe zone. Last check: ${lastReason}`,
     },
   };
 }
 
 export function getHeadlineCompositionDecision(
-  scene: Partial<SceneEditPlan> | any
+  scene: Partial<SceneEditPlan> | any,
+  options?: SpatialFitValidationOptions
 ): {
   render: boolean;
   spatialPlacement?: SpatialRegionId;
   spatialAnchor?: NormalizedRect;
+  maxAnimationScale?: number;
+  estimatedBoundsUsed?: boolean;
+  suppressionReason?: string;
   reason: string;
 } {
   const headline = getPublicHeadline(scene);
   if (!headline) {
-    return { render: false, reason: 'No public headline text is available.' };
+    return { render: false, suppressionReason: 'NO_HEADLINE_TEXT', reason: 'No public headline text is available.' };
   }
 
-  const spatial = scene?.composition_profile?.spatialAnalysis || scene?.spatial_analysis;
-  if (!spatial?.is_talking_head) {
-    return {
-      render: true,
-      spatialPlacement: spatial?.recommendedPlacement || 'upper',
-      spatialAnchor: spatial?.availableNegativeSpaces?.find((space: any) => space.region === (spatial?.recommendedPlacement || 'upper'))?.bounds,
-      reason: 'Headline uses legacy/top placement because no talking-head protected region is active.',
-    };
-  }
+  const spatial: SubjectSpatialAnalysis | undefined = scene?.composition_profile?.spatialAnalysis || scene?.spatial_analysis;
+  const reservedCaptionRegion =
+    options?.reservedCaptionRegion ||
+    spatial?.reservedCaptionRegion ||
+    buildReservedCaptionRegion(scene, false, Boolean(scene?.visual_evidence), Boolean(scene?.broll));
 
-  const fit = findValidatedAnchor(spatial, spatial.recommendedPlacement, headline, 'headline');
-  if (fit.placement === 'suppressed') {
+  const fit = findValidatedAnchor(spatial, spatial?.recommendedPlacement || 'upper', headline, 'headline', {
+    ...options,
+    maxAnimationScale: options?.maxAnimationScale ?? 1.18,
+    reservedCaptionRegion,
+  });
+
+  if (fit.placement === 'suppressed' || !fit.anchor) {
+    const suppressionReason = `SPATIAL_NO_SAFE_CORRIDOR: ${fit.fit.reason}`;
     return {
       render: false,
       spatialPlacement: 'suppressed',
-      reason: `Subject-Aware Protection: Upper headline suppressed because no heuristic subject-protected region fits the text. ${fit.fit.reason}`,
+      maxAnimationScale: fit.fit.maxAnimationScale,
+      estimatedBoundsUsed: fit.fit.estimatedBoundsUsed,
+      suppressionReason,
+      reason: `Spatial Ownership Guard: Headline suppressed because no candidate cleared subject head, active caption reservation, layer bounds, and frame safe zone. ${fit.fit.reason}`,
     };
   }
 
@@ -988,103 +1147,136 @@ export function getHeadlineCompositionDecision(
     render: true,
     spatialPlacement: fit.placement,
     spatialAnchor: fit.anchor,
-    reason: `Headline placed in heuristic subject-protected negative space. ${fit.fit.reason}`,
+    maxAnimationScale: fit.fit.maxAnimationScale,
+    estimatedBoundsUsed: fit.fit.estimatedBoundsUsed,
+    reason: spatial?.is_talking_head
+      ? `Headline placed in heuristic subject-protected negative space clear of caption & frame borders. ${fit.fit.reason}`
+      : `Headline placed in caption-safe and platform-safe anchor [${fit.placement}]. ${fit.fit.reason}`,
   };
 }
 
 export function getVisualTreatmentCompositionDecision(
   scene: Partial<SceneEditPlan> | any,
   plan?: VisualTreatmentPlan,
-  currentTime?: number
+  currentTime?: number,
+  options?: SpatialFitValidationOptions
 ): VisualTreatmentLayerDecision {
   if (!scene || !plan || plan.family === 'TALKING_HEAD') {
-    return { render: false, startAfterSec: 0, placement: 'CENTER', reason: 'No visual treatment is available for this frame.' };
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: 'CENTER',
+      suppressionReason: 'NO_VISUAL_TREATMENT',
+      reason: 'No visual treatment is available for this frame.',
+    };
   }
 
   const profile = scene.composition_profile as SceneCompositionProfile | undefined;
-  if (!profile) {
-    return { render: true, startAfterSec: 0, placement: plan.placement, reason: 'No composition profile available; legacy treatment rendering is preserved.' };
-  }
+  const shared = profile ? (profile.sharedComposition || buildSharedCompositionContract(profile)) : undefined;
 
-  const shared = profile.sharedComposition || buildSharedCompositionContract(profile);
-  if (!shared.treatmentAvailability.allowed || isElementSuppressed('VISUAL_TREATMENT', profile)) {
+  if (profile && shared && (!shared.treatmentAvailability.allowed || isElementSuppressed('VISUAL_TREATMENT', profile))) {
     return {
       render: false,
       startAfterSec: shared.treatmentAvailability.startAfterSec,
       placement: plan.placement,
+      suppressionReason: 'COMPOSITION_SUPPRESSED',
       reason: shared.treatmentAvailability.reason,
     };
   }
 
-  if (shared.ctaProtection.active && plan.template !== 'CTA_ACTION') {
+  if (profile && shared && shared.ctaProtection.active && plan.template !== 'CTA_ACTION') {
     return {
       render: false,
       startAfterSec: 0,
       placement: plan.placement,
+      suppressionReason: 'CTA_PROTECTION_ACTIVE',
       reason: shared.ctaProtection.reason,
     };
   }
 
-  const spatial = profile.spatialAnalysis || scene.spatial_analysis;
+  const spatial: SubjectSpatialAnalysis | undefined = profile?.spatialAnalysis || scene.spatial_analysis;
+  const reservedCaptionRegion =
+    options?.reservedCaptionRegion ||
+    spatial?.reservedCaptionRegion ||
+    buildReservedCaptionRegion(scene, false, Boolean(scene?.visual_evidence), Boolean(scene?.broll));
+
   const treatmentText = getTreatmentText(plan) || getPublicHeadline(scene) || plan.template;
   const treatmentCategory = plan.template === 'KEYWORD_POP' || plan.template === 'CLAIM_CARD'
     ? 'compact_card'
     : 'large_card';
-  const preferredSpatial = spatial?.recommendedPlacement;
+  const maxScale = plan.template === 'KEYWORD_POP' ? 1.12 : 1.05;
+
   const validatedTreatmentRegion = findValidatedAnchor(
     spatial,
-    preferredSpatial,
+    spatial?.recommendedPlacement,
     treatmentText,
-    treatmentCategory
+    treatmentCategory,
+    {
+      ...options,
+      maxAnimationScale: maxScale,
+      reservedCaptionRegion,
+    }
   );
-  if (spatial?.is_talking_head && validatedTreatmentRegion.placement === 'suppressed') {
+
+  if (validatedTreatmentRegion.placement === 'suppressed' || !validatedTreatmentRegion.anchor) {
     return {
       render: false,
       startAfterSec: 0,
       placement: 'CENTER',
       spatialPlacement: 'suppressed',
-      reason: `Subject-Aware Protection: Visual treatment suppressed because no validated negative-space region fits. ${validatedTreatmentRegion.fit.reason}`,
+      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
+      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
+      suppressionReason: 'SPATIAL_NO_SAFE_CORRIDOR',
+      reason: `Spatial Ownership Guard: Visual treatment suppressed because no region clears protected subject, caption zone, active headline, and platform safe zone. ${validatedTreatmentRegion.fit.reason}`,
     };
   }
 
-  // If dominant talent occupies frame with minimal negative space, suppress large multi-line list / flow overlays
   if (spatial?.isCloseUpOrDominant && (plan.template === 'ANIMATED_LIST' || plan.template === 'ICON_NETWORK' || plan.template === 'BEFORE_AFTER')) {
     return {
       render: false,
       startAfterSec: 0,
       placement: 'LOWER_THIRD',
-      spatialPlacement: validatedTreatmentRegion.placement,
-      spatialAnchor: validatedTreatmentRegion.anchor,
+      spatialPlacement: 'suppressed',
+      maxAnimationScale: maxScale,
+      estimatedBoundsUsed: true,
+      suppressionReason: 'DOMINANT_TALKING_HEAD_PROTECTION',
       reason: 'Subject-Aware Protection: Dominant close-up talent requires clean talking-head delivery without large occluding graphics.',
     };
   }
 
-  const hasUpperHeadline = profile.headlinePriority !== 'SUPPRESSED' && Boolean(getPublicHeadline(scene));
+  const hasUpperHeadline = profile ? (profile.headlinePriority !== 'SUPPRESSED' && Boolean(getPublicHeadline(scene))) : Boolean(getPublicHeadline(scene));
   const textHeavy = isTextHeavyTreatment(plan);
   const duplicateText = hasDuplicateSemanticText(scene, plan);
-  const startAfterSec = hasUpperHeadline && textHeavy
-    ? Math.max(shared.treatmentAvailability.startAfterSec, profile.hookFocalLockDurationSec || 0)
-    : shared.treatmentAvailability.startAfterSec;
+  const startAfterSec = shared
+    ? (hasUpperHeadline && textHeavy
+        ? Math.max(shared.treatmentAvailability.startAfterSec, profile?.hookFocalLockDurationSec || 0)
+        : shared.treatmentAvailability.startAfterSec)
+    : 0;
   const elapsed = getSceneElapsed(scene, currentTime);
 
   if (elapsed !== undefined && elapsed < startAfterSec) {
     return {
       render: false,
       startAfterSec,
-      placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
+      placement: toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement)),
       spatialPlacement: validatedTreatmentRegion.placement,
       spatialAnchor: validatedTreatmentRegion.anchor,
+      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
+      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
+      suppressionReason: 'TEMPORAL_HOOK_OWNERSHIP_ACTIVE',
       reason: 'Hook temporal ownership is active; visual treatment waits until the focal lock releases.',
     };
   }
 
-  if (duplicateText && hasUpperHeadline && profile.talkingHeadPriority === 'PRIMARY') {
+  if (duplicateText && hasUpperHeadline && profile?.talkingHeadPriority === 'PRIMARY') {
     return {
       render: false,
       startAfterSec,
-      placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
-      spatialPlacement: validatedTreatmentRegion.placement,
-      spatialAnchor: validatedTreatmentRegion.anchor,
+      placement: toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement)),
+      spatialPlacement: 'suppressed',
+      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
+      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
+      suppressionReason: 'DUPLICATE_UPPER_TEXT_WITH_TALKING_HEAD',
       reason: 'Text-heavy treatment duplicates the upper headline while talking-head delivery is primary.',
     };
   }
@@ -1093,31 +1285,28 @@ export function getVisualTreatmentCompositionDecision(
     return {
       render: false,
       startAfterSec,
-      placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
-      spatialPlacement: validatedTreatmentRegion.placement,
-      spatialAnchor: validatedTreatmentRegion.anchor,
+      placement: toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement)),
+      spatialPlacement: 'suppressed',
+      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
+      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
+      suppressionReason: 'SEMANTIC_DUPLICATION_GUARD',
       reason: 'Semantic occupancy guard: text-oriented treatment duplicates caption or approved editorial typography.',
     };
   }
 
-  let resolvedPlacement: TreatmentPlacement = plan.placement;
-  if (spatial?.is_talking_head) {
-    resolvedPlacement = toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement));
-  } else if (shared.treatmentAvailability.preferredRegion) {
-    resolvedPlacement = toTreatmentPlacement(shared.treatmentAvailability.preferredRegion);
-  } else if (hasUpperHeadline && textHeavy) {
-    resolvedPlacement = toTreatmentPlacement(shared.treatmentAvailability.preferredRegion);
-  }
+  const resolvedPlacement: TreatmentPlacement = toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement));
 
   return {
     render: true,
     startAfterSec,
     placement: resolvedPlacement,
-    spatialPlacement: spatial?.is_talking_head ? validatedTreatmentRegion.placement : spatial?.recommendedPlacement,
+    spatialPlacement: validatedTreatmentRegion.placement,
     spatialAnchor: validatedTreatmentRegion.anchor,
+    maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
+    estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
     reason: startAfterSec > 0
       ? `Visual treatment is allowed after the hook-owned opening window. ${validatedTreatmentRegion.fit.reason}`
-      : `Visual treatment is placed in heuristic subject-protected negative space by the composition engine. ${validatedTreatmentRegion.fit.reason}`,
+      : `Visual treatment placed in validated spatial corridor [${validatedTreatmentRegion.placement}]. ${validatedTreatmentRegion.fit.reason}`,
   };
 }
 

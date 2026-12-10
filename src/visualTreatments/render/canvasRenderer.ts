@@ -1,4 +1,5 @@
 import { VisualTreatmentPlan } from '../types';
+import { NormalizedRect } from '../../types';
 import { drawCoverVideo } from '../../engine/renderUtils';
 import { getPlacementRect, getResponsiveCardSize } from '../layout';
 
@@ -9,7 +10,8 @@ export function drawVisualTreatmentOnCanvas(
   preloadedImages?: Record<string, HTMLImageElement>,
   isSafeMode: boolean = false,
   targetW: number = 720,
-  targetH: number = 1280
+  targetH: number = 1280,
+  spatialAnchor?: NormalizedRect
 ) {
   if (!plan || plan.family === 'TALKING_HEAD') return;
 
@@ -31,12 +33,27 @@ export function drawVisualTreatmentOnCanvas(
   ctx.save();
   ctx.globalAlpha = alpha;
 
+  const prepareAnchoredRect = (baseW: number, baseH: number) => {
+    if (spatialAnchor && spatialAnchor.width > 0 && spatialAnchor.height > 0) {
+      const anchorW = Math.max(1, (spatialAnchor.width / 100) * targetW);
+      const anchorH = Math.max(1, (spatialAnchor.height / 100) * targetH);
+      const fitScale = Math.min(1, anchorW / Math.max(1, baseW), anchorH / Math.max(1, baseH));
+      const fittedW = Math.round(baseW * fitScale);
+      const fittedH = Math.round(baseH * fitScale);
+      const dest = getPlacementRect(plan.placement, fittedW, fittedH, targetW, targetH, spatialAnchor);
+      ctx.translate(dest.x, dest.y);
+      ctx.scale(fitScale, fitScale);
+      return { x: 0, y: 0, width: baseW, height: baseH };
+    }
+    return getPlacementRect(plan.placement, baseW, baseH, targetW, targetH);
+  };
+
   const p = plan.params;
 
   switch (p.type) {
     case 'NUMBER_COUNTER': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -79,7 +96,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'PERCENTAGE_GROWTH': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -139,7 +156,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'SIMPLE_BAR_CHART': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -189,7 +206,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'KEYWORD_POP': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -219,7 +236,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'CLAIM_CARD': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -255,7 +272,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'ARROW_FLOW': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -310,7 +327,7 @@ export function drawVisualTreatmentOnCanvas(
       const isMultiRow = p.orbitNodes.length > 3;
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const adjustedH = isMultiRow ? Math.round(size.height * 1.15) : size.height;
-      const rect = getPlacementRect(plan.placement, size.width, adjustedH, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, adjustedH);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -391,7 +408,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'PROCESS_STEPS': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -443,7 +460,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'BEFORE_AFTER': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -492,7 +509,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'SCREENSHOT_ZOOM': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -535,7 +552,7 @@ export function drawVisualTreatmentOnCanvas(
       const hasAsset = Boolean(p.assetUrl && preloadedImages?.[p.assetUrl]);
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
       const adjustedH = hasAsset ? Math.round(size.height * 1.25) : size.height;
-      const rect = getPlacementRect(plan.placement, size.width, adjustedH, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, adjustedH);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -609,7 +626,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'PRODUCT_CARD': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -644,7 +661,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'ANIMATED_LIST': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -673,7 +690,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'TIMELINE': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;
@@ -722,7 +739,7 @@ export function drawVisualTreatmentOnCanvas(
 
     case 'CTA_ACTION': {
       const size = getResponsiveCardSize(p.type, plan.variant ?? 'BOLD', targetW, targetH);
-      const rect = getPlacementRect(plan.placement, size.width, size.height, targetW, targetH);
+      const rect = prepareAnchoredRect(size.width, size.height);
       const cardX = rect.x;
       const cardY = rect.y;
       const cardW = rect.width;

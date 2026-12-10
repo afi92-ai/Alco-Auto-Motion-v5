@@ -527,9 +527,14 @@ export function useAiWorkflow({
       }
 
       if (!planData || !Array.isArray(planData.scenes) || planData.scenes.length === 0) {
+        const annotatedAnalysis = (analysisItems || []).map((a: any) => ({
+          ...a,
+          _fallbackReason: 'AI_RESPONSE_MISSING',
+          _fallbackDetail: 'Client fallback plan used because /api/generate-edit-plan returned empty scenes.',
+        }));
         planData = buildIntelligentEditPlan(
           segments,
-          analysisItems,
+          annotatedAnalysis,
           typeToUse,
           goalToUse,
           ctaToUse,
@@ -563,14 +568,21 @@ export function useAiWorkflow({
         transcript: segments,
         analysis: analysisItems,
         scenes: planData.scenes || [],
+        finalRenderContracts:
+          planData.finalRenderContracts ||
+          (planData.scenes || []).map((s: any) => s?.finalRenderContract).filter(Boolean),
         user_proof_assets: (assetsToUse || planData.user_proof_assets || []).map((pa: any) => {
           const orig = currentParams.userProofAssets?.find((u) => u.id === pa.id || u.url === pa.url);
           return orig && orig.file ? { ...pa, file: orig.file } : pa;
         }),
+        pacing_profile: planData.pacing_profile,
+        talking_head_summary: planData.talking_head_summary,
+        visual_quality_summary: planData.visual_quality_summary,
         stats: planData.stats,
         funnel_stage: planData.funnel_stage || 'META_ADS',
         creative_audit: planData.creative_audit,
         creative_quality_report: planData.creative_quality_report,
+        render_certification: planData.render_certification,
       };
 
       await new Promise((r) => setTimeout(r, 300));

@@ -24,18 +24,26 @@ import {
   Circle,
 } from 'lucide-react';
 import { VisualTreatmentPlan } from '../types';
+import { NormalizedRect } from '../../types';
 
 interface VisualTreatmentOverlayProps {
   plan?: VisualTreatmentPlan;
   currentTimeInScene: number;
   placementOverride?: VisualTreatmentPlan['placement'];
+  spatialAnchor?: NormalizedRect;
+  renderOverride?: boolean;
+  suppressed?: boolean;
 }
 
 export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
   plan,
   currentTimeInScene,
   placementOverride,
+  spatialAnchor,
+  renderOverride,
+  suppressed,
 }) => {
+  if (renderOverride === false || suppressed === true) return null;
   if (!plan || plan.family === 'TALKING_HEAD') return null;
 
   const duration = Math.max(0.1, plan.duration);
@@ -54,27 +62,45 @@ export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
   const progress = Math.min(1, Math.max(0, currentTimeInScene / duration));
   const p = plan.params;
 
-  // Placement class follows the approved composition placement, including flank regions.
   const placement = placementOverride || plan.placement;
-  const positionClass =
-    placement === 'UPPER_THIRD'
-      ? 'top-8 sm:top-10 inset-x-3 items-center'
-      : placement === 'LOWER_THIRD'
-      ? 'bottom-20 inset-x-3 items-center'
-      : placement === 'UPPER_LEFT'
-      ? 'top-8 sm:top-10 left-3 sm:left-4 max-w-[56%] items-start'
-      : placement === 'UPPER_RIGHT'
-      ? 'top-8 sm:top-10 right-3 sm:right-4 max-w-[56%] items-end'
-      : placement === 'SIDE_LEFT'
-      ? 'top-24 sm:top-28 left-3 sm:left-4 max-w-[50%] items-start'
-      : placement === 'SIDE_RIGHT'
-      ? 'top-24 sm:top-28 right-3 sm:right-4 max-w-[50%] items-end'
-      : 'top-20 sm:top-24 inset-x-3 items-center';
+  const hasApprovedAnchor = Boolean(spatialAnchor && spatialAnchor.width > 0 && spatialAnchor.height > 0);
+  const anchorAlignClass =
+    placement === 'UPPER_LEFT' || placement === 'SIDE_LEFT'
+      ? 'items-start justify-center'
+      : placement === 'UPPER_RIGHT' || placement === 'SIDE_RIGHT'
+      ? 'items-end justify-center'
+      : 'items-center justify-center';
+
+  const positionClass = hasApprovedAnchor
+    ? `${anchorAlignClass} overflow-hidden`
+    : placement === 'UPPER_THIRD'
+    ? 'top-8 sm:top-10 inset-x-3 items-center'
+    : placement === 'LOWER_THIRD'
+    ? 'bottom-20 inset-x-3 items-center'
+    : placement === 'UPPER_LEFT'
+    ? 'top-8 sm:top-10 left-3 sm:left-4 max-w-[56%] items-start'
+    : placement === 'UPPER_RIGHT'
+    ? 'top-8 sm:top-10 right-3 sm:right-4 max-w-[56%] items-end'
+    : placement === 'SIDE_LEFT'
+    ? 'top-24 sm:top-28 left-3 sm:left-4 max-w-[50%] items-start'
+    : placement === 'SIDE_RIGHT'
+    ? 'top-24 sm:top-28 right-3 sm:right-4 max-w-[50%] items-end'
+    : 'top-20 sm:top-24 inset-x-3 items-center';
+
+  const containerStyle: React.CSSProperties = hasApprovedAnchor && spatialAnchor
+    ? {
+        opacity,
+        left: `${spatialAnchor.x}%`,
+        top: `${spatialAnchor.y}%`,
+        width: `${spatialAnchor.width}%`,
+        height: `${spatialAnchor.height}%`,
+      }
+    : { opacity };
 
   return (
     <div
       className={`absolute ${positionClass} z-35 pointer-events-none transition-opacity duration-150 flex flex-col`}
-      style={{ opacity }}
+      style={containerStyle}
     >
       {/* 1. NUMBER_COUNTER */}
       {p.type === 'NUMBER_COUNTER' && (

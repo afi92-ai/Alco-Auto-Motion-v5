@@ -11,11 +11,18 @@ import {
   StylePresetProfile,
   UserProofAsset,
   AssetUsageHistory,
+  AiCreativeIntent,
+  AiIntentFallbackReason,
 } from '../types';
 import { calculateSceneIntelligence, calculateOverallPacingProfile } from './scoringEngine';
 import { decideSceneMotion } from './motionDirector';
 import { calculateEditingRhythm } from './rhythmEngine';
-import { formatCaptionByMode, extractPowerHighlightWords, generateWordTimings, determineCaptionDisplayMode } from './captionEngine';
+import {
+  formatCaptionByMode,
+  extractPowerHighlightWords,
+  generateWordTimings,
+  determineCaptionDisplayMode,
+} from './captionEngine';
 import { determineBrollDecision } from './brollDirector';
 import { mapContentTypeToFunnelStage, selectCaptionGrammar } from './funnelEngine';
 import { generateVisualEvidence } from './evidenceEngine';
@@ -156,6 +163,113 @@ export const STYLE_PROFILES: Record<ContentType, StylePresetProfile> = {
   }
 };
 
+export function normalizeAiCreativeIntent(raw: any): {
+  intent?: AiCreativeIntent;
+  invalidReason?: AiIntentFallbackReason;
+  detail?: string;
+} {
+  if (raw === undefined || raw === null) {
+    return { invalidReason: 'AI_RESPONSE_MISSING', detail: 'No aiCreativeIntent object returned for scene.' };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { invalidReason: 'INVALID_INTENT', detail: 'aiCreativeIntent was not a valid object.' };
+  }
+
+  const typoRaw = raw.typographyIntent || raw.typography_intent;
+  const normalizedTypo =
+    typoRaw && typeof typoRaw === 'object' && !Array.isArray(typoRaw) && (typoRaw.mode || typoRaw.emphasisText || typoRaw.emphasis_text)
+      ? {
+          mode: typoRaw.mode || 'CAPTION_ONLY',
+          emphasisText: typoRaw.emphasisText ?? typoRaw.emphasis_text,
+          semanticPurpose: typoRaw.semanticPurpose ?? typoRaw.semantic_purpose ?? 'editorial_emphasis',
+          importance: typeof typoRaw.importance === 'number' ? typoRaw.importance : undefined,
+          confidence: typeof typoRaw.confidence === 'number' ? typoRaw.confidence : undefined,
+          rationale: typoRaw.rationale,
+        }
+      : undefined;
+
+  const normalized: AiCreativeIntent = {
+    focalMessage: raw.focalMessage ?? raw.focal_message,
+    typographyIntent: normalizedTypo,
+    visualNeed: raw.visualNeed ?? raw.visual_need,
+    visualPurpose: raw.visualPurpose ?? raw.visual_purpose,
+    restraintRecommended:
+      typeof raw.restraintRecommended === 'boolean'
+        ? raw.restraintRecommended
+        : typeof raw.restraint_recommended === 'boolean'
+        ? raw.restraint_recommended
+        : undefined,
+    evidenceNeed: raw.evidenceNeed ?? raw.evidence_need,
+    treatmentFamilySuggestion: raw.treatmentFamilySuggestion ?? raw.treatment_family_suggestion,
+    motionIntent: raw.motionIntent ?? raw.motion_intent,
+    sfxIntent: raw.sfxIntent ?? raw.sfx_intent,
+    editingIntensityIntent: raw.editingIntensityIntent ?? raw.editing_intensity_intent,
+    pacingIntent: raw.pacingIntent ?? raw.pacing_intent,
+    talkingHeadPriority: raw.talkingHeadPriority ?? raw.talking_head_priority,
+    coexistenceGuidance: Array.isArray(raw.coexistenceGuidance ?? raw.coexistence_guidance)
+      ? (raw.coexistenceGuidance ?? raw.coexistence_guidance)
+      : undefined,
+    confidence: typeof raw.confidence === 'number' ? raw.confidence : undefined,
+    rationale: raw.rationale,
+  };
+
+  const hasSubstantiveDirection = Boolean(
+    normalized.visualNeed ||
+      normalized.typographyIntent ||
+      normalized.treatmentFamilySuggestion ||
+      normalized.motionIntent ||
+      normalized.sfxIntent ||
+      normalized.focalMessage ||
+      normalized.restraintRecommended !== undefined ||
+      normalized.talkingHeadPriority ||
+      normalized.pacingIntent ||
+      normalized.evidenceNeed
+  );
+
+  if (!hasSubstantiveDirection) {
+    return {
+      invalidReason: 'INVALID_INTENT',
+      detail: 'aiCreativeIntent contained no recognized creative direction fields.',
+    };
+  }
+
+  return { intent: normalized };
+}
+
+export function matchItemBySceneIdentity<T extends { id?: any; start?: number; end?: number }>(
+  target: { id?: any; start?: number; end?: number },
+  candidates: T[],
+  fallbackIndex: number,
+  totalExpected?: number
+): { item?: T; mappedBy: 'id' | 'timestamp' | 'index' | 'none' } {
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return { mappedBy: 'none' };
+  }
+  if (target?.id !== undefined && target?.id !== null) {
+    const exactId = candidates.find((c) => c?.id !== undefined && c?.id !== null && String(c.id) === String(target.id));
+    if (exactId) return { item: exactId, mappedBy: 'id' };
+  }
+  if (typeof target?.start === 'number' && typeof target?.end === 'number') {
+    let bestOverlap = 0;
+    let bestCandidate: T | undefined;
+    for (const c of candidates) {
+      if (typeof c?.start !== 'number' || typeof c?.end !== 'number') continue;
+      const overlap = Math.min(target.end, c.end) - Math.max(target.start, c.start);
+      if (overlap > bestOverlap) {
+        bestOverlap = overlap;
+        bestCandidate = c;
+      }
+    }
+    if (bestCandidate && bestOverlap >= 0.25) {
+      return { item: bestCandidate, mappedBy: 'timestamp' };
+    }
+  }
+  if ((totalExpected === undefined || candidates.length === totalExpected) && candidates[fallbackIndex]) {
+    return { item: candidates[fallbackIndex], mappedBy: 'index' };
+  }
+  return { mappedBy: 'none' };
+}
+
 /**
  * Master AI Creative Performance Engine Orchestrator
  * Transforms transcript segments and 6-stage marketing framework into an elite edit plan
@@ -181,9 +295,20 @@ export function buildIntelligentEditPlan(
   const recentFamilies: TreatmentFamily[] = [];
 
   for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i];
-    const ana: any = analysis[i] || {};
-    const aiCreativeIntent = (ana?.aiCreativeIntent || ana?.ai_creative_intent) as SceneEditPlan['aiCreativeIntent'] | undefined;
+    const seg = segments[i] as any;
+    const matchedAna = matchItemBySceneIdentity(seg, (analysis || []) as any[], i, segments.length);
+    const ana: any = matchedAna.item || {};
+    const rawIntent = ana?.aiCreativeIntent || ana?.ai_creative_intent || seg?.aiCreativeIntent || seg?.ai_creative_intent;
+    const normalizedIntent = normalizeAiCreativeIntent(rawIntent);
+    const aiCreativeIntent = normalizedIntent.intent;
+    const aiIntentFallbackReason: AiIntentFallbackReason | undefined = aiCreativeIntent
+      ? undefined
+      : matchedAna.mappedBy === 'none' && Array.isArray(analysis) && analysis.length > 0
+      ? 'MAPPING_FAILURE'
+      : normalizedIntent.invalidReason || (ana?._fallbackReason as AiIntentFallbackReason) || 'AI_RESPONSE_MISSING';
+    const aiIntentFallbackDetail: string | undefined = aiCreativeIntent
+      ? undefined
+      : (ana?._fallbackDetail || normalizedIntent.detail || (aiIntentFallbackReason === 'MAPPING_FAILURE' ? 'Analysis item could not be mapped to segment ID or time range.' : undefined));
     const segDur = Math.max(0.5, seg.end - seg.start);
 
     // Determine Role using 6-stage marketing framework
@@ -304,7 +429,21 @@ export function buildIntelligentEditPlan(
     const captionGrammar = selectCaptionGrammar(role, funnelStage, i);
     const captionText = formatCaptionByMode(seg.text, captionMode, role);
     const highlightWords = extractPowerHighlightWords(captionText, role === 'hook' ? 3 : 2);
-    const wordTimings = generateWordTimings(captionText, segDur, highlightWords, role);
+    const segWordsCount = captionText.split(/\s+/).filter(Boolean).length;
+    const hasActualWordTimings =
+      (seg?.word_timings_source === 'actual_word' || seg?.speech_timing_source === 'actual_word') &&
+      Array.isArray(seg?.word_timings) &&
+      seg.word_timings.length >= segWordsCount &&
+      segWordsCount > 0;
+    const speechTimingSource = hasActualWordTimings
+      ? 'actual_word'
+      : seg?.speech_timing_source === 'actual_speech'
+      ? 'actual_speech'
+      : 'estimated';
+    const wordTimings = hasActualWordTimings
+      ? seg.word_timings
+      : generateWordTimings(captionText, segDur, highlightWords, role);
+    const wordTimingsSource = hasActualWordTimings ? 'actual_word' : 'estimated';
 
     let captionStyle: CaptionPreset = 'highlight';
     if (role === 'hook' || scores.hook_strength >= 85) {
@@ -396,11 +535,15 @@ export function buildIntelligentEditPlan(
       id: seg.id || i + 1,
       start: seg.start,
       end: seg.end,
-      speech_start: seg.start,
-      speech_end: seg.end,
-      speech_duration: segDur,
+      speech_start: typeof seg?.speech_start === 'number' ? seg.speech_start : seg.start,
+      speech_end: typeof seg?.speech_end === 'number' ? seg.speech_end : seg.end,
+      speech_duration: typeof seg?.speech_duration === 'number' && seg.speech_duration > 0 ? seg.speech_duration : segDur,
+      speech_timing_source: speechTimingSource,
+      word_timings_source: wordTimingsSource,
       role,
       aiCreativeIntent,
+      aiIntentFallbackReason,
+      aiIntentFallbackDetail,
       motion: motionResult.motion,
       motion_scale: talkingHeadFraming.is_talking_head ? talkingHeadFraming.smart_reframe_scale : motionResult.motion_scale,
       caption: captionText,

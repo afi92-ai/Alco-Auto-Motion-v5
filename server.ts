@@ -7,6 +7,11 @@ import {
   EXTENDED_STOCK_CATALOG,
   generateWordTimings,
   formatCaptionByMode,
+  normalizeAiCreativeIntent,
+  matchItemBySceneIdentity,
+  runCreativeQualityGate,
+  validateCreativePerformance,
+  runRenderCertification,
 } from './src/engine/index.ts';
 import { enrichSceneWithDecisionEngine } from './src/engine/decisionEngine.ts';
 import { attachFinalSceneRenderContract } from './src/engine/renderContract.ts';
@@ -1281,10 +1286,45 @@ Generate the complete editing plan JSON.`;
     // Enrich with intelligence scores and stock catalog matching
     if (parsed.scenes && Array.isArray(parsed.scenes) && parsed.scenes.length > 0) {
       const effectiveCaptionMode = captionMode || 'verbatim';
-      const analysisWithAiIntent = safeAnalysis.map((item: any, idx: number) => ({
-        ...item,
-        aiCreativeIntent: parsed.scenes?.[idx]?.aiCreativeIntent,
+      const sceneIdentityInfo = safeSegments.map((seg: any, idx: number) => {
+        const matchedAi = matchItemBySceneIdentity(seg, parsed.scenes, idx, safeSegments.length);
+        const matchedAna = matchItemBySceneIdentity(seg, safeAnalysis, idx, safeSegments.length);
+        const rawAiIntent =
+          matchedAi.item?.aiCreativeIntent ||
+          matchedAi.item?.ai_creative_intent ||
+          matchedAna.item?.aiCreativeIntent ||
+          matchedAna.item?.ai_creative_intent;
+        const normalized = normalizeAiCreativeIntent(rawAiIntent);
+        const fallbackReason = normalized.intent
+          ? undefined
+          : matchedAi.mappedBy === 'none'
+          ? 'MAPPING_FAILURE'
+          : normalized.invalidReason || 'AI_RESPONSE_MISSING';
+        const fallbackDetail = normalized.intent
+          ? undefined
+          : matchedAi.mappedBy === 'none'
+          ? `Could not map AI scene output to segment #${seg.id}`
+          : normalized.detail;
+        return {
+          seg,
+          aiScene: matchedAi.item,
+          anaItem: matchedAna.item || {},
+          intent: normalized.intent,
+          fallbackReason,
+          fallbackDetail,
+        };
+      });
+
+      const analysisWithAiIntent = sceneIdentityInfo.map((info: any) => ({
+        ...info.anaItem,
+        id: info.seg.id,
+        start: info.seg.start,
+        end: info.seg.end,
+        aiCreativeIntent: info.intent,
+        _fallbackReason: info.fallbackReason,
+        _fallbackDetail: info.fallbackDetail,
       }));
+
       const basePlan = buildIntelligentEditPlan(
         safeSegments,
         analysisWithAiIntent,
@@ -1296,29 +1336,53 @@ Generate the complete editing plan JSON.`;
         userAssets
       );
 
-      // Merge AI custom suggestions with engine scores & verbatim captions
+      // Merge AI custom suggestions cleanly with engine scores & verbatim captions without clobbering intent/spatial fields
       const mergedScenes: any[] = [];
-      for (let idx = 0; idx < parsed.scenes.length; idx++) {
-        const scene = parsed.scenes[idx];
+      for (let idx = 0; idx < safeSegments.length; idx++) {
+        const info = sceneIdentityInfo[idx];
+        const scene = info.aiScene || {};
         const engineScene = basePlan.scenes[idx] || basePlan.scenes[0];
-        const segDur = Math.max(0.5, (Number(scene.end) || engineScene.end) - (Number(scene.start) || engineScene.start));
-        const originalVerbatim = safeSegments[idx]?.text || engineScene.caption;
+        const segDur = Math.max(
+          0.5,
+          (Number(engineScene.end) || info.seg.end) - (Number(engineScene.start) || info.seg.start)
+        );
+        const originalVerbatim = info.seg.text || engineScene.caption;
         const captionText = effectiveCaptionMode === 'verbatim' ? originalVerbatim : (scene.caption || originalVerbatim);
         const highlightWords = Array.isArray(scene.highlight_words) && scene.highlight_words.length > 0
           ? scene.highlight_words
           : engineScene.highlight_words;
 
-        // Accurate phonetic/character-weighted word timings
         const sceneRole = (scene.role || engineScene.role) as any;
         const accurateWordTimings = generateWordTimings(captionText, segDur, highlightWords, sceneRole);
 
         const hasUserAssets = Boolean(userAssets && userAssets.length > 0);
-        let brollObj = hasUserAssets ? engineScene.broll : null;
-        let visualEvidenceObj = hasUserAssets ? engineScene.visual_evidence : null;
+        const brollObj = hasUserAssets ? engineScene.broll : null;
+        const visualEvidenceObj = hasUserAssets ? engineScene.visual_evidence : null;
+
+        // Strip null/undefined values from AI output before spreading onto engineScene
+        const cleanAiFields: Record<string, any> = {};
+        if (scene && typeof scene === 'object') {
+          for (const [key, value] of Object.entries(scene)) {
+            if (value !== null && value !== undefined && key !== 'aiCreativeIntent' && key !== 'ai_creative_intent' && key !== 'id' && key !== 'start' && key !== 'end') {
+              cleanAiFields[key] = value;
+            }
+          }
+        }
 
         const merged = {
           ...engineScene,
-          ...scene,
+          ...cleanAiFields,
+          id: engineScene.id,
+          start: engineScene.start,
+          end: engineScene.end,
+          speech_start: engineScene.speech_start,
+          speech_end: engineScene.speech_end,
+          speech_duration: engineScene.speech_duration,
+          speech_timing_source: engineScene.speech_timing_source || 'estimated',
+          word_timings_source: engineScene.word_timings_source || 'estimated',
+          aiCreativeIntent: info.intent ?? engineScene.aiCreativeIntent,
+          aiIntentFallbackReason: info.intent ? undefined : (info.fallbackReason ?? engineScene.aiIntentFallbackReason),
+          aiIntentFallbackDetail: info.intent ? undefined : (info.fallbackDetail ?? engineScene.aiIntentFallbackDetail),
           caption: captionText,
           highlight_words: highlightWords,
           word_timings: accurateWordTimings,
@@ -1329,24 +1393,44 @@ Generate the complete editing plan JSON.`;
           camera_dynamics: engineScene.camera_dynamics,
         };
 
-        const enriched = enrichSceneWithDecisionEngine(merged, idx, parsed.scenes.length, hasUserAssets, mergedScenes);
-        mergedScenes.push(attachFinalSceneRenderContract(enriched, idx));
+        const enriched = enrichSceneWithDecisionEngine(merged, idx, safeSegments.length, hasUserAssets, mergedScenes);
+        mergedScenes.push(enriched);
       }
 
-      return res.json({
+      const finalQualityGate = runCreativeQualityGate(mergedScenes, {
+        autoFix: true,
+        userAssets,
+        project: { ...basePlan, scenes: mergedScenes },
+        totalDuration: totalDur,
+      });
+      const contractedScenes = finalQualityGate.validatedScenes.map((s: any, idx: number) =>
+        attachFinalSceneRenderContract(s, idx)
+      );
+      const finalProject = {
         ...basePlan,
         title: parsed.title || basePlan.title,
         stats: parsed.stats || basePlan.stats,
-        scenes: mergedScenes,
-      });
+        scenes: contractedScenes,
+        finalRenderContracts: contractedScenes.map((s: any) => s.finalRenderContract).filter(Boolean),
+        creative_quality_report: finalQualityGate.report,
+      };
+      finalProject.creative_audit = validateCreativePerformance(finalProject as any);
+      finalProject.render_certification = runRenderCertification(finalProject as any);
+
+      return res.json(finalProject);
     }
 
     throw new Error('Invalid edit plan scenes returned');
   } catch (error: any) {
     try {
+      const analysisWithFallbackReason = safeAnalysis.map((a: any) => ({
+        ...a,
+        _fallbackReason: 'AI_RESPONSE_MISSING',
+        _fallbackDetail: `Gemini edit-plan unavailable/invalid: ${error?.message || 'Unknown error'}`,
+      }));
       const fallbackPlan = buildIntelligentEditPlan(
         safeSegments,
-        safeAnalysis,
+        analysisWithFallbackReason,
         contentType,
         goal,
         cta,
@@ -1693,6 +1777,7 @@ app.post(
           failedStage: result.failedStage || 'server_ffmpeg_encode',
           technicalDetail: result.technicalDetail || 'Proses render tidak lolos validasi multi-faktor.',
           recommendedFix: result.recommendedFix || 'Periksa format video sumber atau coba opsi render 15s.',
+          renderParity: result.renderParity || result.diagnostics?.renderParity,
           diagnostics: result.diagnostics || result,
         });
       }
@@ -1750,6 +1835,7 @@ app.post(
         failedStage: err?.failedStage || 'server_ffmpeg_encode',
         technicalDetail: err?.technicalDetail || `Exception in server.ts: ${err?.message || err}`,
         recommendedFix: err?.recommendedFix || 'Coba muat ulang halaman dan render kembali.',
+        renderParity: err?.renderParity || err?.diagnostics?.renderParity,
         diagnostics: err?.diagnostics,
       });
     }

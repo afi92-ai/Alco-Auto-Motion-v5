@@ -33,8 +33,10 @@ export function reconcileScenesToSourceDuration(
   const rawList: SceneEditPlan[] = (scenes || []).map((s, idx) => {
     const rawStart = Number(s.start) || 0;
     const rawEnd = Number(s.end) || 0;
-    const origSpeechStart = typeof s.speech_start === 'number' ? s.speech_start : rawStart;
-    const origSpeechEnd = typeof s.speech_end === 'number' ? s.speech_end : rawEnd;
+    const hasExplicitSpeechStart = typeof s.speech_start === 'number';
+    const hasExplicitSpeechEnd = typeof s.speech_end === 'number';
+    const origSpeechStart = hasExplicitSpeechStart ? s.speech_start! : rawStart;
+    const origSpeechEnd = hasExplicitSpeechEnd ? s.speech_end! : rawEnd;
     const origSpeechDur = typeof s.speech_duration === 'number' && s.speech_duration > 0
       ? s.speech_duration
       : Math.max(0.1, origSpeechEnd - origSpeechStart);
@@ -47,6 +49,8 @@ export function reconcileScenesToSourceDuration(
       speech_start: origSpeechStart,
       speech_end: origSpeechEnd,
       speech_duration: origSpeechDur,
+      speech_timing_source: s.speech_timing_source || (s.word_timings_source === 'actual_word' ? 'actual_word' : 'estimated'),
+      word_timings_source: s.word_timings_source || 'estimated',
     };
   });
 

@@ -124,8 +124,8 @@ export const AdvancedDiagnosticsAccordion: React.FC<AdvancedDiagnosticsAccordion
               Evaluasi kualitas editing hasil render sebelum dipublikasikan.
             </p>
           </div>
-          <span className="alco-status-warning text-[10px] py-0.5 px-2">
-            Terindikasi Aman (Cek Visual Manual)
+          <span className={finalReadiness.passed ? 'alco-status-success text-[10px] py-0.5 px-2' : 'alco-status-warning text-[10px] py-0.5 px-2'}>
+            {finalReadiness.passed ? 'Audit Lolos (Disarankan Cek Visual Manual)' : 'Belum Terverifikasi / Ada Audit Gagal'}
           </span>
         </div>
 

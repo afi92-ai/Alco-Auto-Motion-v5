@@ -1,6 +1,6 @@
 import { AlcoEditingProject, CreativeAuditResult, CreativeRecommendation } from '../types';
 import { SFX_EDITING_CONFIG } from '../config/sfxEditingConfig';
-import { getActiveCaptionChunk } from './captionEngine';
+import { validateSceneCaptionTiming } from './captionEngine';
 
 /**
  * Creative Validation Layer (Batch 5 - Strict Creative Quality Gate)
@@ -158,8 +158,13 @@ export function validateCreativePerformance(
   readabilityScore = Math.max(0, Math.min(100, readabilityScore));
   captionPolishScore = Math.max(0, Math.min(100, captionPolishScore));
 
-  // Ensure default minimal 85/100 if no actual visual/cooldown violations exist in the audit
-  const hasVisualCaptionIssues = context?.parity?.captionLooksTooLong || context?.parity?.captionBoxTooHeavy || context?.hookCaptionCollision;
+  // Only enforce default 85 floor if no caption visual or timing violations exist
+  const hasTimingViolation = scenes.some((s) => !validateSceneCaptionTiming(s).passed);
+  const hasVisualCaptionIssues =
+    context?.parity?.captionLooksTooLong ||
+    context?.parity?.captionBoxTooHeavy ||
+    context?.hookCaptionCollision ||
+    hasTimingViolation;
   if (!hasVisualCaptionIssues && !hasHallucination) {
     captionPolishScore = Math.max(85, captionPolishScore);
   }
@@ -427,23 +432,39 @@ export function validateCreativePerformance(
       });
     }
 
-    // C. Caption length check (> 6 words per chunk or chunk duration > 3.5s)
+    // C. Caption timing & chunking check via shared validateSceneCaptionTiming
     const captionText = (s.caption || '').trim();
     if (captionText) {
-      const sceneDur = Math.max(0.6, (s.end || 3) - (s.start || 0));
-      const chunks = getActiveCaptionChunk(captionText, undefined, 0, sceneDur).allChunks;
-      const hasOverlengthChunk = chunks.some((chk) => chk.words.length > 6 || (chk.endOffset - chk.startOffset) > 3.5);
-      if (hasOverlengthChunk) {
+      const timingVal = validateSceneCaptionTiming(s);
+      if (timingVal.durationViolations.length > 0 || timingVal.intervalViolations.length > 0 || timingVal.wordCountViolations.length > 0 || timingVal.lineCountViolations.length > 0) {
         captionTooLong = true;
-        gradeSBlockReasons.push(`Subtitle Scene ${s.id} memiliki chunk terlalu panjang (> 6 kata atau > 3.5s).`);
+        const summary = [
+          ...timingVal.durationViolations.map((v) => `"${v.text}" (${v.durationSec.toFixed(1)}s estimated > 3.5s)`),
+          ...timingVal.wordCountViolations.map((v) => `"${v.text}" (${v.wordCount} kata > 5)`),
+          ...timingVal.lineCountViolations.map((v) => `"${v.text}" (${v.lineCount} baris > 2)`),
+          ...timingVal.intervalViolations.map((v) => v.reason),
+        ].join('; ');
+        gradeSBlockReasons.push(`Subtitle Scene ${s.id} melanggar validasi timing/chunk: ${summary}.`);
         recommendations.push({
           id: `rec-caption-length-${s.id}`,
           sceneId: s.id,
           category: 'readability',
           severity: 'high',
-          title: `Subtitle Terlalu Panjang di Scene ${s.id}`,
-          description: `Scene ${s.id} berisi chunk yang melebihi batas 3-5 kata atau durasi 3.5s.`,
-          actionableFix: 'Pecah subtitle menjadi chunk 3-5 kata selaras jeda alami narasi.',
+          title: `Subtitle Melanggar Aturan Timing/Chunk di Scene ${s.id}`,
+          description: `Scene ${s.id}: ${summary}.`,
+          actionableFix: 'Gunakan chunk ringkas 1-5 kata / <= 2 baris dengan batas interval valid.',
+        });
+      }
+      if (timingVal.longActualSpeechWarnings.length > 0) {
+        const longText = timingVal.longActualSpeechWarnings.map((w) => `"${w.text}" (${w.durationSec.toFixed(1)}s)`).join(', ');
+        recommendations.push({
+          id: `rec-caption-long-actual-${s.id}`,
+          sceneId: s.id,
+          category: 'readability',
+          severity: 'low',
+          title: `Ucapan Aktual Panjang Terdeteksi di Scene ${s.id}`,
+          description: `Ucapan aktual berlangsung > 3.5s (${longText}) dan tetap dipertahankan utuh tanpa pemotongan.`,
+          actionableFix: 'Tambahkan timestamp kata aktual bila ingin pemecahan chunk otomatis.',
         });
       }
     }

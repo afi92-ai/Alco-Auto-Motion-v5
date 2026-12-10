@@ -6,7 +6,13 @@ const STOPWORDS = new Set([
   'kalau', 'kalo', 'maka', 'the', 'and', 'or', 'to', 'for', 'with', 'from', 'this', 'that',
 ]);
 
-const IMPACT_WORD = /\d+|%|roas|omset|cpa|ctr|macet|bukan|rugi|rahasia|trik|solusi|hasil|bukti|stop|jangan|klik|naik|profit|penting|kunci|konten|otomatis|strategi|validasi|jelas|capek|salah|cta/i;
+// Negations & qualifiers MUST NEVER be stripped because they flip or bound meaning
+const NEGATION_OR_QUALIFIER = new Set([
+  'tidak', 'tak', 'bukan', 'jangan', 'tanpa', 'belum', 'hanya', 'cuma', 'enggak', 'gak', 'ga', 'kurang', 'nyaris',
+  'not', 'never', 'no', 'without', 'only', 'don', 'dont', "don't", 'cant', "can't",
+]);
+
+const IMPACT_WORD = /\d+|%|roas|omset|cpa|ctr|macet|bukan|tidak|jangan|tanpa|belum|hanya|cuma|rugi|rahasia|trik|solusi|hasil|bukti|stop|klik|naik|profit|penting|kunci|konten|otomatis|strategi|validasi|jelas|capek|salah|cta/i;
 
 export interface TypographyDecision {
   mode: TypographyIntentMode;
@@ -25,7 +31,7 @@ export interface TypographyDecision {
 function normalizeWords(text: string = ''): string[] {
   return text
     .toLowerCase()
-    .replace(/[^a-z0-9% ]/gi, ' ')
+    .replace(/[^a-z0-9%' ]/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .split(' ')
@@ -33,7 +39,7 @@ function normalizeWords(text: string = ''): string[] {
 }
 
 function meaningfulWords(text: string = ''): string[] {
-  return normalizeWords(text).filter((word) => !STOPWORDS.has(word));
+  return normalizeWords(text).filter((word) => !STOPWORDS.has(word) || NEGATION_OR_QUALIFIER.has(word));
 }
 
 export function calculateTypographySimilarity(candidate: string = '', caption: string = ''): number {
@@ -46,13 +52,47 @@ export function calculateTypographySimilarity(candidate: string = '', caption: s
   return Number((overlap / Math.max(1, candidateWords.length)).toFixed(2));
 }
 
-function compressEmphasisText(text: string = '', caption: string = ''): string {
-  const sourceWords = meaningfulWords(text || caption);
-  if (sourceWords.length === 0) return '';
+function cleanPhrasePreservingQualifiers(text: string = ''): string {
+  return text
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
-  const impactWords = sourceWords.filter((word) => IMPACT_WORD.test(word));
-  const selected = (impactWords.length >= 1 ? impactWords : sourceWords).slice(0, 5);
-  return selected.join(' ').toUpperCase();
+function compressEmphasisText(text: string = '', caption: string = '', isExplicitAiPhrase: boolean = false): string {
+  const cleanedExplicit = cleanPhrasePreservingQualifiers(text);
+  const rawTokens = normalizeWords(cleanedExplicit);
+
+  // Preserve valid concise AI phrase intact (1-5 meaningful/clean words, <= 42 chars)
+  if (isExplicitAiPhrase && rawTokens.length >= 1 && rawTokens.length <= 5 && cleanedExplicit.length <= 42) {
+    return cleanedExplicit.toUpperCase();
+  }
+
+  const sourceTokens = rawTokens.length > 0 ? rawTokens : normalizeWords(caption);
+  const filteredTokens = sourceTokens.filter((w) => !STOPWORDS.has(w) || NEGATION_OR_QUALIFIER.has(w));
+  const working = filteredTokens.length > 0 ? filteredTokens : sourceTokens;
+  if (working.length === 0) return '';
+
+  if (working.length <= 5) {
+    return working.join(' ').toUpperCase();
+  }
+
+  // Semantic compression (>5 words): keep negations/qualifiers + impact words in original narrative order
+  const selected = working.filter(
+    (word) => NEGATION_OR_QUALIFIER.has(word) || IMPACT_WORD.test(word)
+  );
+  if (selected.length >= 2 && selected.length <= 5) {
+    return selected.join(' ').toUpperCase();
+  }
+  // Ensure negations stay anchored if truncating to 5 words
+  const kept: string[] = [];
+  for (const w of working) {
+    if (kept.length < 5) {
+      kept.push(w);
+    }
+  }
+  return kept.join(' ').toUpperCase();
 }
 
 function fallbackModeForScene(scene: Partial<SceneEditPlan>, index: number, totalScenes: number): TypographyIntentMode {
@@ -96,10 +136,10 @@ export function resolveTypographyDecision(
   const importance = Math.max(0, Math.min(10, Number(aiIntent?.importance ?? scene.scores?.importance ?? (index === 0 ? 9 : 5))));
   const confidence = Math.max(0, Math.min(1, Number(aiIntent?.confidence ?? scene.aiCreativeIntent?.confidence ?? 0.65)));
   const caption = scene.caption || '';
+  const hasExplicitAiEmphasis = Boolean(aiIntent?.emphasisText && aiIntent.emphasisText.trim().length > 0);
   const rawEmphasis = aiIntent?.emphasisText || scene.aiCreativeIntent?.focalMessage || scene.hookText || scene.headline || '';
-  const compressed = compressEmphasisText(rawEmphasis, caption);
-  let emphasisText = compressed;
-  let duplicationSimilarity = calculateTypographySimilarity(emphasisText, caption);
+  let emphasisText = compressEmphasisText(rawEmphasis, caption, hasExplicitAiEmphasis);
+  const duplicationSimilarity = calculateTypographySimilarity(emphasisText, caption);
   let duplicationGuard: TypographyDecision['duplicationGuard'] = 'PASSED';
   let suppressionReason: string | undefined;
   let densityReason: string | undefined;
@@ -125,13 +165,39 @@ export function resolveTypographyDecision(
     suppressionReason = 'No meaningful semantic emphasis phrase could be extracted.';
   }
 
+  const captionAllWords = normalizeWords(caption);
   const captionMeaningful = meaningfulWords(caption);
   const emphasisMeaningful = meaningfulWords(emphasisText);
+  const exactVerbatimEcho =
+    captionAllWords.length > 0 &&
+    normalizeWords(emphasisText).join(' ') === captionAllWords.join(' ');
   const compressionRatio = emphasisMeaningful.length / Math.max(1, captionMeaningful.length);
-  if (!suppressionReason && captionMeaningful.length >= 4 && duplicationSimilarity >= 0.85 && compressionRatio > 0.62) {
-    mode = 'CAPTION_ONLY';
-    duplicationGuard = 'DOWNGRADED_TO_CAPTION_ONLY';
-    suppressionReason = `Semantic duplication guard: emphasis overlaps caption too closely (${duplicationSimilarity}).`;
+  const isShortOrSingleWordCaption = captionAllWords.length <= 3 || captionMeaningful.length <= 2;
+  const isFocusedKeywordOrMetric =
+    (mode === 'KEYWORD_EMPHASIS' || mode === 'METRIC' || mode === 'CLAIM') &&
+    emphasisMeaningful.length <= 2 &&
+    captionMeaningful.length >= 4 &&
+    compressionRatio <= 0.45;
+
+  // Semantic Duplication Guard across short, single-word, and long captions (no minimum 4-word bypass):
+  // - Any verbatim echo of the caption (e.g., "Tenang!" -> "TENANG") is redundant -> CAPTION_ONLY.
+  // - Short/single-word captions with high overlap (>= 0.80) add zero extra editorial value -> CAPTION_ONLY.
+  // - Longer captions where emphasis repeats >60% of meaningful caption tokens (>= 0.85 similarity) -> CAPTION_ONLY.
+  // - Non-competing focused 1-2 word keyword/metric anchors extracted from 4+ meaningful words are preserved.
+  if (!suppressionReason) {
+    if (exactVerbatimEcho) {
+      mode = 'CAPTION_ONLY';
+      duplicationGuard = 'DOWNGRADED_TO_CAPTION_ONLY';
+      suppressionReason = `Semantic duplication guard: emphasis repeats caption verbatim (${duplicationSimilarity}).`;
+    } else if (isShortOrSingleWordCaption && duplicationSimilarity >= 0.8) {
+      mode = 'CAPTION_ONLY';
+      duplicationGuard = 'DOWNGRADED_TO_CAPTION_ONLY';
+      suppressionReason = `Semantic duplication guard: short/single-word caption already carries this exact message (${duplicationSimilarity}).`;
+    } else if (!isFocusedKeywordOrMetric && duplicationSimilarity >= 0.85 && compressionRatio > 0.6) {
+      mode = 'CAPTION_ONLY';
+      duplicationGuard = 'DOWNGRADED_TO_CAPTION_ONLY';
+      suppressionReason = `Semantic duplication guard: emphasis overlaps caption too closely (${duplicationSimilarity}).`;
+    }
   }
 
   const previousRendered = previousScenes.filter((prev) =>

@@ -1,4 +1,5 @@
 import { TreatmentTemplateType, VisualVariant } from './types';
+import { NormalizedRect } from '../types';
 
 export type PlacementType =
   | 'UPPER_THIRD'
@@ -69,16 +70,64 @@ export function getSafeArea(
 }
 
 /**
+ * Converts a normalized 0-100 approved contract anchor into pixel bounds clamped to the approved box.
+ */
+export function getRectFromSpatialAnchor(
+  spatialAnchor: NormalizedRect,
+  cardWidth: number,
+  cardHeight: number,
+  containerWidth: number = 720,
+  containerHeight: number = 1280,
+  placement: PlacementType = 'CENTER'
+): Rect {
+  const anchorX = (Math.max(0, Math.min(100, spatialAnchor.x)) / 100) * containerWidth;
+  const anchorY = (Math.max(0, Math.min(100, spatialAnchor.y)) / 100) * containerHeight;
+  const anchorW = Math.max(1, (Math.max(1, Math.min(100, spatialAnchor.width)) / 100) * containerWidth);
+  const anchorH = Math.max(1, (Math.max(1, Math.min(100, spatialAnchor.height)) / 100) * containerHeight);
+
+  const clampedW = Math.min(cardWidth, anchorW);
+  const clampedH = Math.min(cardHeight, anchorH);
+
+  let x = anchorX + (anchorW - clampedW) / 2;
+  if (placement === 'UPPER_LEFT' || placement === 'SIDE_LEFT') {
+    x = anchorX;
+  } else if (placement === 'UPPER_RIGHT' || placement === 'SIDE_RIGHT') {
+    x = anchorX + anchorW - clampedW;
+  }
+
+  const y = anchorY + (anchorH - clampedH) / 2;
+
+  return {
+    x: Math.round(Math.max(0, Math.min(containerWidth - clampedW, x))),
+    y: Math.round(Math.max(0, Math.min(containerHeight - clampedH, y))),
+    width: Math.round(clampedW),
+    height: Math.round(clampedH),
+  };
+}
+
+/**
  * Calculates positioned and clamped rectangle for card placement.
- * Ensures the card stays strictly inside the safe area and negative space bounds.
+ * When spatialAnchor is supplied from FinalSceneRenderContract, converts those normalized bounds directly.
  */
 export function getPlacementRect(
   placement: PlacementType,
   cardWidth: number,
   cardHeight: number,
   containerWidth: number = 720,
-  containerHeight: number = 1280
+  containerHeight: number = 1280,
+  spatialAnchor?: NormalizedRect
 ): Rect {
+  if (spatialAnchor && spatialAnchor.width > 0 && spatialAnchor.height > 0) {
+    return getRectFromSpatialAnchor(
+      spatialAnchor,
+      cardWidth,
+      cardHeight,
+      containerWidth,
+      containerHeight,
+      placement
+    );
+  }
+
   const safe = getSafeArea(containerWidth, containerHeight);
   const scaleY = containerHeight / 1280;
 

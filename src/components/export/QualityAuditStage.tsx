@@ -176,8 +176,10 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
             </div>
             <div className="alco-panel p-2 flex justify-between">
               <span className="text-[var(--muted-foreground)]">Health:</span>
-              <span className={`font-bold ${auditResult.isPlaybackCorrupt ? 'text-[var(--error)]' : 'text-[var(--success)]'}`}>
-                {auditResult.metrics.playbackHealthScore ?? 100}%
+              <span className={`font-bold ${auditResult.isPlaybackCorrupt ? 'text-[var(--error)]' : auditResult.metrics.playbackHealthScore !== undefined ? 'text-[var(--success)]' : 'text-[var(--muted-foreground)]'}`}>
+                {auditResult.metrics.playbackHealthScore !== undefined
+                  ? `${auditResult.metrics.playbackHealthScore}%`
+                  : 'NOT_VERIFIED'}
               </span>
             </div>
           </div>
@@ -290,14 +292,22 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                 </div>
                 <div>
                   <span className="text-[var(--muted-foreground)] block text-[8px] font-semibold uppercase">Preview vs Final SFX</span>
-                  <span className={`font-bold ${diagnosticInfo.renderParity.previewFinalSfxMatched ? 'text-[var(--success)]' : 'text-[var(--error)]'}`}>
-                    {diagnosticInfo.renderParity.previewFinalSfxMatched ? 'MATCHED' : 'MISMATCH'}
+                  <span className={`font-bold ${diagnosticInfo.renderParity.previewFinalSfxMatched === undefined ? 'text-[var(--muted-foreground)]' : diagnosticInfo.renderParity.previewFinalSfxMatched ? 'text-[var(--success)]' : 'text-[var(--error)]'}`}>
+                    {diagnosticInfo.renderParity.previewFinalSfxMatched === undefined
+                      ? 'NOT_VERIFIED'
+                      : diagnosticInfo.renderParity.previewFinalSfxMatched
+                      ? 'MATCHED'
+                      : 'MISMATCH'}
                   </span>
                 </div>
                 <div>
                   <span className="text-[var(--muted-foreground)] block text-[8px] font-semibold uppercase">Preview vs Final Layers</span>
-                  <span className={`font-bold ${diagnosticInfo.renderParity.previewFinalInternalLayerMatched ? 'text-[var(--success)]' : 'text-[var(--error)]'}`}>
-                    {diagnosticInfo.renderParity.previewFinalInternalLayerMatched ? 'MATCHED' : 'MISMATCH'}
+                  <span className={`font-bold ${diagnosticInfo.renderParity.previewFinalInternalLayerMatched === undefined ? 'text-[var(--muted-foreground)]' : diagnosticInfo.renderParity.previewFinalInternalLayerMatched ? 'text-[var(--success)]' : 'text-[var(--error)]'}`}>
+                    {diagnosticInfo.renderParity.previewFinalInternalLayerMatched === undefined
+                      ? 'NOT_VERIFIED'
+                      : diagnosticInfo.renderParity.previewFinalInternalLayerMatched
+                      ? 'MATCHED'
+                      : 'MISMATCH'}
                   </span>
                 </div>
               </div>
@@ -311,12 +321,14 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                   </span>
                   <span
                     className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold border ${
-                      diagnosticInfo.renderParity.internalLayerParityPassed
+                      diagnosticInfo.renderParity.internalLayerParityPassed === undefined
+                        ? 'alco-status-warning'
+                        : diagnosticInfo.renderParity.internalLayerParityPassed
                         ? 'alco-status-success'
                         : 'alco-status-error'
                     }`}
                   >
-                    Parity: {diagnosticInfo.renderParity.internalLayerParityPassed ? 'PASSED' : 'FAILED'}
+                    Parity: {diagnosticInfo.renderParity.internalLayerParityPassed === undefined ? 'NOT_VERIFIED' : diagnosticInfo.renderParity.internalLayerParityPassed ? 'PASSED' : 'FAILED'}
                   </span>
                 </div>
 
@@ -480,13 +492,15 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                     <span className="font-bold text-[var(--fg-app)]">
                       {diagnosticInfo.renderParity.talkingHeadScaleStart !== undefined && diagnosticInfo.renderParity.talkingHeadScaleEnd !== undefined
                         ? `${diagnosticInfo.renderParity.talkingHeadScaleStart.toFixed(2)}x → ${diagnosticInfo.renderParity.talkingHeadScaleEnd.toFixed(2)}x`
-                        : '1.18x → 1.28x'}
+                        : 'NOT_VERIFIED'}
                     </span>
                   </div>
                   <div className="bg-[var(--card)] p-1.5 rounded-lg border border-[var(--border)]">
                     <span className="text-[var(--muted-foreground)] block text-[9px] font-medium">Eyeline Target</span>
                     <span className="font-bold text-[var(--success)]">
-                      {diagnosticInfo.renderParity.talkingHeadEyelineTarget ?? 33}% (Upper Third)
+                      {diagnosticInfo.renderParity.talkingHeadEyelineTarget !== undefined
+                        ? `${diagnosticInfo.renderParity.talkingHeadEyelineTarget}% (Upper Third)`
+                        : 'NOT_VERIFIED'}
                     </span>
                   </div>
                   <div className="bg-[var(--card)] p-1.5 rounded-lg border border-[var(--border)]">
@@ -500,7 +514,7 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                     <span className={`font-bold ${diagnosticInfo.renderParity.visualChangeDetectedByPixelDiff ? 'text-[var(--primary)]' : 'text-[var(--error)]'}`}>
                       {diagnosticInfo.renderParity.averageFrameDifference !== undefined
                         ? `Avg: ${diagnosticInfo.renderParity.averageFrameDifference}% (Min: ${diagnosticInfo.renderParity.minFrameDifference}%)`
-                        : 'Dynamic motion'}
+                        : 'NOT_VERIFIED'}
                     </span>
                   </div>
                 </div>
@@ -516,21 +530,25 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                   <div className="flex items-center gap-1.5">
                     <span
                       className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold border ${
-                        diagnosticInfo.renderParity.creativeGatePassed !== false
+                        diagnosticInfo.renderParity.creativeGatePassed === undefined
+                          ? 'alco-status-warning'
+                          : diagnosticInfo.renderParity.creativeGatePassed
                           ? 'alco-status-success'
                           : 'alco-status-error'
                       }`}
                     >
-                      Grade: {diagnosticInfo.renderParity.creativeGrade || 'A'} ({diagnosticInfo.renderParity.creativeEditingScore ?? diagnosticInfo.renderParity.creativeAuditScore ?? 95}/100)
+                      Grade: {diagnosticInfo.renderParity.creativeGrade || 'N/A'} ({diagnosticInfo.renderParity.creativeEditingScore ?? diagnosticInfo.renderParity.creativeAuditScore ?? 'NOT_VERIFIED'}/100)
                     </span>
                     <span
                       className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold border ${
-                        diagnosticInfo.renderParity.sfxTimelineMatched !== false
+                        diagnosticInfo.renderParity.sfxTimelineMatched === undefined
+                          ? 'alco-status-warning'
+                          : diagnosticInfo.renderParity.sfxTimelineMatched
                           ? 'alco-status-success'
                           : 'alco-status-error'
                       }`}
                     >
-                      SFX Parity: {diagnosticInfo.renderParity.sfxTimelineMatched !== false ? 'MATCHED' : 'DROPPED'}
+                      SFX Parity: {diagnosticInfo.renderParity.sfxTimelineMatched === undefined ? 'NOT_VERIFIED' : diagnosticInfo.renderParity.sfxTimelineMatched ? 'MATCHED' : 'DROPPED'}
                     </span>
                   </div>
                 </div>
@@ -539,25 +557,25 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                   <div className="bg-[var(--card)] p-1.5 rounded-lg border border-[var(--border)]">
                     <span className="text-[var(--muted-foreground)] block text-[9px] font-medium">SFX Quality</span>
                     <span className="font-bold text-[var(--primary)]">
-                      {diagnosticInfo.renderParity.sfxQualityScore ?? 95} / 100
+                      {diagnosticInfo.renderParity.sfxQualityScore !== undefined ? `${diagnosticInfo.renderParity.sfxQualityScore} / 100` : 'NOT_VERIFIED'}
                     </span>
                   </div>
                   <div className="bg-[var(--card)] p-1.5 rounded-lg border border-[var(--border)]">
                     <span className="text-[var(--muted-foreground)] block text-[9px] font-medium">B-Roll Relevance</span>
                     <span className="font-bold text-[var(--primary)]">
-                      {diagnosticInfo.renderParity.brollRelevanceScore ?? 95} / 100
+                      {diagnosticInfo.renderParity.brollRelevanceScore !== undefined ? `${diagnosticInfo.renderParity.brollRelevanceScore} / 100` : 'NOT_VERIFIED'}
                     </span>
                   </div>
                   <div className="bg-[var(--card)] p-1.5 rounded-lg border border-[var(--border)]">
                     <span className="text-[var(--muted-foreground)] block text-[9px] font-medium">Rhythm Quality</span>
                     <span className="font-bold text-[var(--primary)]">
-                      {diagnosticInfo.renderParity.rhythmQualityScore ?? 94} / 100
+                      {diagnosticInfo.renderParity.rhythmQualityScore !== undefined ? `${diagnosticInfo.renderParity.rhythmQualityScore} / 100` : 'NOT_VERIFIED'}
                     </span>
                   </div>
                   <div className="bg-[var(--card)] p-1.5 rounded-lg border border-[var(--border)]">
                     <span className="text-[var(--muted-foreground)] block text-[9px] font-medium">Caption Polish</span>
                     <span className="font-bold text-[var(--primary)]">
-                      {diagnosticInfo.renderParity.captionPolishScore ?? 96} / 100
+                      {diagnosticInfo.renderParity.captionPolishScore !== undefined ? `${diagnosticInfo.renderParity.captionPolishScore} / 100` : 'NOT_VERIFIED'}
                     </span>
                   </div>
                 </div>

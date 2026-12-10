@@ -1,4 +1,13 @@
-import { CaptionMode, CaptionPreset, WordTiming, MarketingCategory, ContentRole, CaptionGrammarType } from '../types';
+import {
+  CaptionMode,
+  CaptionPreset,
+  WordTiming,
+  MarketingCategory,
+  ContentRole,
+  CaptionGrammarType,
+  SpeechTimingSource,
+  CaptionTimingValidationResult,
+} from '../types';
 
 // Stopwords in Indonesian and English that should NEVER be highlighted
 const STOPWORDS = new Set([
@@ -547,16 +556,125 @@ export function calculateCaptionLineWrapping(
   return lines;
 }
 
+export interface ResolvedSceneSpeechTiming {
+  speechStart: number;
+  speechEnd: number;
+  speechDuration: number;
+  timingSource: SpeechTimingSource;
+}
+
+/**
+ * Resolves scene speech timing without equating scene duration with actual speech timing without evidence.
+ */
+export function resolveSceneSpeechTiming(scene: {
+  start?: number;
+  end?: number;
+  speech_start?: number;
+  speech_end?: number;
+  speech_duration?: number;
+  speech_timing_source?: SpeechTimingSource;
+  word_timings_source?: 'actual_word' | 'estimated';
+  word_timings?: WordTiming[];
+  finalRenderContract?: {
+    timing?: {
+      speechStart?: number;
+      speechEnd?: number;
+      speechDuration?: number;
+      timingSource?: SpeechTimingSource;
+    };
+    captions?: {
+      timingSource?: SpeechTimingSource;
+      wordTimings?: WordTiming[];
+    };
+  };
+}): ResolvedSceneSpeechTiming {
+  const sceneStart = Number(scene?.start ?? 0);
+  const sceneEnd = Number(scene?.end ?? sceneStart + 3);
+  const sceneDur = Math.max(0.1, sceneEnd - sceneStart);
+
+  const wordTimings = scene?.finalRenderContract?.captions?.wordTimings || scene?.word_timings;
+  const hasValidWordTimings =
+    Array.isArray(wordTimings) &&
+    wordTimings.length > 0 &&
+    wordTimings.every(
+      (wt, idx) =>
+        typeof wt?.startOffset === 'number' &&
+        typeof wt?.endOffset === 'number' &&
+        wt.endOffset >= wt.startOffset &&
+        (idx === 0 || wt.startOffset >= wordTimings[idx - 1].startOffset - 0.02)
+    );
+
+  const explicitSource =
+    scene?.finalRenderContract?.captions?.timingSource ||
+    scene?.finalRenderContract?.timing?.timingSource ||
+    scene?.speech_timing_source;
+
+  let timingSource: SpeechTimingSource = 'estimated';
+  if (explicitSource === 'actual_word' && hasValidWordTimings) {
+    timingSource = 'actual_word';
+  } else if (scene?.word_timings_source === 'actual_word' && hasValidWordTimings) {
+    timingSource = 'actual_word';
+  } else if (explicitSource === 'actual_speech') {
+    timingSource = 'actual_speech';
+  }
+
+  const rawSpeechStart =
+    typeof scene?.finalRenderContract?.timing?.speechStart === 'number'
+      ? scene.finalRenderContract.timing.speechStart
+      : typeof scene?.speech_start === 'number'
+      ? scene.speech_start
+      : sceneStart;
+
+  const rawSpeechEnd =
+    typeof scene?.finalRenderContract?.timing?.speechEnd === 'number'
+      ? scene.finalRenderContract.timing.speechEnd
+      : typeof scene?.speech_end === 'number'
+      ? scene.speech_end
+      : sceneEnd;
+
+  const rawSpeechDur =
+    typeof scene?.finalRenderContract?.timing?.speechDuration === 'number' &&
+    scene.finalRenderContract.timing.speechDuration > 0
+      ? scene.finalRenderContract.timing.speechDuration
+      : typeof scene?.speech_duration === 'number' && scene.speech_duration > 0
+      ? scene.speech_duration
+      : Math.max(0.1, rawSpeechEnd - rawSpeechStart);
+
+  if (timingSource === 'actual_word' && hasValidWordTimings && wordTimings) {
+    const wtStart = Math.max(0, wordTimings[0].startOffset);
+    const wtEnd = Math.min(sceneDur, Math.max(wtStart + 0.1, wordTimings[wordTimings.length - 1].endOffset));
+    return {
+      speechStart: Number((sceneStart + wtStart).toFixed(3)),
+      speechEnd: Number((sceneStart + wtEnd).toFixed(3)),
+      speechDuration: Number(Math.max(0.1, wtEnd - wtStart).toFixed(3)),
+      timingSource: 'actual_word',
+    };
+  }
+
+  // Only treat narrower speech bounds as actual_speech if explicitly flagged or meaningfully narrower than scene
+  const clampedStart = Math.max(sceneStart, Math.min(sceneEnd, rawSpeechStart));
+  const clampedEnd = Math.max(clampedStart + 0.1, Math.min(sceneEnd, rawSpeechEnd));
+  const speechDuration = Math.min(sceneDur, Math.max(0.1, rawSpeechDur));
+
+  return {
+    speechStart: Number(clampedStart.toFixed(3)),
+    speechEnd: Number(clampedEnd.toFixed(3)),
+    speechDuration: Number(speechDuration.toFixed(3)),
+    timingSource,
+  };
+}
+
 /**
  * Step 9.2.2: Unified Dynamic Caption Chunker (Single Source of Truth)
  * Builds structured caption chunks using word_timings, phonetic weights, and punctuation awareness.
- * Shared directly across PreviewPlayer (UI playback) and mp4Renderer (burn-in ASS subtitle generation).
+ * Shared directly across PreviewPlayer (UI playback), Canvas renderer, and mp4Renderer (ASS).
  */
 export function buildCaptionChunks(
   text: string,
   wordTimings: WordTiming[] | undefined,
   speechDur: number,
-  displayMode: string = 'clean_floating'
+  displayMode: string = 'clean_floating',
+  timingSource: SpeechTimingSource = 'estimated'
 ): CaptionChunk[] {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
   if (!clean) {
@@ -586,6 +704,17 @@ export function buildCaptionChunks(
     maxWordsPerLine = 3;
   }
 
+  const hasValidWordTimings =
+    Array.isArray(wordTimings) &&
+    wordTimings.length >= totalWords &&
+    wordTimings.slice(0, totalWords).every(
+      (wt, idx) =>
+        typeof wt?.startOffset === 'number' &&
+        typeof wt?.endOffset === 'number' &&
+        wt.endOffset >= wt.startOffset &&
+        (idx === 0 || wt.startOffset >= wordTimings[idx - 1].startOffset - 0.02)
+    );
+
   // Punctuation-aware dynamic chunking algorithm (3-5 words per chunk, splitting at natural pauses)
   const chunks: CaptionChunk[] = [];
   let chunkIndex = 0;
@@ -614,7 +743,7 @@ export function buildCaptionChunks(
     let startOffset = 0;
     let endOffset = safeDur;
 
-    if (wordTimings && wordTimings.length >= totalWords) {
+    if (hasValidWordTimings && wordTimings) {
       const firstWt = wordTimings[i];
       const lastWt = wordTimings[Math.min(totalWords - 1, i + sliceWords.length - 1)];
       startOffset = firstWt ? firstWt.startOffset : (i / totalWords) * safeDur;
@@ -624,12 +753,17 @@ export function buildCaptionChunks(
       endOffset = Number((Math.min(safeDur, ((i + sliceWords.length) / totalWords) * safeDur)).toFixed(2));
     }
 
+    const clampedStart = Math.max(0, Number(startOffset.toFixed(3)));
+    const maxAllowedEnd = hasValidWordTimings ? Math.max(safeDur, endOffset) : safeDur;
+    const clampedEnd = Math.min(maxAllowedEnd, Math.max(clampedStart + 0.05, Number(endOffset.toFixed(3))));
+
     // Wrap chunk words into max 2 lines (2-3 words per line)
     const wrappedLines = calculateCaptionLineWrapping(chunkText, maxWordsPerLine, allowThreeLines);
-    // Re-assign global indices to wrapped lines
     wrappedLines.forEach((line) => {
       line.words.forEach((w, wIdx) => {
-        const matchingGlobal = chunkWords.find((cw) => cw.word === w.word && !line.words.slice(0, wIdx).some((prev) => prev.globalIndex === cw.globalIndex));
+        const matchingGlobal = chunkWords.find(
+          (cw) => cw.word === w.word && !line.words.slice(0, wIdx).some((prev) => prev.globalIndex === cw.globalIndex)
+        );
         if (matchingGlobal) {
           w.globalIndex = matchingGlobal.globalIndex;
         }
@@ -638,8 +772,8 @@ export function buildCaptionChunks(
 
     chunks.push({
       chunkIndex,
-      startOffset: Math.min(safeDur, Math.max(0, Number(startOffset.toFixed(3)))),
-      endOffset: Math.min(safeDur, Math.max(startOffset, Number(endOffset.toFixed(3)))),
+      startOffset: clampedStart,
+      endOffset: clampedEnd,
       words: chunkWords,
       wrappedLines,
       text: chunkText,
@@ -648,10 +782,14 @@ export function buildCaptionChunks(
     i += chunkSize;
   }
 
-  // Hard Limit Pass: No caption chunk may stay on screen longer than 3.5s.
-  // If a chunk duration > 3.5s and has >= 2 words, split it into 2 shorter chunks.
+  // Hard Limit Pass:
+  // - Multi-word chunks > 3.5s: split into shorter chunks preserving all words & narration order
+  // - Single-word ESTIMATED chunks > 3.5s: cap display interval to 3.5s so caption disappears after interval ends
+  // - Actual single-word speech > 3.5s: do NOT truncate actual speech; report via validateSceneCaptionTiming()
   let durationNeedsSplitting = true;
-  while (durationNeedsSplitting) {
+  let splitGuard = 0;
+  while (durationNeedsSplitting && splitGuard < 8) {
+    splitGuard++;
     durationNeedsSplitting = false;
     const refinedChunks: CaptionChunk[] = [];
     for (const chk of chunks) {
@@ -662,7 +800,24 @@ export function buildCaptionChunks(
         const firstWords = chk.words.slice(0, midWordIdx);
         const secondWords = chk.words.slice(midWordIdx);
 
-        const splitOffset = Number((chk.startOffset + dur * (firstWords.length / chk.words.length)).toFixed(3));
+        // Preserve exact word timing boundary if available
+        let splitOffset = Number((chk.startOffset + dur * (firstWords.length / chk.words.length)).toFixed(3));
+        if (hasValidWordTimings && wordTimings) {
+          const lastFirstGlobal = firstWords[firstWords.length - 1]?.globalIndex;
+          const firstSecondGlobal = secondWords[0]?.globalIndex;
+          if (
+            typeof lastFirstGlobal === 'number' &&
+            typeof firstSecondGlobal === 'number' &&
+            wordTimings[lastFirstGlobal] &&
+            wordTimings[firstSecondGlobal]
+          ) {
+            const actualBoundary = wordTimings[lastFirstGlobal].endOffset;
+            if (actualBoundary > chk.startOffset && actualBoundary < chk.endOffset) {
+              splitOffset = Number(actualBoundary.toFixed(3));
+            }
+          }
+        }
+
         const firstText = firstWords.map((w) => w.word).join(' ');
         const secondText = secondWords.map((w) => w.word).join(' ');
 
@@ -699,6 +854,12 @@ export function buildCaptionChunks(
           wrappedLines: secondLines,
           text: secondText,
         });
+      } else if (dur > 3.5 && chk.words.length === 1 && timingSource === 'estimated') {
+        refinedChunks.push({
+          ...chk,
+          chunkIndex: refinedChunks.length,
+          endOffset: Number((chk.startOffset + 3.5).toFixed(3)),
+        });
       } else {
         refinedChunks.push({
           ...chk,
@@ -714,17 +875,199 @@ export function buildCaptionChunks(
 }
 
 /**
+ * Shared Caption Timing Validation Rule (Preview, Canvas, MP4, Quality Gate, Audit).
+ * Separates duration violations vs word-count vs line-count vs interval errors vs long actual speech.
+ */
+export function validateSceneCaptionTiming(
+  scene: {
+    caption?: string;
+    start?: number;
+    end?: number;
+    speech_start?: number;
+    speech_end?: number;
+    speech_duration?: number;
+    speech_timing_source?: SpeechTimingSource;
+    word_timings_source?: 'actual_word' | 'estimated';
+    word_timings?: WordTiming[];
+    caption_display_mode?: string;
+    finalRenderContract?: any;
+  },
+  existingChunks?: CaptionChunk[],
+  timingSourceOverride?: SpeechTimingSource
+): CaptionTimingValidationResult {
+  const cleanCaption = String(scene?.finalRenderContract?.captions?.caption ?? scene?.caption ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const resolved = resolveSceneSpeechTiming(scene);
+  const timingSource: SpeechTimingSource = timingSourceOverride || resolved.timingSource;
+  const wordTimings = scene?.finalRenderContract?.captions?.wordTimings || scene?.word_timings;
+  const displayMode = scene?.finalRenderContract?.captions?.displayMode || scene?.caption_display_mode || 'clean_floating';
+  const sceneDur =
+    typeof scene?.start === 'number' && typeof scene?.end === 'number' && scene.end > scene.start
+      ? scene.end - scene.start
+      : resolved.speechDuration;
+
+  if (!cleanCaption) {
+    return {
+      passed: true,
+      timingSource,
+      durationViolations: [],
+      wordCountViolations: [],
+      lineCountViolations: [],
+      intervalViolations: [],
+      longActualSpeechWarnings: [],
+      singleWordCappedCount: 0,
+      recommendations: [],
+    };
+  }
+
+  const chunks =
+    existingChunks && existingChunks.length > 0
+      ? existingChunks
+      : buildCaptionChunks(cleanCaption, wordTimings, resolved.speechDuration, displayMode, timingSource);
+
+  const durationViolations: CaptionTimingValidationResult['durationViolations'] = [];
+  const wordCountViolations: CaptionTimingValidationResult['wordCountViolations'] = [];
+  const lineCountViolations: CaptionTimingValidationResult['lineCountViolations'] = [];
+  const intervalViolations: CaptionTimingValidationResult['intervalViolations'] = [];
+  const longActualSpeechWarnings: CaptionTimingValidationResult['longActualSpeechWarnings'] = [];
+  let singleWordCappedCount = 0;
+
+  const rawWords = cleanCaption.split(' ').filter(Boolean);
+  if (
+    rawWords.length === 1 &&
+    timingSource === 'estimated' &&
+    resolved.speechDuration > 3.5 &&
+    chunks.length === 1 &&
+    chunks[0].endOffset - chunks[0].startOffset <= 3.501
+  ) {
+    singleWordCappedCount = 1;
+  }
+
+  const maxAllowedWordsPerChunk = displayMode === 'proof_badge' || displayMode === 'cta_emphasis' ? 5 : 5;
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chk = chunks[idx];
+    const dur = Number((chk.endOffset - chk.startOffset).toFixed(3));
+    const wordCount = chk.words.length;
+    const lineCount = chk.wrappedLines.length;
+
+    if (chk.startOffset < -0.001 || chk.endOffset <= chk.startOffset) {
+      intervalViolations.push({
+        chunkIndex: idx,
+        reason: 'Invalid non-positive or negative chunk interval',
+        startOffset: chk.startOffset,
+        endOffset: chk.endOffset,
+      });
+    } else if (chk.endOffset > sceneDur + 0.08) {
+      intervalViolations.push({
+        chunkIndex: idx,
+        reason: `Chunk end (${chk.endOffset.toFixed(2)}s) exceeds scene duration (${sceneDur.toFixed(2)}s)`,
+        startOffset: chk.startOffset,
+        endOffset: chk.endOffset,
+      });
+    }
+    if (idx > 0 && chk.startOffset < chunks[idx - 1].endOffset - 0.02) {
+      intervalViolations.push({
+        chunkIndex: idx,
+        reason: `Chunk overlaps previous chunk (${chk.startOffset.toFixed(2)}s < ${chunks[idx - 1].endOffset.toFixed(2)}s)`,
+        startOffset: chk.startOffset,
+        endOffset: chk.endOffset,
+      });
+    }
+
+    if (dur > 3.5) {
+      if (timingSource === 'estimated') {
+        durationViolations.push({
+          chunkIndex: idx,
+          durationSec: dur,
+          wordCount,
+          text: chk.text,
+        });
+      } else {
+        longActualSpeechWarnings.push({
+          chunkIndex: idx,
+          durationSec: dur,
+          wordCount,
+          text: chk.text,
+        });
+      }
+    }
+
+    if (wordCount > maxAllowedWordsPerChunk) {
+      wordCountViolations.push({
+        chunkIndex: idx,
+        wordCount,
+        text: chk.text,
+      });
+    }
+
+    if (lineCount > 2) {
+      lineCountViolations.push({
+        chunkIndex: idx,
+        lineCount,
+        text: chk.text,
+      });
+    }
+  }
+
+  const recommendations: string[] = [];
+  if (durationViolations.length > 0) {
+    recommendations.push(
+      `Persingkat atau pecah interval caption estimasi yang melebihi 3.5s (${durationViolations.length} chunk).`
+    );
+  }
+  if (wordCountViolations.length > 0) {
+    recommendations.push(
+      `Kurangi kepadatan kata per chunk agar maksimal ${maxAllowedWordsPerChunk} kata (${wordCountViolations.length} chunk).`
+    );
+  }
+  if (lineCountViolations.length > 0) {
+    recommendations.push(
+      `Batasi caption maksimal 2 baris per tampilan (${lineCountViolations.length} chunk melampaui 2 baris).`
+    );
+  }
+  if (intervalViolations.length > 0) {
+    recommendations.push(`Perbaiki batas interval caption (${intervalViolations[0].reason}).`);
+  }
+  if (longActualSpeechWarnings.length > 0) {
+    recommendations.push(
+      `Ucapan aktual terdeteksi >3.5s pada ${longActualSpeechWarnings.length} chunk; dipertahankan utuh tanpa pemotongan.`
+    );
+  }
+
+  const passed =
+    durationViolations.length === 0 &&
+    wordCountViolations.length === 0 &&
+    lineCountViolations.length === 0 &&
+    intervalViolations.length === 0;
+
+  return {
+    passed,
+    timingSource,
+    durationViolations,
+    wordCountViolations,
+    lineCountViolations,
+    intervalViolations,
+    longActualSpeechWarnings,
+    singleWordCappedCount,
+    recommendations,
+  };
+}
+
+/**
  * High-Retention Dynamic Time-Chunking Engine for Short Video Captions:
  * Divides spoken text into short 3-5 word active pages/chunks (max 2 lines, 2-3 words per line).
- * As voice playback progresses, the screen automatically updates to the current 3-5 word chunk,
- * maintaining high viewer retention, fast readability, zero screen clutter, and 100% audio sync.
+ * Strictly enforces interval visibility: when sceneElapsed is outside valid caption intervals,
+ * returns an empty inactive chunk rather than falling back to the first or last chunk.
  */
 export function getActiveCaptionChunk(
   text: string,
   wordTimings: WordTiming[] | undefined,
   sceneElapsed: number,
   sceneDur: number,
-  displayMode: string = 'clean_floating'
+  displayMode: string = 'clean_floating',
+  timingSource: SpeechTimingSource = 'estimated'
 ): {
   activeChunk: CaptionChunk;
   activeWordIdx: number;
@@ -734,67 +1077,113 @@ export function getActiveCaptionChunk(
 } {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
   const safeDur = Math.max(0.1, sceneDur);
+  const emptyChunk: CaptionChunk = {
+    chunkIndex: -1,
+    startOffset: 0,
+    endOffset: 0,
+    words: [],
+    wrappedLines: [],
+    text: '',
+  };
 
   if (!clean) {
-    const emptyChunk: CaptionChunk = {
-      chunkIndex: 0,
-      startOffset: 0,
-      endOffset: safeDur,
-      words: [],
-      wrappedLines: [],
-      text: '',
-    };
-    return { activeChunk: emptyChunk, activeWordIdx: -1, totalChunks: 0, allChunks: [emptyChunk], isWithinSpeechWindow: false };
+    return { activeChunk: emptyChunk, activeWordIdx: -1, totalChunks: 0, allChunks: [], isWithinSpeechWindow: false };
   }
 
   const rawWords = clean.split(' ').filter(Boolean);
   const totalWords = rawWords.length;
 
-  // Active word index calculation
-  const activeWordIdx = getActiveWordIndex(wordTimings, sceneElapsed, totalWords, safeDur);
-
-  // Build unified chunks
-  const chunks = buildCaptionChunks(clean, wordTimings, safeDur, displayMode);
+  const chunks = buildCaptionChunks(clean, wordTimings, safeDur, displayMode, timingSource);
 
   if (chunks.length === 0) {
-    const fallbackChunk: CaptionChunk = {
-      chunkIndex: 0,
-      startOffset: 0,
-      endOffset: safeDur,
-      words: rawWords.map((w, globalIndex) => ({ word: w, globalIndex })),
-      wrappedLines: calculateCaptionLineWrapping(clean, 3, false),
-      text: clean,
-    };
-    return { activeChunk: fallbackChunk, activeWordIdx, totalChunks: 1, allChunks: [fallbackChunk], isWithinSpeechWindow: true };
+    return { activeChunk: emptyChunk, activeWordIdx: -1, totalChunks: 0, allChunks: [], isWithinSpeechWindow: false };
   }
 
   const firstStart = chunks[0].startOffset;
   const lastEnd = chunks[chunks.length - 1].endOffset;
 
-  // Step 9.2.2 Silence Gap Handling:
-  // If sceneElapsed is strictly outside the speech/caption window (before start or after last speech ending),
-  // isWithinSpeechWindow is false so preview player will not display trailing ghost captions during visual gaps.
-  const isWithinSpeechWindow = sceneElapsed >= (firstStart - 0.05) && sceneElapsed <= (lastEnd + 0.15);
+  // Strict interval lookup: never return first/last chunk as fallback when outside valid intervals.
+  if (sceneElapsed < firstStart - 0.01 || sceneElapsed > lastEnd + 0.01) {
+    return {
+      activeChunk: emptyChunk,
+      activeWordIdx: -1,
+      totalChunks: chunks.length,
+      allChunks: chunks,
+      isWithinSpeechWindow: false,
+    };
+  }
 
-  // Find active chunk at sceneElapsed
-  let activeChunk = chunks[0];
+  let matchedChunk: CaptionChunk | null = null;
   for (let c = 0; c < chunks.length; c++) {
     const chk = chunks[c];
     if (sceneElapsed >= chk.startOffset && sceneElapsed <= chk.endOffset) {
-      activeChunk = chk;
+      matchedChunk = chk;
       break;
-    }
-    if (sceneElapsed > chk.endOffset) {
-      activeChunk = chk; // keep last matched chunk if past end offset within speech window
     }
   }
 
+  // Handle sub-frame rounding gap (<= 0.03s) strictly between contiguous chunks, not past lastEnd or large gaps
+  if (!matchedChunk) {
+    for (let c = 0; c < chunks.length - 1; c++) {
+      const cur = chunks[c];
+      const next = chunks[c + 1];
+      if (next.startOffset - cur.endOffset <= 0.04 && sceneElapsed >= cur.endOffset && sceneElapsed <= next.startOffset) {
+        matchedChunk = next;
+        break;
+      }
+    }
+  }
+
+  // Also check 10ms boundary nudge at start/end of first/last chunk
+  if (!matchedChunk && sceneElapsed >= firstStart - 0.01 && sceneElapsed < firstStart) {
+    matchedChunk = chunks[0];
+  } else if (!matchedChunk && sceneElapsed > lastEnd && sceneElapsed <= lastEnd + 0.01) {
+    matchedChunk = chunks[chunks.length - 1];
+  }
+
+  if (!matchedChunk) {
+    return {
+      activeChunk: emptyChunk,
+      activeWordIdx: -1,
+      totalChunks: chunks.length,
+      allChunks: chunks,
+      isWithinSpeechWindow: false,
+    };
+  }
+
+  const chunkWordTimingSlice =
+    wordTimings && wordTimings.length >= totalWords
+      ? matchedChunk.words
+          .map((w) => ({ w, wt: wordTimings[w.globalIndex] }))
+          .filter((item) => Boolean(item.wt))
+      : [];
+
+  let activeWordIdx = -1;
+  if (chunkWordTimingSlice.length > 0) {
+    const exactMatch = chunkWordTimingSlice.find(
+      ({ wt }) => sceneElapsed >= wt.startOffset && sceneElapsed <= wt.endOffset
+    );
+    if (exactMatch) {
+      activeWordIdx = exactMatch.w.globalIndex;
+    } else {
+      const latestStarted = [...chunkWordTimingSlice]
+        .reverse()
+        .find(({ wt }) => sceneElapsed >= wt.startOffset);
+      activeWordIdx = latestStarted ? latestStarted.w.globalIndex : chunkWordTimingSlice[0].w.globalIndex;
+    }
+  } else {
+    const chunkDur = Math.max(0.05, matchedChunk.endOffset - matchedChunk.startOffset);
+    const localProgress = Math.max(0, Math.min(0.999, (sceneElapsed - matchedChunk.startOffset) / chunkDur));
+    const localIdx = Math.min(matchedChunk.words.length - 1, Math.floor(localProgress * matchedChunk.words.length));
+    activeWordIdx = matchedChunk.words[localIdx]?.globalIndex ?? getActiveWordIndex(wordTimings, sceneElapsed, totalWords, safeDur);
+  }
+
   return {
-    activeChunk,
-    activeWordIdx: isWithinSpeechWindow ? activeWordIdx : -1,
+    activeChunk: matchedChunk,
+    activeWordIdx,
     totalChunks: chunks.length,
     allChunks: chunks,
-    isWithinSpeechWindow,
+    isWithinSpeechWindow: true,
   };
 }
 

@@ -346,8 +346,21 @@ function rawWordsSanitize(text: string): string[] {
  * - Uses compressHookHeadline() to condense long text automatically
  * - Falls back to natural creator headlines
  */
+function sanitizeEditorialPhrasePreservingConcise(rawText: string): string {
+  const cleanedWords = rawWordsSanitize(rawText);
+  if (cleanedWords.length === 0) return '';
+  if (cleanedWords.length <= 5) {
+    return cleanedWords.map((w) => w.toUpperCase()).join(' ');
+  }
+  return cleanedWords.slice(0, 5).map((w) => w.toUpperCase()).join(' ');
+}
+
 export function getPublicHeadline(scene: Partial<SceneEditPlan> | any): string {
   if (!scene) return NATURAL_FALLBACKS.hook;
+
+  if (scene.finalRenderContract?.headline && scene.finalRenderContract.headline.render === false) {
+    return '';
+  }
 
   const role = (scene.adRole || scene.role || 'hook').toLowerCase();
   const typographyMode = scene.finalRenderContract?.headline?.mode || scene.typographyMode || scene.aiCreativeIntent?.typographyIntent?.mode;
@@ -360,13 +373,18 @@ export function getPublicHeadline(scene: Partial<SceneEditPlan> | any): string {
     return '';
   }
 
+  // Preserve concise valid editorial/AI emphasis phrases (1-5 words) without forcing 3-word filler padding
   if (typographyText && typeof typographyText === 'string' && typographyText.trim()) {
-    const res = compressHookHeadline(typographyText, role);
-    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
+    const concise = sanitizeEditorialPhrasePreservingConcise(typographyText);
+    if (concise) return concise;
   }
 
   // 1. Try scene.headline
   if (scene.headline && typeof scene.headline === 'string' && scene.headline.trim()) {
+    const cleanedWords = rawWordsSanitize(scene.headline);
+    if (cleanedWords.length >= 1 && cleanedWords.length <= 5 && (typographyMode === 'KEYWORD_EMPHASIS' || typographyMode === 'METRIC' || typographyMode === 'CLAIM')) {
+      return cleanedWords.map((w) => w.toUpperCase()).join(' ');
+    }
     const res = compressHookHeadline(scene.headline, role);
     if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
   }
@@ -408,6 +426,10 @@ export function getPublicHeadline(scene: Partial<SceneEditPlan> | any): string {
  */
 export function shouldRenderUpperHeadline(scene: Partial<SceneEditPlan> | any): boolean {
   if (!scene) return false;
+
+  if (scene.finalRenderContract?.headline && scene.finalRenderContract.headline.render === false) {
+    return false;
+  }
 
   // Step 9.4B.2: Composition Profile Headline Gatekeeping
   const profile = scene.composition_profile;

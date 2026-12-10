@@ -54,6 +54,7 @@ import {
   canProceedToRendererExport,
   runRenderCertification,
 } from '../engine/renderCertification';
+import { validateSceneCaptionTiming } from '../engine/captionEngine';
 import { ExportHeader } from './export/ExportHeader';
 import { ExportSettingsStage } from './export/ExportSettingsStage';
 import { RenderProgressStage } from './export/RenderProgressStage';
@@ -237,27 +238,36 @@ export function evaluateFinalExportReadiness(
 
       // 8. SFX peak within target range
       if (parityDiag.sfxPeakWithinTarget === false) {
-        const peakVal = parityDiag.sfxBusPeakDb ?? -14.2;
-        fallbackFailures.push(`SFX terlalu keras: peak ${peakVal.toFixed(1)} dB, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
+        const peakStr = typeof parityDiag.sfxBusPeakDb === 'number' ? `${parityDiag.sfxBusPeakDb.toFixed(1)} dB` : 'N/A';
+        fallbackFailures.push(`SFX terlalu keras: peak ${peakStr}, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
       }
 
       // 9. SFX clipping risk
       if (parityDiag.sfxClippingRisk === true) {
-        const peakVal = parityDiag.finalMixPeakDb ?? -1.5;
-        fallbackFailures.push(`SFX clipping risk terdeteksi: peak audio ${peakVal.toFixed(1)} dB mendekati 0 dB (mencegah clipping)`);
+        const peakStr = typeof parityDiag.finalMixPeakDb === 'number' ? `${parityDiag.finalMixPeakDb.toFixed(1)} dB` : 'N/A';
+        fallbackFailures.push(`SFX clipping risk terdeteksi: peak audio ${peakStr} mendekati 0 dB (mencegah clipping)`);
       }
 
       // 10. Creative editing quality gate passed
       if (parityDiag.creativeGatePassed === false || (parityDiag.creativeAuditScore !== undefined && parityDiag.creativeAuditScore < 50)) {
-        fallbackFailures.push(`Creative Editing Quality Gate failed (Score: ${parityDiag.creativeAuditScore ?? 0}/100, Grade: ${parityDiag.creativeGrade || 'C'})`);
+        fallbackFailures.push(`Creative Editing Quality Gate failed (Score: ${parityDiag.creativeAuditScore ?? 0}/100, Grade: ${parityDiag.creativeGrade || 'N/A'})`);
       }
 
-      // 11. Hook-caption spatial collision
+      // 11. Hook-caption / spatial collision & safe zones
       if (parityDiag.hookCaptionCollision === true) {
         fallbackFailures.push('Overlay risk detected: Hook-caption spatial collision');
       }
+      if (parityDiag.platformSafeZonePassed === false) {
+        fallbackFailures.push(`Platform Safe Zone failed: ${parityDiag.metaAdsSafeZoneReason || 'Overlay outside platform safe zone bounds'}`);
+      }
+      if (parityDiag.subjectSafeZonePassed === false) {
+        fallbackFailures.push(`Subject Safe Zone (Heuristic) failed: ${parityDiag.subjectProtectionReason || 'Overlay intersects heuristic protected subject/head region'}`);
+      }
 
-      // 12. Caption looks too long
+      // 12. Caption timing & length
+      if (parityDiag.captionTimingValidationPassed === false) {
+        fallbackFailures.push(`Caption timing validation failed (dur=${parityDiag.captionDurationViolations ?? 0}, words=${parityDiag.captionWordCountViolations ?? 0}, lines=${parityDiag.captionLineCountViolations ?? 0}, interval=${parityDiag.captionIntervalViolations ?? 0})`);
+      }
       if (parityDiag.captionLooksTooLong === true) {
         fallbackFailures.push('Caption polish issue: Text chunk exceeds maximum recommended length');
       }
@@ -299,8 +309,8 @@ export function evaluateFinalExportReadiness(
         audioMatchedPass: !outputAudioIsSilent,
         motionPass: parityDiag.motion !== 'failed',
         sfxPass: parityDiag.sfxTimelineMatched !== false && parityDiag.sfxDroppedByRenderer !== true && parityDiag.sfxPeakWithinTarget !== false && parityDiag.sfxClippingRisk !== true,
-        captionsPass: parityDiag.captionLooksTooLong !== true && parityDiag.captionBoxTooHeavy !== true,
-        talkingHeadPass: parityDiag.previewFinalTalkingHeadMatched !== false,
+        captionsPass: parityDiag.captionLooksTooLong !== true && parityDiag.captionBoxTooHeavy !== true && parityDiag.captionTimingValidationPassed !== false,
+        talkingHeadPass: parityDiag.previewFinalTalkingHeadMatched !== false && parityDiag.subjectSafeZonePassed !== false,
         parityPass: isPass,
       };
     }
@@ -393,18 +403,18 @@ export function evaluateFinalExportReadiness(
     if (parity) {
       if (parity.sfxPeakWithinTarget === false) {
         sfxPass = false;
-        const peakVal = parity.sfxBusPeakDb ?? -14.2;
-        failureReasons.push(`SFX terlalu keras: peak ${peakVal.toFixed(1)} dB, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
+        const peakStr = typeof parity.sfxBusPeakDb === 'number' ? `${parity.sfxBusPeakDb.toFixed(1)} dB` : 'N/A';
+        failureReasons.push(`SFX terlalu keras: peak ${peakStr}, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
       }
       if (parity.sfxClippingRisk === true) {
         sfxPass = false;
-        const peakVal = parity.finalMixPeakDb ?? -1.5;
-        failureReasons.push(`SFX clipping risk terdeteksi: peak audio ${peakVal.toFixed(1)} dB mendekati 0 dB (mencegah clipping)`);
+        const peakStr = typeof parity.finalMixPeakDb === 'number' ? `${parity.finalMixPeakDb.toFixed(1)} dB` : 'N/A';
+        failureReasons.push(`SFX clipping risk terdeteksi: peak audio ${peakStr} mendekati 0 dB (mencegah clipping)`);
       }
     }
   }
 
-  // 6. Captions visible/applied
+  // 6. Captions visible/applied & timing validated
   const captionStatus = parity?.captions;
   const hasCaptionsInProject = project.scenes.some((s) => s.caption && s.caption.trim().length > 0);
   let captionsPass = true;
@@ -415,8 +425,12 @@ export function evaluateFinalExportReadiness(
     captionsPass = false;
     failureReasons.push(`Captions not fully applied/visible (status: ${captionStatus})`);
   }
+  if (parity?.captionTimingValidationPassed === false) {
+    captionsPass = false;
+    failureReasons.push(`Caption timing validation failed (dur=${parity.captionDurationViolations ?? 0}, words=${parity.captionWordCountViolations ?? 0}, lines=${parity.captionLineCountViolations ?? 0}, interval=${parity.captionIntervalViolations ?? 0})`);
+  }
 
-  // 7. Talking Head safe/applied
+  // 7. Talking Head safe/applied & Subject Safe Zone (Heuristic)
   const talkingHeadStatus = parity?.talkingHead;
   const hasTalkingHeadInProject = project.scenes.some((s) => s.talking_head_framing?.is_talking_head);
   let talkingHeadPass = true;
@@ -426,6 +440,10 @@ export function evaluateFinalExportReadiness(
   } else if (hasTalkingHeadInProject && talkingHeadStatus && talkingHeadStatus !== 'safe' && talkingHeadStatus !== 'applied') {
     talkingHeadPass = false;
     failureReasons.push(`Talking-head framing not secured (status: ${talkingHeadStatus})`);
+  }
+  if (parity?.subjectSafeZonePassed === false) {
+    talkingHeadPass = false;
+    failureReasons.push(`Subject Safe Zone (Heuristic) failed: ${parity.subjectProtectionReason || 'Overlay intersects protected subject/head region'}`);
   }
 
   // 8. Preview-Final Parity Audit
@@ -440,8 +458,10 @@ export function evaluateFinalExportReadiness(
     }
   }
 
-  // 9. Hook Text Headline Visibility Check (Batch 3 Grade S Requirement)
-  const hasHookInProject = project.scenes.some((s, idx) => idx === 0 && ((s as any).hookText || s.headline || s.key_phrase || s.caption));
+  // 9. Hook Text Headline Visibility Check (respecting intentional suppression)
+  const hookSceneForParity = project.scenes.find((s, idx) => idx === 0);
+  const hookSuppressedIntentionally = hookSceneForParity?.finalRenderContract?.headline?.render === false;
+  const hasHookInProject = !hookSuppressedIntentionally && project.scenes.some((s, idx) => idx === 0 && ((s as any).hookText || s.headline || s.key_phrase));
   let hookPass = true;
   if (hasHookInProject && parity) {
     if (parity.hookVisibleInSampledFrames === false || parity.hookTypographyRendered === false) {
@@ -450,11 +470,11 @@ export function evaluateFinalExportReadiness(
     }
   }
 
-  // 10. Caption Length Limit Check (Batch 3 Grade S Requirement)
+  // 10. Caption Length Limit Check
   let captionLengthPass = true;
   if (parity?.captionLooksTooLong === true || (parity?.longCaptionChunks && parity.longCaptionChunks.length > 0)) {
     captionLengthPass = false;
-    failureReasons.push(`Caption text too long or contains overlong chunks (${parity.longCaptionChunks?.join('; ') || '>6 words/chunk or >2 lines'}) (Grade S disqualified)`);
+    failureReasons.push(`Caption text too long or contains overlong chunks (${parity.longCaptionChunks?.join('; ') || '>5 words/chunk or >2 lines'}) (Grade S disqualified)`);
   }
 
   // 11. Planned B-roll Visibility Check (Batch 3 Grade S Requirement)
@@ -508,20 +528,20 @@ export function evaluateFinalExportReadiness(
   if (parity) {
     if (parity.creativeGatePassed === false || (parity.creativeAuditScore !== undefined && parity.creativeAuditScore < 50)) {
       creativeGatePass = false;
-      failureReasons.push(`Creative Editing Quality Gate failed (Score: ${parity.creativeAuditScore ?? 0}/100, Grade: ${parity.creativeGrade || 'C'})`);
+      failureReasons.push(`Creative Editing Quality Gate failed (Score: ${parity.creativeAuditScore ?? 0}/100, Grade: ${parity.creativeGrade || 'N/A'})`);
     }
   }
 
-  // 15. Single Upper-Text Layer & Meta Ads Safe Zone Audit (Batch 6 Requirement)
+  // 15. Single Upper-Text Layer & Platform/Meta Ads Safe Zone Audit
   let upperTextSinglePass = true;
   if (parity) {
     if (parity.duplicateUpperText === false || parity.duplicateUpperTextStatus === 'FAIL') {
       upperTextSinglePass = false;
       failureReasons.push(`Duplicate upper text layer detected: ${parity.duplicateUpperTextReason || 'Multiple text layers in upper zone'}`);
     }
-    if (parity.metaAdsSafeZonePassed === false || parity.metaAdsSafeZoneStatus === 'FAIL') {
+    if (parity.platformSafeZonePassed === false || parity.metaAdsSafeZonePassed === false || parity.metaAdsSafeZoneStatus === 'FAIL') {
       upperTextSinglePass = false;
-      failureReasons.push(`Meta Ads safe zone audit failed: ${parity.metaAdsSafeZoneReason || 'Text placed outside 150-230px / 870-960px safe zones'}`);
+      failureReasons.push(`Platform/Meta Ads safe zone audit failed: ${parity.metaAdsSafeZoneReason || 'Overlay placed outside platform safe zones'}`);
     }
   }
 
@@ -622,12 +642,16 @@ export function buildRenderDiagnosticReport(
     `  - Contract Present: ${scene.contractPresent ? 'YES' : 'NO'}`,
     `  - Render Path: ${scene.renderPath}`,
     `  - AI Creative Intent Present: ${scene.aiCreativeIntentPresent ? 'YES' : 'NO'}`,
+    ...(scene.aiIntentFallbackReason ? [`  - AI Intent Fallback Reason: ${scene.aiIntentFallbackReason}`] : []),
     `  - AI Decision Survival Visual: ${scene.aiDecisionSurvival?.visual || 'N/A'}`,
     `  - AI Decision Survival Motion: ${scene.aiDecisionSurvival?.motion || 'N/A'}`,
     `  - AI Decision Survival SFX: ${scene.aiDecisionSurvival?.sfx || 'N/A'}`,
     `  - Final Visual Decision: ${scene.finalVisualDecision || 'N/A'}`,
     `  - Final Visual Treatment: ${scene.finalVisualTreatment || 'none'}`,
     `  - Treatment Rendered: ${scene.treatmentRendered ? 'YES' : 'NO'}`,
+    `  - Spatial Placement: ${scene.spatialPlacement || 'N/A'}`,
+    ...(scene.spatialAnchor ? [`  - Spatial Anchor: x=${scene.spatialAnchor.x}, y=${scene.spatialAnchor.y}, w=${scene.spatialAnchor.width}, h=${scene.spatialAnchor.height}`] : []),
+    ...(scene.spatialSuppressedReason ? [`  - Spatial Suppressed Reason: ${scene.spatialSuppressedReason}`] : []),
     `  - Final Motion: ${scene.finalMotion || 'N/A'}`,
     `  - Restraint Recommended: ${scene.restraintRecommended ? 'YES' : 'NO'}`,
     `  - Talking Head Priority: ${scene.talkingHeadPriority || 'N/A'}`,
@@ -745,25 +769,32 @@ export function buildRenderDiagnosticReport(
     `- Validation Passed: ${serverDiag.validationPassed !== undefined ? (serverDiag.validationPassed ? 'Yes' : 'No') : 'N/A'}`,
     '',
     '5. RENDER PARITY AUDIT (PREVIEW vs FINAL):',
-    `- Source Video Matched: ${parity?.sourceMatched ? 'MATCHED (Original Source)' : 'FALLBACK/UNMATCHED'}`,
-    `- Motion Dynamics: ${parity?.motion ? parity.motion.toUpperCase() : 'N/A'}${parity?.motionDetails ? ` (${parity.motionDetails})` : ''}`,
-    `- B-Roll Overlays: ${parity?.broll ? parity.broll.toUpperCase() : 'N/A'}${parity?.brollReason ? ` (Reason: ${parity.brollReason})` : ''}`,
-    `- Sound Effects (SFX): ${parity?.sfx ? parity.sfx.toUpperCase() : 'N/A'}${parity?.sfxDetails ? ` (${parity.sfxDetails})` : ''}${parity?.sfxFailureReason ? ` [Reason: ${parity.sfxFailureReason}]` : ''}`,
+    `- FFmpeg Available: ${parity?.ffmpegAvailable !== undefined ? (parity.ffmpegAvailable ? 'YES' : 'NO') : (serverDiag.ffmpegAvailable !== undefined ? (serverDiag.ffmpegAvailable ? 'YES' : 'NO') : 'NOT_VERIFIED')}`,
+    `- Encoding Succeeded: ${parity?.encodingSucceeded !== undefined ? (parity.encodingSucceeded ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Output Validation Passed: ${parity?.outputValidationPassed !== undefined ? (parity.outputValidationPassed ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Final Export Approved: ${parity?.finalExportApproved !== undefined ? (parity.finalExportApproved ? 'YES' : 'NO') : (finalReadiness.passed ? 'YES' : 'NO')}`,
+    `- Decision Parity Status: ${parity?.decisionParityStatus || decisionParity?.status || 'NOT_VERIFIED'}`,
+    `- Actual Visual Parity Status: ${parity?.actualVisualParityStatus || (parity?.previewFinalParityStatus ? parity.previewFinalParityStatus.toUpperCase() : 'NOT_VERIFIED')}`,
+    `- Final Export Readiness Status: ${parity?.finalExportReadinessStatus || (finalReadiness.passed ? 'APPROVED' : 'BLOCKED')}`,
+    `- Source Video Matched: ${parity?.sourceMatched === true ? 'MATCHED (Original Source)' : parity?.sourceMatched === false ? 'FALLBACK/UNMATCHED' : 'NOT_VERIFIED'}`,
+    `- Motion Dynamics: ${parity?.motion ? parity.motion.toUpperCase() : 'NOT_VERIFIED'}${parity?.motionDetails ? ` (${parity.motionDetails})` : ''}`,
+    `- B-Roll Overlays: ${parity?.broll ? parity.broll.toUpperCase() : 'NOT_VERIFIED'}${parity?.brollReason ? ` (Reason: ${parity.brollReason})` : ''}`,
+    `- Sound Effects (SFX): ${parity?.sfx ? parity.sfx.toUpperCase() : 'NOT_VERIFIED'}${parity?.sfxDetails ? ` (${parity.sfxDetails})` : ''}${parity?.sfxFailureReason ? ` [Reason: ${parity.sfxFailureReason}]` : ''}`,
     `- SFX Purpose Per Scene: ${parity?.sfxPurposePerScene || 'N/A'}`,
     `- Selected SFX Per Scene: ${parity?.selectedSfxPerScene || 'N/A'}`,
     `- SFX Target Density: ${parity?.sfxDensityTarget || 'N/A'}`,
     `- SFX Actual Density: ${parity?.sfxDensityActual || 'N/A'}`,
     `- Candidate SFX Count: ${parity?.candidateSfxCount ?? parity?.sfxCandidateCount ?? (parity?.candidateSfxTimeline?.length ?? 0)}`,
     `- Approved SFX Count: ${parity?.approvedSfxCount ?? parity?.sfxApprovedCount ?? (parity?.approvedSfxTimeline?.length ?? 0)}`,
-    `- Rendered SFX Count: ${parity?.renderedSfxCount !== undefined ? parity.renderedSfxCount : 0}`,
+    `- Rendered SFX Count: ${parity?.renderedSfxCount !== undefined ? parity.renderedSfxCount : 'NOT_VERIFIED'}`,
     `- Intentionally Skipped SFX Count: ${parity?.intentionallySkippedSfxCount ?? (parity?.intentionallySkippedSfx?.length ?? 0)}`,
-    `- SFX Audible Status: ${parity?.audibleSfxStatus || 'unknown'}`,
-    `- SFX Audible Count: ${parity?.audibleSfxCount !== undefined ? parity.audibleSfxCount : 'SFX mixed, audibility not individually verified'}`,
-    `- SFX Mix Graph Applied: ${parity?.sfxMixGraphApplied ? 'TRUE' : 'FALSE'}`,
-    `- SFX Audio Analysis Status: ${parity?.sfxAudioAnalysisStatus || 'N/A'}`,
-    `- SFX Audibility Method: ${parity?.sfxAudibilityMethod || 'integrated_mix_volume_probe'}`,
-    `- SFX Audibility Confidence: ${parity?.sfxAudibilityConfidence || 'unverified_stem_mix'}`,
-    `- SFX Voice-Safe Mix: ${parity?.sfxVoiceSafeMix !== undefined ? (parity.sfxVoiceSafeMix ? 'Active (Speech density filter & min 2.0s throttle)' : 'Inactive') : 'N/A'}`,
+    `- SFX Audible Status: ${parity?.audibleSfxStatus || 'NOT_VERIFIED'}`,
+    `- SFX Audible Count: ${parity?.audibleSfxCount !== undefined ? parity.audibleSfxCount : 'NOT_VERIFIED'}`,
+    `- SFX Mix Graph Applied: ${parity?.sfxMixGraphApplied !== undefined ? (parity.sfxMixGraphApplied ? 'TRUE' : 'FALSE') : 'NOT_VERIFIED'}`,
+    `- SFX Audio Analysis Status: ${parity?.sfxAudioAnalysisStatus || 'NOT_VERIFIED'}`,
+    `- SFX Audibility Method: ${parity?.sfxAudibilityMethod || 'NOT_VERIFIED'}`,
+    `- SFX Audibility Confidence: ${parity?.sfxAudibilityConfidence || 'NOT_VERIFIED'}`,
+    `- SFX Voice-Safe Mix: ${parity?.sfxVoiceSafeMix !== undefined ? (parity.sfxVoiceSafeMix ? 'Active (Speech density filter & min 2.0s throttle)' : 'Inactive') : 'NOT_VERIFIED'}`,
     `- SFX Skipped Reasons: ${parity?.skippedSfxReasons && parity.skippedSfxReasons.length > 0 ? parity.skippedSfxReasons.join('; ') : 'None'}`,
     `- Layered SFX Applied: ${parity?.sfxLayersApplied || 'None'}`,
     `- Layered SFX Skip Reasons: ${parity?.sfxLayerSkipReasons && parity.sfxLayerSkipReasons.length > 0 ? parity.sfxLayerSkipReasons.join('; ') : 'None'}`,
@@ -773,7 +804,6 @@ export function buildRenderDiagnosticReport(
     `- SFX Intent Selector: ${parity?.sfxSelectedByIntent || 'N/A'}`,
     `- SFX Selection Reason: ${parity?.sfxReason || 'N/A'}`,
     `- SFX Density Control: ${parity?.sfxDensity || 'N/A'}`,
-    `- SFX Voice-Safe Mix: ${parity?.sfxVoiceSafeMix !== undefined ? (parity.sfxVoiceSafeMix ? 'Active (Smooth sidechain voice priority)' : 'Inactive') : 'N/A'}`,
     `- Visual Decision Per Scene: ${parity?.visualDecisionPerScene || 'N/A'}`,
     `- B-Roll Need Score Per Scene: ${parity?.brollNeedScorePerScene || 'N/A'}`,
     `- B-Roll Decision Reasons: ${parity?.brollDecisionReasons || 'N/A'}`,
@@ -787,76 +817,63 @@ export function buildRenderDiagnosticReport(
     `- External Asset Used: ${parity?.externalAssetUsed || ((context.project.user_proof_assets && context.project.user_proof_assets.length > 0) ? 'yes' : 'no')}`,
     `- Internal Visual Layer Used: ${parity?.internalVisualLayerUsed || (context.project.scenes.some(s => s.brollFormat === 'motion_graphic') ? 'motion_graphic' : context.project.scenes.some(s => s.brollFormat === 'typography') ? 'typography' : 'none')}`,
     `- Preview Internal Layer Count: ${parity?.previewInternalLayerCount !== undefined ? parity.previewInternalLayerCount : context.project.scenes.filter(s => s.brollFormat === 'typography' || s.brollFormat === 'motion_graphic' || s.brollFormat === 'data_card').length}`,
-    `- Final Internal Layer Count: ${parity?.finalInternalLayerCount !== undefined ? parity.finalInternalLayerCount : (parity?.internalVisualLayerUsed !== 'none' ? '1+' : '0')}`,
-    `- Typography Rendered In Final: ${
-      parity?.typographyRenderedInFinal
-        ? parity.typographyRenderedInFinal.toUpperCase()
-        : (context.project.scenes.some(s => s.brollFormat === 'typography') ? 'RENDERED' : 'NOT_REQUIRED')
-    }`,
-    `- Motion Graphic Rendered In Final: ${
-      parity?.motionGraphicRenderedInFinal
-        ? parity.motionGraphicRenderedInFinal.toUpperCase()
-        : (context.project.scenes.some(s => s.brollFormat === 'motion_graphic') ? 'RENDERED' : 'NOT_REQUIRED')
-    }`,
-    `- Data Card Rendered In Final: ${
-      parity?.dataCardRenderedInFinal
-        ? parity.dataCardRenderedInFinal.toUpperCase()
-        : (context.project.scenes.some(s => s.brollFormat === 'data_card') ? 'RENDERED' : 'NOT_REQUIRED')
-    }`,
-    `- Data Card Sanitization Mode: ${parity?.dataCardSanitizationMode || 'render_safety_first'}`,
-    `- Data Card Preserved Count: ${parity?.dataCardPreservedCount !== undefined ? parity.dataCardPreservedCount : context.project.scenes.filter(s => s.brollFormat === 'data_card').length}`,
-    `- Data Card Downgraded Count: ${parity?.dataCardDowngradedCount !== undefined ? parity.dataCardDowngradedCount : 0}`,
-    `- Data Card Downgrade Reasons: ${parity?.dataCardDowngradeReasons && parity.dataCardDowngradeReasons.length > 0 ? parity.dataCardDowngradeReasons.join('; ') : 'None'}`,
+    `- Final Internal Layer Count: ${parity?.finalInternalLayerCount !== undefined ? parity.finalInternalLayerCount : 'NOT_VERIFIED'}`,
+    `- Typography Rendered In Final: ${parity?.typographyRenderedInFinal ? parity.typographyRenderedInFinal.toUpperCase() : 'NOT_VERIFIED'}`,
+    `- Motion Graphic Rendered In Final: ${parity?.motionGraphicRenderedInFinal ? parity.motionGraphicRenderedInFinal.toUpperCase() : 'NOT_VERIFIED'}`,
+    `- Data Card Rendered In Final: ${parity?.dataCardRenderedInFinal ? parity.dataCardRenderedInFinal.toUpperCase() : 'NOT_VERIFIED'}`,
+    `- Data Card Sanitization Mode: ${parity?.dataCardSanitizationMode || 'NOT_VERIFIED'}`,
+    `- Data Card Preserved Count: ${parity?.dataCardPreservedCount !== undefined ? parity.dataCardPreservedCount : 'NOT_VERIFIED'}`,
+    `- Data Card Downgraded Count: ${parity?.dataCardDowngradedCount !== undefined ? parity.dataCardDowngradedCount : 'NOT_VERIFIED'}`,
+    `- Data Card Downgrade Reasons: ${parity?.dataCardDowngradeReasons && parity.dataCardDowngradeReasons.length > 0 ? parity.dataCardDowngradeReasons.join('; ') : (parity ? 'None' : 'NOT_VERIFIED')}`,
     `- Required Data Card Count: ${parity?.requiredDataCardCount !== undefined ? parity.requiredDataCardCount : context.project.scenes.filter(s => s.brollFormat === 'data_card').length}`,
-    `- Rendered Data Card Count: ${parity?.renderedDataCardCount !== undefined ? parity.renderedDataCardCount : 0}`,
-    `- Shared Mapping Version: ${parity?.sharedMappingVersion || '2.0.0'}`,
-    `- Preview-Final SFX Config Matched: ${parity?.previewFinalSfxConfigMatched !== undefined ? (parity.previewFinalSfxConfigMatched ? 'MATCHED' : 'MISMATCHED') : 'MATCHED'}`,
-    `- Preview-Final SFX Matched: ${parity?.previewFinalSfxMatched !== undefined ? (parity.previewFinalSfxMatched ? 'MATCHED' : 'MISMATCHED') : 'MATCHED'}`,
+    `- Rendered Data Card Count: ${parity?.renderedDataCardCount !== undefined ? parity.renderedDataCardCount : 'NOT_VERIFIED'}`,
+    `- Shared Mapping Version: ${parity?.sharedMappingVersion || 'N/A'}`,
+    `- Preview-Final SFX Config Matched: ${parity?.previewFinalSfxConfigMatched !== undefined ? (parity.previewFinalSfxConfigMatched ? 'MATCHED' : 'MISMATCHED') : 'NOT_VERIFIED'}`,
+    `- Preview-Final SFX Matched: ${parity?.previewFinalSfxMatched !== undefined ? (parity.previewFinalSfxMatched ? 'MATCHED' : 'MISMATCHED') : 'NOT_VERIFIED'}`,
     `- Preview-Final SFX Match Reason: ${parity?.previewFinalSfxMatchReason || 'N/A'}`,
     `- Preview SFX Names: ${parity?.previewSfxNames && parity.previewSfxNames.length > 0 ? parity.previewSfxNames.join(', ') : 'None'}`,
     `- Final SFX Names: ${parity?.finalSfxNames && parity.finalSfxNames.length > 0 ? parity.finalSfxNames.join(', ') : 'None'}`,
     `- Preview SFX Timing: ${parity?.previewSfxTiming && parity.previewSfxTiming.length > 0 ? (Array.isArray(parity.previewSfxTiming) ? parity.previewSfxTiming.join(' | ') : parity.previewSfxTiming) : 'None'}`,
     `- Final SFX Timing: ${parity?.finalSfxTiming && parity.finalSfxTiming.length > 0 ? (Array.isArray(parity.finalSfxTiming) ? parity.finalSfxTiming.join(' | ') : parity.finalSfxTiming) : 'None'}`,
-    `- Preview-Final Layer Config Matched: ${parity?.previewFinalLayerConfigMatched !== undefined ? (parity.previewFinalLayerConfigMatched ? 'MATCHED' : 'MISMATCHED') : 'MATCHED'}`,
-    `- Preview-Final Parity Status: ${
-      parity?.previewFinalParityStatus
-        ? parity.previewFinalParityStatus.toUpperCase()
-        : (parity?.parityFailureReasons && parity.parityFailureReasons.length > 0 ? 'FAILED' : 'PASSED')
-    }`,
-    `- Parity Failure Reasons: ${parity?.parityFailureReasons && parity.parityFailureReasons.length > 0 ? parity.parityFailureReasons.join('; ') : 'None (Full Visual Parity)'}`,
-    `- Blocked Generic B-roll: ${parity?.blockedGenericBroll || 'yes'}`,
+    `- Preview-Final Layer Config Matched: ${parity?.previewFinalLayerConfigMatched !== undefined ? (parity.previewFinalLayerConfigMatched ? 'MATCHED' : 'MISMATCHED') : 'NOT_VERIFIED'}`,
+    `- Preview-Final Parity Status: ${parity?.previewFinalParityStatus ? parity.previewFinalParityStatus.toUpperCase() : 'NOT_VERIFIED'}`,
+    `- Parity Failure Reasons: ${parity?.parityFailureReasons && parity.parityFailureReasons.length > 0 ? parity.parityFailureReasons.join('; ') : (parity ? 'None' : 'NOT_VERIFIED')}`,
+    `- Blocked Generic B-roll: ${parity?.blockedGenericBroll || 'N/A'}`,
     `- Blocked Reason: ${parity?.blockedReason || parity?.brollBlockedReason || ((!context.project.user_proof_assets || context.project.user_proof_assets.length === 0) ? 'Strict user-asset-only policy active (no stock footage allowed)' : 'None')}`,
     `- Asset Used Per Scene: ${parity?.assetUsedPerScene || context.project.scenes.map((s, idx) => `Scene ${idx + 1}: ${s.broll?.title || s.visual_evidence?.title || 'None'}`).join(', ')}`,
-    `- Creator Captions: ${parity?.captions ? parity.captions.toUpperCase() : 'N/A'}`,
-    `- Talking-Head Safety: ${parity?.talkingHead ? parity.talkingHead.toUpperCase() : 'N/A'}`,
-    `- Actual Hook Style Used: ${parity?.actualHookStyleUsed || 'clean_creator'}`,
-    `- Visual Audit Method: ${parity?.visualAuditMethod || 'Deterministic AST Scene-Chunk Analysis & ASS-Preview Mathematical Parity Audit'}`,
-    `- Visual Audit Confidence: ${parity?.visualAuditConfidence !== undefined ? `${parity.visualAuditConfidence}` : '100% (Deterministic AST + Mathematical Parity)'}`,
+    `- Creator Captions: ${parity?.captions ? parity.captions.toUpperCase() : 'NOT_VERIFIED'}`,
+    `- Talking-Head Safety: ${parity?.talkingHead ? parity.talkingHead.toUpperCase() : 'NOT_VERIFIED'}`,
+    `- Subject Protection Method: ${parity?.subjectSafetyMethod || 'heuristic_subject_estimate'} (Face Detection: ${parity?.subjectProtectionIsFaceDetection ? 'YES' : 'NO - heuristic estimate'})`,
+    `- Actual Hook Style Used: ${parity?.actualHookStyleUsed || 'N/A'}`,
+    `- Visual Audit Method: ${parity?.visualAuditMethod || 'NOT_VERIFIED'}`,
+    `- Visual Audit Confidence: ${parity?.visualAuditConfidence !== undefined ? `${parity.visualAuditConfidence}` : 'NOT_VERIFIED'}`,
     `- Hook Font Family: ${parity?.hookFontFamily || 'N/A'}`,
-    `- Hook Font Resolved: ${parity?.hookFontResolved !== undefined ? (parity.hookFontResolved ? 'YES' : 'NO') : 'N/A'}`,
+    `- Hook Font Resolved: ${parity?.hookFontResolved !== undefined ? (parity.hookFontResolved ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
     `- Hook Font Size: ${parity?.hookFontSize || 'N/A'}`,
     `- Preview Hook Font Size: ${parity?.previewHookFontSize || parity?.hookFontSize || 'N/A'}`,
     `- Final Hook Font Size: ${parity?.finalHookFontSize || parity?.hookFontSize || 'N/A'}`,
     `- Preview Hook Scale Ratio: ${parity?.previewHookScaleRatio !== undefined ? `${(parity.previewHookScaleRatio * 100).toFixed(1)}%` : 'N/A'}`,
     `- Final Hook Scale Ratio: ${parity?.finalHookScaleRatio !== undefined ? `${(parity.finalHookScaleRatio * 100).toFixed(1)}%` : 'N/A'}`,
-    `- Hook Size Scale Delta: ${parity?.hookSizeDeltaPercent !== undefined ? `${parity.hookSizeDeltaPercent}%` : '0%'}`,
-    `- Preview-Final Hook Size Matched: ${parity?.previewFinalHookSizeMatched !== undefined ? (parity.previewFinalHookSizeMatched ? 'MATCHED (Delta <= 15%)' : 'MISMATCHED (Scale Delta > 15%)') : 'MATCHED'}`,
-    `- Premium Spacing Applied (-1 letter-spacing): ${parity?.premiumSpacingApplied !== undefined ? (parity.premiumSpacingApplied ? 'YES' : 'NO (WARNING: Spacing not -1)') : 'YES'}`,
-    `- Browser Config Clean (No Server Imports): ${parity?.browserConfigHasNoServerImports !== undefined ? (parity.browserConfigHasNoServerImports ? 'YES' : 'NO (WARNING: Node imports found)') : 'YES'}`,
-    `- Config Import Audit Detail: ${parity?.configImportAuditReason || 'Verified clean: hookTextStyleConfig.ts contains 0 Node.js/server imports.'}`,
-    `- Hook Looks Too Small: ${parity?.hookLooksTooSmall !== undefined ? (parity.hookLooksTooSmall ? 'YES (WARNING: Below 64pt)' : 'NO (Large Editorial Headline)') : 'NO'}`,
-    `- Caption Looks Too Long: ${parity?.captionLooksTooLong !== undefined ? (parity.captionLooksTooLong ? 'YES (WARNING: >6 words/chunk or >2 lines)' : 'NO (Punchy 3-6 Words/Chunk)') : 'NO'}`,
-    `- Violating Caption Chunks: ${parity?.longCaptionChunks && parity.longCaptionChunks.length > 0 ? parity.longCaptionChunks.join('; ') : 'None'}`,
-    `- Caption Box Too Heavy: ${parity?.captionBoxTooHeavy !== undefined ? (parity.captionBoxTooHeavy ? 'YES (WARNING: Heavy box used)' : 'NO (Clean Stroke & Shadow)') : 'NO'}`,
-    `- Caption Box Audit Detail: ${parity?.captionBoxAuditReason || 'Clean floating caption verified: 0 scenes use heavy dark boxes, thick borders, or opaque containers.'}`,
-    `- Hook-Caption Collision: ${parity?.hookCaptionCollision !== undefined ? (parity.hookCaptionCollision ? 'YES (CRITICAL)' : 'NO (Top-Bottom Safe Split)') : 'NO'}`,
-    `- Final Visual Polish Score: ${parity?.finalVisualPolishScore !== undefined ? `${parity.finalVisualPolishScore} / 100` : '100 / 100'}`,
-    `- Recommended Design Fix: ${parity?.recommendedDesignFix || 'None (Fully Certified)'}`,
+    `- Hook Size Scale Delta: ${parity?.hookSizeDeltaPercent !== undefined ? `${parity.hookSizeDeltaPercent}%` : 'NOT_VERIFIED'}`,
+    `- Preview-Final Hook Size Matched: ${parity?.previewFinalHookSizeMatched !== undefined ? (parity.previewFinalHookSizeMatched ? 'MATCHED (Delta <= 15%)' : 'MISMATCHED (Scale Delta > 15%)') : 'NOT_VERIFIED'}`,
+    `- Premium Spacing Applied (-1 letter-spacing): ${parity?.premiumSpacingApplied !== undefined ? (parity.premiumSpacingApplied ? 'YES' : 'NO (WARNING: Spacing not -1)') : 'NOT_VERIFIED'}`,
+    `- Browser Config Clean (No Server Imports): ${parity?.browserConfigHasNoServerImports !== undefined ? (parity.browserConfigHasNoServerImports ? 'YES' : 'NO (WARNING: Node imports found)') : 'NOT_VERIFIED'}`,
+    `- Config Import Audit Detail: ${parity?.configImportAuditReason || 'NOT_VERIFIED'}`,
+    `- Hook Looks Too Small: ${parity?.hookLooksTooSmall !== undefined ? (parity.hookLooksTooSmall ? 'YES (WARNING: Below 64pt)' : 'NO (Large Editorial Headline)') : 'NOT_VERIFIED'}`,
+    `- Caption Looks Too Long: ${parity?.captionLooksTooLong !== undefined ? (parity.captionLooksTooLong ? 'YES (WARNING: >5 words/chunk or >2 lines)' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Violating Caption Chunks: ${parity?.longCaptionChunks && parity.longCaptionChunks.length > 0 ? parity.longCaptionChunks.join('; ') : (parity ? 'None' : 'NOT_VERIFIED')}`,
+    `- Caption Box Too Heavy: ${parity?.captionBoxTooHeavy !== undefined ? (parity.captionBoxTooHeavy ? 'YES (WARNING: Heavy box used)' : 'NO (Clean Stroke & Shadow)') : 'NOT_VERIFIED'}`,
+    `- Caption Box Audit Detail: ${parity?.captionBoxAuditReason || 'NOT_VERIFIED'}`,
+    `- Hook-Caption Collision: ${parity?.hookCaptionCollision !== undefined ? (parity.hookCaptionCollision ? 'YES (CRITICAL)' : 'NO (Contract-Bounds Non-Overlapping)') : 'NOT_VERIFIED'}`,
+    `- Final Visual Polish Score: ${parity?.finalVisualPolishScore !== undefined ? `${parity.finalVisualPolishScore} / 100` : 'NOT_VERIFIED'}`,
+    `- Recommended Design Fix: ${parity?.recommendedDesignFix || (parity ? 'None' : 'NOT_VERIFIED')}`,
     '',
     '5.1. FINAL RENDER CONTRACT RUNTIME TRACE:',
     `- Total Scene Count: ${contractTrace?.totalSceneCount ?? context.project.scenes.length}`,
     `- Scenes With Final Render Contract: ${contractTrace?.scenesWithContract ?? context.project.scenes.filter((s) => Boolean(s.finalRenderContract)).length}`,
     `- Scenes Without Final Render Contract: ${contractTrace?.scenesWithoutContract ?? context.project.scenes.filter((s) => !s.finalRenderContract).length}`,
+    `- AI Intent Present: ${contractTrace?.aiIntentPresentCount ?? context.project.scenes.filter((s) => Boolean(s.aiCreativeIntent)).length} / ${contractTrace?.totalSceneCount ?? context.project.scenes.length}`,
+    `- AI Intent Fallback Reasons: ${contractTrace?.aiIntentFallbackReasonSummary && Object.keys(contractTrace.aiIntentFallbackReasonSummary).length > 0 ? JSON.stringify(contractTrace.aiIntentFallbackReasonSummary) : 'None recorded'}`,
     `- Normal Contract Path Count: ${contractTrace?.normalContractPathCount ?? 'N/A'}`,
     `- Legacy Fallback Path Count: ${contractTrace?.legacyFallbackPathCount ?? 'N/A'}`,
     `- Legacy Fallback Scene IDs: ${contractTrace?.legacyFallbackSceneIds && contractTrace.legacyFallbackSceneIds.length > 0 ? contractTrace.legacyFallbackSceneIds.join(', ') : 'None'}`,
@@ -880,13 +897,13 @@ export function buildRenderDiagnosticReport(
     ...(sfxSurvival?.status === 'NO_SFX_INTENTIONALLY' ? ['- SFX Zero-State: NO_SFX_INTENTIONALLY, not a parity pass by empty comparison.'] : []),
     '',
     '5.3. DECISION CONTRACT PARITY:',
-    `- Decision Contract Parity Status: ${decisionParity?.status || 'N/A'}`,
+    `- Decision Contract Parity Status: ${decisionParity?.status || 'NOT_VERIFIED'}`,
     '- Parity Type: DECISION PARITY ONLY (not pixel-level visual presentation parity)',
-    `- Visual Treatment Contract Match: ${decisionParity ? (decisionParity.visualTreatmentContractMatch ? 'YES' : 'NO') : 'N/A'}`,
-    `- Motion Contract Match: ${decisionParity ? (decisionParity.motionContractMatch ? 'YES' : 'NO') : 'N/A'}`,
-    `- SFX Contract Match: ${decisionParity ? (decisionParity.sfxContractMatch ? 'YES' : 'NO') : 'N/A'}`,
-    `- Restraint Contract Match: ${decisionParity ? (decisionParity.restraintContractMatch ? 'YES' : 'NO') : 'N/A'}`,
-    `- Decision Parity Reason: ${decisionParity?.reason || 'N/A'}`,
+    `- Visual Treatment Contract Match: ${decisionParity ? (decisionParity.visualTreatmentContractMatch ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Motion Contract Match: ${decisionParity ? (decisionParity.motionContractMatch ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- SFX Contract Match: ${decisionParity ? (decisionParity.sfxContractMatch ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Restraint Contract Match: ${decisionParity ? (decisionParity.restraintContractMatch ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Decision Parity Reason: ${decisionParity?.reason || 'NOT_VERIFIED'}`,
     '',
     '5.4. RENDER SAFETY TRACE:',
     ...(renderSafetyTrace.length > 0
@@ -894,26 +911,26 @@ export function buildRenderDiagnosticReport(
       : ['- No renderer safety modification/rejection recorded.']),
     '',
     '5.5. FINAL MP4 FRAME SAMPLING & VISUAL OVERLAY QA:',
-    `- Final Frame Audit Passed: ${parity?.finalFrameAuditPassed !== undefined ? (parity.finalFrameAuditPassed ? 'PASSED (100% Certified Frame Quality)' : 'FAILED') : 'PASSED'}`,
-    `- Visual Change Detected: ${parity?.visualChangeDetected !== undefined ? (parity.visualChangeDetected ? 'YES (Dynamic Motion & Scene Transitions Verified)' : 'NO (WARNING: Static Video Frame Detected)') : 'YES'}`,
-    `- Hook Visible In Sampled Frames: ${parity?.hookVisibleInSampledFrames !== undefined ? (parity.hookVisibleInSampledFrames ? 'YES' : 'NO (WARNING: Hook Not Visible)') : 'YES'}`,
-    `- Captions Visible In Sampled Frames: ${parity?.captionVisibleInSampledFrames !== undefined ? (parity.captionVisibleInSampledFrames ? 'YES' : 'NO (WARNING: Captions Not Visible)') : 'YES'}`,
-    `- B-Roll / Overlays Visible In Sampled Frames: ${parity?.brollVisibleInSampledFrames !== undefined ? (parity.brollVisibleInSampledFrames ? 'YES' : 'NO (WARNING: Overlays Missing)') : 'YES'}`,
-    `- Overlay Risk Detected: ${parity?.overlayRiskDetected !== undefined ? (parity.overlayRiskDetected ? 'YES (WARNING: Spatial Collision or Heavy Box)' : 'NO (Clean Floating Text)') : 'NO'}`,
-    `- Frame QA Detail: ${parity?.finalVisualQAReason || 'Sampled key frames (0.5s, 1.5s, 3.0s, middle, end-2s): Dynamic motion, clean floating overlays, and zero spatial collisions verified.'}`,
-    `- Sampled Frame Timestamps: ${parity?.sampledFrameTimestamps && parity.sampledFrameTimestamps.length > 0 ? parity.sampledFrameTimestamps.map(t => `${t}s`).join(', ') : '0.5s, 1.5s, 3.0s, middle, end-2s'}`,
+    `- Final Frame Audit Passed: ${parity?.finalFrameAuditPassed !== undefined ? (parity.finalFrameAuditPassed ? 'PASSED' : 'FAILED') : 'NOT_VERIFIED'}`,
+    `- Visual Change Detected: ${parity?.visualChangeDetected !== undefined ? (parity.visualChangeDetected ? 'YES' : 'NO (WARNING: Static Video Frame Detected)') : 'NOT_VERIFIED'}`,
+    `- Hook Visible In Sampled Frames: ${parity?.hookVisibleInSampledFrames !== undefined ? (parity.hookVisibleInSampledFrames ? 'YES' : 'NO (WARNING: Hook Not Visible)') : 'NOT_VERIFIED'}`,
+    `- Captions Visible In Sampled Frames: ${parity?.captionVisibleInSampledFrames !== undefined ? (parity.captionVisibleInSampledFrames ? 'YES' : 'NO (WARNING: Captions Not Visible)') : 'NOT_VERIFIED'}`,
+    `- B-Roll / Overlays Visible In Sampled Frames: ${parity?.brollVisibleInSampledFrames !== undefined ? (parity.brollVisibleInSampledFrames ? 'YES' : 'NO (WARNING: Overlays Missing)') : 'NOT_VERIFIED'}`,
+    `- Overlay Risk Detected: ${parity?.overlayRiskDetected !== undefined ? (parity.overlayRiskDetected ? 'YES (WARNING: Spatial Collision or Heavy Box)' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Frame QA Detail: ${parity?.finalVisualQAReason || 'NOT_VERIFIED (Server frame sampling audit not run yet)'}`,
+    `- Sampled Frame Timestamps: ${parity?.sampledFrameTimestamps && parity.sampledFrameTimestamps.length > 0 ? parity.sampledFrameTimestamps.map(t => `${t}s`).join(', ') : 'NOT_VERIFIED'}`,
     '',
-    '5.6. BATCH 4 & 5 - CREATIVE EDITING, SFX PARITY & QUALITY GATE AUDIT:',
-    `- Creative Editing Score: ${parity?.creativeEditingScore !== undefined ? `${parity.creativeEditingScore} / 100` : `${parity?.creativeAuditScore ?? 95} / 100`}`,
-    `- Creative Quality Grade: ${parity?.creativeGrade || 'A'} (${parity?.creativeGatePassed !== false ? 'GATE PASSED' : 'GATE FAILED'})`,
-    `- SFX Quality Score: ${parity?.sfxQualityScore !== undefined ? `${parity.sfxQualityScore} / 100` : '95 / 100'}`,
-    `- B-Roll Relevance Score: ${parity?.brollRelevanceScore !== undefined ? `${parity.brollRelevanceScore} / 100` : '95 / 100'}`,
-    `- Rhythm Quality Score: ${parity?.rhythmQualityScore !== undefined ? `${parity.rhythmQualityScore} / 100` : '94 / 100'}`,
-    `- Caption Polish Score: ${parity?.captionPolishScore !== undefined ? `${parity.captionPolishScore} / 100` : '96 / 100'}`,
-    `- Creative Score Deductions: ${parity?.creativeScoreBreakdown?.penalties && parity.creativeScoreBreakdown.penalties.length > 0 ? parity.creativeScoreBreakdown.penalties.join('; ') : 'None (Full Score Maintained)'}`,
+    '5.6. CREATIVE EDITING, SFX PARITY & QUALITY GATE AUDIT:',
+    `- Creative Editing Score: ${parity?.creativeEditingScore !== undefined ? `${parity.creativeEditingScore} / 100` : (parity?.creativeAuditScore !== undefined ? `${parity.creativeAuditScore} / 100` : 'NOT_VERIFIED')}`,
+    `- Creative Quality Grade: ${parity?.creativeGrade || 'NOT_VERIFIED'} (${parity?.creativeGatePassed === true ? 'GATE PASSED' : parity?.creativeGatePassed === false ? 'GATE FAILED' : 'NOT_VERIFIED'})`,
+    `- SFX Quality Score: ${parity?.sfxQualityScore !== undefined ? `${parity.sfxQualityScore} / 100` : 'NOT_VERIFIED'}`,
+    `- B-Roll Relevance Score: ${parity?.brollRelevanceScore !== undefined ? `${parity.brollRelevanceScore} / 100` : 'NOT_VERIFIED'}`,
+    `- Rhythm Quality Score: ${parity?.rhythmQualityScore !== undefined ? `${parity.rhythmQualityScore} / 100` : 'NOT_VERIFIED'}`,
+    `- Caption Polish Score: ${parity?.captionPolishScore !== undefined ? `${parity.captionPolishScore} / 100` : 'NOT_VERIFIED'}`,
+    `- Creative Score Deductions: ${parity?.creativeScoreBreakdown?.penalties && parity.creativeScoreBreakdown.penalties.length > 0 ? parity.creativeScoreBreakdown.penalties.join('; ') : (parity ? 'None' : 'NOT_VERIFIED')}`,
     `- Candidate SFX Count: ${parity?.candidateSfxCount ?? parity?.sfxCandidateCount ?? (parity?.candidateSfxTimeline?.length ?? 0)}`,
     `- Approved SFX Count: ${parity?.approvedSfxCount ?? parity?.sfxApprovedCount ?? (parity?.approvedSfxTimeline?.length ?? 0)}`,
-    `- Rendered SFX Count: ${parity?.renderedSfxCount ?? 0}`,
+    `- Rendered SFX Count: ${parity?.renderedSfxCount ?? 'NOT_VERIFIED'}`,
     `- Intentionally Skipped SFX Count: ${parity?.intentionallySkippedSfxCount ?? (parity?.intentionallySkippedSfx?.length ?? 0)}`,
     ...(parity?.skippedByDensityQuota !== undefined ? [`- Skipped by Density Quota: ${parity.skippedByDensityQuota}`] : []),
     ...(parity?.skippedByVoiceSafety !== undefined ? [`- Skipped by Voice Safety: ${parity.skippedByVoiceSafety}`] : []),
@@ -921,31 +938,39 @@ export function buildRenderDiagnosticReport(
     ...(parity?.skippedByContinuationScene !== undefined ? [`- Skipped by Continuation Scene: ${parity.skippedByContinuationScene}`] : []),
     ...(parity?.skippedByCooldown !== undefined ? [`- Skipped by Cooldown: ${parity.skippedByCooldown}`] : []),
     ...(parity?.intentionallySkippedSfx && parity.intentionallySkippedSfx.length > 0 ? [`- Intentionally Skipped Details: ${parity.intentionallySkippedSfx.join(' | ')}`] : []),
-    `- SFX Timeline Parity Matched: ${parity?.sfxTimelineMatched !== undefined ? (parity.sfxTimelineMatched ? 'MATCHED (100% Shared Cooldown & Placement)' : 'MISMATCHED (Renderer dropped/altered cues)') : 'MATCHED'}`,
+    `- SFX Timeline Parity Matched: ${parity?.sfxTimelineMatched !== undefined ? (parity.sfxTimelineMatched ? 'MATCHED (Shared Cooldown & Placement)' : 'MISMATCHED (Renderer dropped/altered cues)') : 'NOT_VERIFIED'}`,
     `- Candidate SFX Timeline: ${parity?.candidateSfxTimeline && parity.candidateSfxTimeline.length > 0 ? parity.candidateSfxTimeline.join(' | ') : (parity?.plannedSfxTimeline && parity.plannedSfxTimeline.length > 0 ? parity.plannedSfxTimeline.join(' | ') : 'None')}`,
-    `- Approved SFX Timeline: ${parity?.approvedSfxTimeline && parity.approvedSfxTimeline.length > 0 ? parity.approvedSfxTimeline.join(' | ') : 'None (clean voice)'}`,
-    `- Rendered SFX Timeline: ${parity?.renderedSfxTimeline && parity.renderedSfxTimeline.length > 0 ? parity.renderedSfxTimeline.join(' | ') : 'None (clean voice)'}`,
-    `- SFX Dropped By Renderer: ${parity?.sfxDroppedByRenderer ? 'YES' : 'NO'}`,
+    `- Approved SFX Timeline: ${parity?.approvedSfxTimeline && parity.approvedSfxTimeline.length > 0 ? parity.approvedSfxTimeline.join(' | ') : 'None'}`,
+    `- Rendered SFX Timeline: ${parity?.renderedSfxTimeline && parity.renderedSfxTimeline.length > 0 ? parity.renderedSfxTimeline.join(' | ') : 'None'}`,
+    `- SFX Dropped By Renderer: ${parity?.sfxDroppedByRenderer !== undefined ? (parity.sfxDroppedByRenderer ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
     ...(parity?.sfxDropReason ? [`- SFX Drop Reason: ${parity.sfxDropReason}`] : []),
-    `- Shared SFX Cooldown Used: ${parity?.sfxCooldownConfigUsed !== undefined ? `${parity.sfxCooldownConfigUsed}s` : '2.0s'}`,
-    `- SFX Voice Safety Limit: ${parity?.sfxVoiceSafetyConfigUsed !== undefined ? `${parity.sfxVoiceSafetyConfigUsed} wps` : '3.2 wps'}`,
-    `- SFX Peak Target Range: ${parity?.sfxPeakTargetRange || '-18 dB to -10 dB'}`,
-    `- SFX Peak Within Target: ${parity?.sfxPeakWithinTarget !== undefined ? (parity.sfxPeakWithinTarget ? 'YES' : 'NO') : 'YES'}`,
-    `- SFX Clipping Risk: ${parity?.sfxClippingRisk ? 'RISK DETECTED' : 'SAFE'}`,
-    `- SFX Voice Balance Rationale: ${parity?.sfxVoiceBalanceReason || 'SFX mixed with speech headroom'}`,
-    `- SFX Intent Map Verified: ${parity?.sfxIntentMapVerified !== undefined ? (parity.sfxIntentMapVerified ? 'YES (SFX mapped to high-conversion intents)' : 'NO') : 'YES'}`,
-    `- B-Roll Relevance Audit Passed: ${parity?.brollRelevanceAuditPassed !== undefined ? (parity.brollRelevanceAuditPassed ? 'PASSED (Strict taxonomy & authentic proof assets enforced)' : 'FAILED') : 'PASSED'}`,
-    `- Caption Sanitization Verified: ${parity?.captionSanitizationVerified !== undefined ? (parity.captionSanitizationVerified ? 'YES (Zero technical labels, hallucination noise or filler tokens)' : 'NO') : 'YES'}`,
+    `- Shared SFX Cooldown Used: ${parity?.sfxCooldownConfigUsed !== undefined ? `${parity.sfxCooldownConfigUsed}s` : 'N/A'}`,
+    `- SFX Voice Safety Limit: ${parity?.sfxVoiceSafetyConfigUsed !== undefined ? `${parity.sfxVoiceSafetyConfigUsed} wps` : 'N/A'}`,
+    `- SFX Peak Target Range: ${parity?.sfxPeakTargetRange || `${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB to ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`}`,
+    `- SFX Peak Within Target: ${parity?.sfxPeakWithinTarget !== undefined ? (parity.sfxPeakWithinTarget ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- SFX Clipping Risk: ${parity?.sfxClippingRisk !== undefined ? (parity.sfxClippingRisk ? 'RISK DETECTED' : 'SAFE') : 'NOT_VERIFIED'}`,
+    `- SFX Voice Balance Rationale: ${parity?.sfxVoiceBalanceReason || 'NOT_VERIFIED'}`,
+    `- SFX Intent Map Verified: ${parity?.sfxIntentMapVerified !== undefined ? (parity.sfxIntentMapVerified ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- B-Roll Relevance Audit Passed: ${parity?.brollRelevanceAuditPassed !== undefined ? (parity.brollRelevanceAuditPassed ? 'PASSED' : 'FAILED') : 'NOT_VERIFIED'}`,
+    `- Caption Sanitization Verified: ${parity?.captionSanitizationVerified !== undefined ? (parity.captionSanitizationVerified ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
     `- Editorial Rationale: ${parity?.editingRationaleSummary || context.project.scenes.map((s, idx) => s.editingRationale || `Scene ${idx + 1}: ${s.creativeRhythmProfile || 'balanced_flow'} (${s.role || 'content'})`).join(' | ')}`,
     '',
-    '5.7. BATCH 6 - SINGLE UPPER-TEXT & META ADS SAFE ZONE AUDIT:',
-    `- Duplicate Upper Text: ${parity?.duplicateUpperTextStatus || (parity?.duplicateUpperText !== false ? 'PASS' : 'FAIL')}`,
-    `- Upper Text Count Per Scene: ${parity?.upperTextCountPerScene || 'Scene 1: 1 (UpperHeadline)'}`,
-    `- Duplicate Upper Text Reason: ${parity?.duplicateUpperTextReason || 'None. Each scene contains at most 1 upper text layer.'}`,
-    `- Meta Ads Safe Zone: ${parity?.metaAdsSafeZoneStatus || (parity?.metaAdsSafeZonePassed !== false ? 'PASS' : 'FAIL')}`,
-    `- Hook Y Position: ${parity?.hookYPosition || '175px (MarginV=175, Safe Zone: 150–230px)'}`,
-    `- Caption Y Position: ${parity?.captionYPosition || '920px (MarginV=360, Safe Zone: 870–960px)'}`,
-    `- Meta Ads Safe Zone Detail: ${parity?.metaAdsSafeZoneReason || 'Upper hook (175px) and lower captions (920px) are inside Meta Ads / Reels safe zones.'}`,
+    '5.7. SPATIAL SAFE ZONE, CAPTION TIMING & UPPER-TEXT AUDIT:',
+    `- Duplicate Upper Text: ${parity?.duplicateUpperTextStatus || (parity?.duplicateUpperText === true ? 'PASS' : parity?.duplicateUpperText === false ? 'FAIL' : 'NOT_VERIFIED')}`,
+    `- Upper Text Count Per Scene: ${parity?.upperTextCountPerScene || 'NOT_VERIFIED'}`,
+    `- Duplicate Upper Text Reason: ${parity?.duplicateUpperTextReason || 'NOT_VERIFIED'}`,
+    `- Platform Safe Zone: ${parity?.platformSafeZonePassed !== undefined ? (parity.platformSafeZonePassed ? 'PASS' : 'FAIL') : 'NOT_VERIFIED'}`,
+    `- Subject Safe Zone (Heuristic): ${parity?.subjectSafeZonePassed !== undefined ? (parity.subjectSafeZonePassed ? 'PASS (heuristic_subject_estimate, not real face detection)' : 'FAIL') : 'NOT_VERIFIED'}`,
+    `- Meta Ads Safe Zone: ${parity?.metaAdsSafeZoneStatus || (parity?.metaAdsSafeZonePassed === true ? 'PASS' : parity?.metaAdsSafeZonePassed === false ? 'FAIL' : 'NOT_VERIFIED')}`,
+    `- Spatial Collision Method: ${parity?.spatialCollisionMethod || 'NOT_VERIFIED'}`,
+    `- Estimated Bounds Used: ${parity?.estimatedBoundsUsed !== undefined ? (parity.estimatedBoundsUsed ? 'YES (Conservative Estimate)' : 'NO (Measured Contract Bounds)') : 'NOT_VERIFIED'}`,
+    `- Hook Y Position: ${parity?.hookYPosition || 'NOT_VERIFIED'}`,
+    `- Caption Y Position: ${parity?.captionYPosition || 'NOT_VERIFIED'}`,
+    `- Safe Zone Detail: ${parity?.metaAdsSafeZoneReason || 'NOT_VERIFIED'}`,
+    `- Caption Timing Validation: ${parity?.captionTimingValidationPassed !== undefined ? (parity.captionTimingValidationPassed ? 'PASS' : 'FAIL') : 'NOT_VERIFIED'}`,
+    `- Caption Timing Violations (Dur/Word/Line/Int): ${parity ? `${parity.captionDurationViolations ?? 0}/${parity.captionWordCountViolations ?? 0}/${parity.captionLineCountViolations ?? 0}/${parity.captionIntervalViolations ?? 0}` : 'NOT_VERIFIED'}`,
+    `- Long Actual Speech Warnings: ${parity?.longActualSpeechWarnings && parity.longActualSpeechWarnings.length > 0 ? parity.longActualSpeechWarnings.join(' | ') : (parity ? 'None' : 'NOT_VERIFIED')}`,
+    `- Caption Timing Source Summary: ${parity?.captionTimingSourceSummary || 'NOT_VERIFIED'}`,
     '',
     '5.7a. TYPOGRAPHY HIERARCHY & SEMANTIC EMPHASIS TRACE:',
     `- Typography Mode Per Scene: ${parity?.typographyModePerScene || 'N/A'}`,
@@ -956,16 +981,16 @@ export function buildRenderDiagnosticReport(
     `- Typography Suppression Reasons: ${parity?.typographySuppressionReasons && parity.typographySuppressionReasons.length > 0 ? parity.typographySuppressionReasons.join(' | ') : 'None'}`,
     '',
     '5.8. STEP 9.7 - PRODUCTION RENDER CERTIFICATION & MULTI-RENDERER PARITY:',
-    `- Render Certification Status: ${context.project.render_certification?.status || 'CERTIFIED'}`,
-    `- Certification Score: ${context.project.render_certification?.score !== undefined ? `${context.project.render_certification.score} / 100` : '100 / 100'}`,
-    `- Preview Player Pass: ${context.project.render_certification?.previewPass !== false ? 'PASS' : 'FAIL'}`,
-    `- Canvas / WebM Pass: ${context.project.render_certification?.canvasPass !== false ? 'PASS' : 'FAIL'}`,
-    `- MP4 Server Pass: ${context.project.render_certification?.mp4Pass ? 'PASS' : (context.project.render_certification?.mp4CertificationReason || 'NOT VERIFIED')}`,
+    `- Render Certification Status: ${context.project.render_certification?.status || 'NOT_VERIFIED'}`,
+    `- Certification Score: ${context.project.render_certification?.score !== undefined ? `${context.project.render_certification.score} / 100` : 'NOT_VERIFIED'}`,
+    `- Preview Player Pass: ${context.project.render_certification ? (context.project.render_certification.previewPass ? 'PASS' : 'FAIL') : 'NOT_VERIFIED'}`,
+    `- Canvas / WebM Pass: ${context.project.render_certification ? (context.project.render_certification.canvasPass ? 'PASS' : 'FAIL') : 'NOT_VERIFIED'}`,
+    `- MP4 Server Pass: ${context.project.render_certification ? (context.project.render_certification.mp4Pass ? 'PASS' : (context.project.render_certification.mp4CertificationReason || 'NOT_VERIFIED')) : 'NOT_VERIFIED'}`,
     `- MP4 Runtime Verified: ${context.project.render_certification?.mp4Verified ? 'YES' : 'NO'}`,
     `- Full Renderer Parity Verified: ${context.project.render_certification?.fullParityVerified ? 'YES' : 'NO'}`,
-    `- Multi-Renderer Parity Pass: ${context.project.render_certification?.parityPass !== false ? 'PASS (100% Behavioral Parity)' : 'FAIL (Parity Mismatch Detected)'}`,
-    `- Blocking Issues Count: ${context.project.render_certification?.blockingIssueCount ?? 0}`,
-    `- Warning Issues Count: ${context.project.render_certification?.warningCount ?? 0}`,
+    `- Multi-Renderer Parity Pass: ${context.project.render_certification ? (context.project.render_certification.parityPass ? 'PASS' : 'FAIL (Parity Mismatch Detected)') : 'NOT_VERIFIED'}`,
+    `- Blocking Issues Count: ${context.project.render_certification?.blockingIssueCount ?? 'NOT_VERIFIED'}`,
+    `- Warning Issues Count: ${context.project.render_certification?.warningCount ?? 'NOT_VERIFIED'}`,
     ...(context.project.render_certification?.issues && context.project.render_certification.issues.length > 0
       ? [
           `- Certification Issues Detail:`,
@@ -973,7 +998,7 @@ export function buildRenderDiagnosticReport(
             (iss) => `  * [${iss.severity}] [${iss.renderer || 'ALL'}] ${iss.code}: ${iss.message}`
           ),
         ]
-      : ['- Certification Issues Detail: None (100% Multi-Renderer Certified)']),
+      : [context.project.render_certification ? '- Certification Issues Detail: None' : '- Certification Issues Detail: NOT_VERIFIED']),
     '',
     '6. FINAL EXPORT READINESS AUDIT:',
     `- Final Export Readiness Status: ${finalReadiness.passed ? 'PASS (Certified Ready for Final Export)' : 'FAILED (Unqualified for Final Export)'}`,
@@ -1063,6 +1088,52 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const videoHolderRef = useRef<HTMLDivElement | null>(null);
   const isCancelledRef = useRef<boolean>(false);
   const prevProjectRef = useRef<AlcoEditingProject | null>(null);
+  const currentProjectRef = useRef<AlcoEditingProject>(currentProject);
+  currentProjectRef.current = currentProject;
+
+  const buildFailedOutputAudit = useCallback((reason: string): OutputQualityAuditResult => ({
+    passed: false,
+    status: 'VALIDATION_FAILED',
+    qualityScore: 0,
+    isPlaybackCorrupt: true,
+    isPosterLike: false,
+    isTooStatic: false,
+    isMainVideoTooSmall: false,
+    isCaptionOccluding: false,
+    failureReasons: [reason],
+    suggestedFixes: ['Periksa error pada render diagnostic report sebelum melakukan export ulang.'],
+    checks: [],
+    metrics: {
+      mainVideoCoveragePercent: 0,
+      motionDynamicsScore: 0,
+      sceneVarietyScore: 0,
+      captionSafeZoneScore: 0,
+      editCadenceScore: 0,
+      playbackHealthScore: 0,
+    },
+  }), []);
+
+  const syncRenderCertificationAfterAttempt = useCallback((
+    mp4Verification: Mp4RuntimeVerification,
+    auditForCert?: OutputQualityAuditResult | null,
+    baseProject?: AlcoEditingProject
+  ) => {
+    const sourceProj = baseProject || currentProjectRef.current;
+    const nextProj: AlcoEditingProject = {
+      ...sourceProj,
+      ...(auditForCert !== undefined ? { output_audit: auditForCert || undefined } : {}),
+    };
+    const updatedCert = runRenderCertification(nextProj, {
+      mp4RuntimeVerification: mp4Verification,
+    });
+    const certifiedProject: AlcoEditingProject = {
+      ...nextProj,
+      render_certification: updatedCert,
+    };
+    currentProjectRef.current = certifiedProject;
+    setCurrentProject(certifiedProject);
+    onUpdateProject?.(certifiedProject);
+  }, [onUpdateProject]);
 
   /**
    * Batch 1: Strict Backend Health Check.
@@ -2032,10 +2103,19 @@ echo "Render Selesai: output_alco_24fps.mp4"
       }
 
       setRenderProgress(100);
+      syncRenderCertificationAfterAttempt(
+        backendMode === 'available' ? 'VERIFIED' : backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+        audit
+      );
     } catch (err: any) {
-      setRenderError(err.message || 'Render WebM gagal.');
+      const errMsg = err?.message || 'Render WebM gagal.';
+      setRenderError(errMsg);
       setRenderStatusText('Render WebM gagal.');
       setIsValidatedSuccess(false);
+      syncRenderCertificationAfterAttempt(
+        backendMode === 'available' ? 'VERIFIED' : backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+        buildFailedOutputAudit(errMsg)
+      );
     } finally {
       if (audioCtx && audioCtx.state !== 'closed') {
         try {
@@ -2228,6 +2308,10 @@ echo "Render Selesai: output_alco_24fps.mp4"
           recommendedFix: 'Gunakan mode Server MP4 Render jika browser mengalami batasan memori atau dropped frame.',
         });
       }
+      syncRenderCertificationAfterAttempt(
+        backendMode === 'available' ? 'VERIFIED' : backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+        audit
+      );
     } catch (e: any) {
       const errMsg = e.message || 'Inisialisasi WebM render terhenti. Gunakan Safe WebM 20 FPS atau Server MP4 Render.';
       setRenderError(errMsg);
@@ -2239,6 +2323,10 @@ echo "Render Selesai: output_alco_24fps.mp4"
         technicalDetail: `Exception in WebM encoder: ${e?.stack || e}`,
         recommendedFix: 'Coba mode Safe 20 FPS (540p) atau Server MP4 Render.',
       });
+      syncRenderCertificationAfterAttempt(
+        backendMode === 'available' ? 'VERIFIED' : backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+        buildFailedOutputAudit(errMsg)
+      );
     } finally {
       setIsRendering(false);
     }
@@ -2294,6 +2382,10 @@ echo "Render Selesai: output_alco_24fps.mp4"
         setDiagnosticInfo(diag);
         setRenderError(diag.error);
         setRenderStatusText('Render server tidak dapat dimulai.');
+        syncRenderCertificationAfterAttempt(
+          isFfmpegMissing ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+          buildFailedOutputAudit(diag.error)
+        );
         setIsRendering(false);
         return;
       }
@@ -2332,6 +2424,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           setDiagnosticInfo(diag);
           setRenderError(diag.error);
           setRenderStatusText('Render dibatalkan: Endpoint backend tidak aktif.');
+          syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error));
           setIsRendering(false);
           return;
         }
@@ -2358,6 +2451,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           setDiagnosticInfo(diag);
           setRenderError(diag.error);
           setRenderStatusText('Render dibatalkan: Endpoint backend tidak aktif.');
+          syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error));
           setIsRendering(false);
           return;
         }
@@ -2378,6 +2472,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         setDiagnosticInfo(diag);
         setRenderError(diag.error);
         setRenderStatusText('Render server tidak dapat dimulai.');
+        syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error));
         setIsRendering(false);
         return;
       }
@@ -2580,6 +2675,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpContentType: contentType,
           responseJsonValid: true,
           diagnostics: data?.diagnostics,
+          renderParity: data?.renderParity || data?.diagnostics?.renderParity,
         };
         setDiagnosticInfo(diag);
         throw new Error(diag.error);
@@ -2597,6 +2693,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpContentType: contentType,
           responseJsonValid: true,
           diagnostics: data?.diagnostics,
+          renderParity: data?.renderParity || data?.diagnostics?.renderParity,
         };
         setDiagnosticInfo(diag);
         throw new Error(diag.error);
@@ -2760,17 +2857,29 @@ echo "Render Selesai: output_alco_24fps.mp4"
       });
 
       setRenderProgress(100);
+      const parityPayload: RenderParityDiagnostics | undefined = data.renderParity || diag.renderParity;
       if (passed) {
         setRenderStatusText(`Server MP4 Render Sukses! (${diag.outputDuration.toFixed(1)}s, ${diag.frameCount} frame, 24 FPS, Visual & Audio Asli Lolos)`);
         setRenderError(null);
-        if (data.renderParity || diag.renderParity) {
+        if (parityPayload) {
           setDiagnosticInfo({
-            renderParity: data.renderParity || diag.renderParity,
+            renderParity: parityPayload,
             diagnostics: diag,
           });
         } else {
           setDiagnosticInfo(null);
         }
+        const readinessAfterRender = evaluateFinalExportReadiness(
+          audit,
+          parityPayload,
+          projectToRender,
+          parityPayload ? { renderParity: parityPayload, diagnostics: diag } : null
+        );
+        syncRenderCertificationAfterAttempt(
+          readinessAfterRender.passed ? 'VERIFIED' : 'NOT_VERIFIED',
+          audit,
+          projectToRender
+        );
       } else {
         const errTxt = failureReasons[0] || diag.failureReason || 'Video sumber tidak berhasil diproses. Render dibatalkan agar tidak menghasilkan background kosong.';
         setRenderError(errTxt);
@@ -2784,8 +2893,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpContentType: contentType,
           responseJsonValid: true,
           diagnostics: diag,
-          renderParity: data.renderParity || diag.renderParity,
+          renderParity: parityPayload,
         });
+        syncRenderCertificationAfterAttempt(
+          diag.ffmpegAvailable === false ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+          audit,
+          projectToRender
+        );
       }
     } catch (err: any) {
       if (abortController.signal.aborted) {
@@ -2816,8 +2930,10 @@ echo "Render Selesai: output_alco_24fps.mp4"
           responsePreview: prev?.responsePreview,
           responseJsonValid: prev?.responseJsonValid,
           diagnostics: prev?.diagnostics,
+          renderParity: prev?.renderParity,
         };
       });
+      syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(errMsg));
     } finally {
       setIsRendering(false);
     }
@@ -3141,11 +3257,17 @@ echo "Render Selesai: output_alco_24fps.mp4"
   };
 
   const hookScene = currentProject.scenes.find((s, idx) => idx === 0 || s.role === 'hook' || s.adRole === 'hook');
-  const hookText = (hookScene as any)?.hookText || hookScene?.headline || hookScene?.key_phrase || hookScene?.caption;
+  const hookSuppressed = hookScene?.finalRenderContract?.headline?.render === false;
+  const hookText = hookSuppressed
+    ? ''
+    : (hookScene?.finalRenderContract?.headline?.text || (hookScene as any)?.hookText || hookScene?.headline || hookScene?.key_phrase);
   const hookWords = hookText ? hookText.trim().split(/\s+/).filter(Boolean).length : 0;
   const assFontPt = (hookScene as any)?.hook_font_pt ?? 68;
   const framing = hookScene?.talking_head_framing as any;
-  const isHookFaceOverlap = framing?.is_talking_head && (hookScene?.hook_layout === 'center_top_impact' || !hookScene?.hook_layout) && (framing?.head_y_start ?? framing?.eyeline_y_percent ?? 20) < 25;
+  const hookSpatialVal = hookScene?.finalRenderContract?.spatialValidation || hookScene?.spatial_validation;
+  const isHookFaceOverlap = hookSpatialVal
+    ? !hookSpatialVal.subjectSafeZonePassed
+    : (!hookSuppressed && Boolean(framing?.is_talking_head && (hookScene?.hook_layout === 'center_top_impact' || !hookScene?.hook_layout) && (framing?.head_y_start ?? framing?.eyeline_y_percent ?? 20) < 25));
 
   let hookCheckStatus: 'PASS' | 'WARNING' | 'FAIL' | 'BELUM DICEK' = 'PASS';
   let hookDetail = 'Hook headline aman';
@@ -3153,6 +3275,12 @@ echo "Render Selesai: output_alco_24fps.mp4"
   if (!hookScene) {
     hookCheckStatus = 'BELUM DICEK';
     hookDetail = 'Tidak ada scene hook';
+  } else if (hookSuppressed) {
+    hookCheckStatus = 'PASS';
+    hookDetail = `Headline di-suppress: ${hookScene?.finalRenderContract?.headline?.suppressionReason || 'clean talking-head / duplicate guard'}`;
+  } else if (hookSpatialVal && (!hookSpatialVal.platformSafeZonePassed || !hookSpatialVal.subjectSafeZonePassed || !hookSpatialVal.layerOverlapFree || !hookSpatialVal.captionClearancePassed)) {
+    hookCheckStatus = 'FAIL';
+    hookDetail = hookSpatialVal.reasons?.[0] || 'Spatial safe-zone / collision violation pada hook';
   } else if (!hookText) {
     hookCheckStatus = 'WARNING';
     hookDetail = 'Teks hook belum diisi';
@@ -3164,7 +3292,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
     hookDetail = `Ukuran font ${assFontPt}pt (< 50pt min)`;
   } else if (isHookFaceOverlap) {
     hookCheckStatus = 'WARNING';
-    hookDetail = 'Hook menutup area wajah';
+    hookDetail = 'Hook berisiko menutup area wajah (heuristic)';
   }
 
   const hookCheck = {
@@ -3174,34 +3302,43 @@ echo "Render Selesai: output_alco_24fps.mp4"
   };
 
   let hasHeavyBox = false;
-  let hasLongCaptionWithoutChunking = false;
+  let hasCaptionTimingFail = false;
+  let hasCaptionDensityWarn = false;
   let totalCaptionsCount = 0;
 
   currentProject.scenes.forEach((s) => {
     const text = (s.caption || '').trim();
-    if (text) totalCaptionsCount++;
+    if (text) {
+      totalCaptionsCount++;
+      const timingRes = validateSceneCaptionTiming(s);
+      if (timingRes.durationViolations.length > 0 || timingRes.intervalViolations.length > 0) {
+        hasCaptionTimingFail = true;
+      }
+      if (timingRes.wordCountViolations.length > 0 || timingRes.lineCountViolations.length > 0) {
+        hasCaptionDensityWarn = true;
+      }
+    }
     const styleStr = String(s.caption_style || '');
     if (styleStr === 'solid_box' || styleStr === 'heavy_box' || (s as any).caption_mode === 'solid_box') {
       hasHeavyBox = true;
     }
-    const words = text.split(/\s+/).filter(Boolean).length;
-    if (words > 7 && (!s.word_timings || s.word_timings.length === 0)) {
-      hasLongCaptionWithoutChunking = true;
-    }
   });
 
   let captionCheckStatus: 'PASS' | 'WARNING' | 'FAIL' | 'BELUM DICEK' = 'PASS';
-  let captionDetail = 'Clean floating (1-2 baris)';
+  let captionDetail = 'Clean floating (1-2 baris & interval tervalidasi)';
 
   if (totalCaptionsCount === 0) {
     captionCheckStatus = 'BELUM DICEK';
     captionDetail = 'Tanpa subtitle';
+  } else if (hasCaptionTimingFail) {
+    captionCheckStatus = 'FAIL';
+    captionDetail = 'Ada caption estimasi > 3.5s atau interval tidak valid';
   } else if (hasHeavyBox) {
     captionCheckStatus = 'WARNING';
     captionDetail = 'Box background tebal';
-  } else if (hasLongCaptionWithoutChunking) {
+  } else if (hasCaptionDensityWarn) {
     captionCheckStatus = 'WARNING';
-    captionDetail = 'Subtitle > 7 kata tanpa chunking';
+    captionDetail = 'Ada chunk caption melebihi batas kata/baris';
   }
 
   const captionCheck = {

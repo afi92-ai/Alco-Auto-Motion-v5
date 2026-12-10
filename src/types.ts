@@ -321,6 +321,9 @@ export interface SubjectSpatialAnalysis {
   subjectBounds: NormalizedRect;
   headProtectedRegion: NormalizedRect;
   upperBodyRegion?: NormalizedRect;
+  reservedCaptionRegion?: NormalizedRect;
+  subjectProtectionMethod?: 'none' | 'heuristic_subject_estimate';
+  isFaceDetection?: false;
   safeClearancePadding: number; // % padding around head/subject (e.g. 5%)
   occupancyRatio: number; // 0..1 proportion of frame filled by subject
   isCloseUpOrDominant: boolean; // true if talent dominates frame (close-up or minimal negative space)
@@ -330,6 +333,41 @@ export interface SubjectSpatialAnalysis {
   overlayCapacity: 'FULL' | 'COMPACT_ONLY' | 'SIDE_ONLY' | 'MINIMAL_OR_SUPPRESS';
   crowdingPenalty: number; // 0..1
   note: string;
+}
+
+export type SpeechTimingSource = 'actual_word' | 'actual_speech' | 'estimated';
+
+export type AiIntentFallbackReason =
+  | 'AI_RESPONSE_MISSING'
+  | 'INVALID_INTENT'
+  | 'MAPPING_FAILURE'
+  | 'LEGACY_PROJECT'
+  | 'CONTINUATION_GAP_SCENE'
+  | 'OTHER';
+
+export interface CaptionTimingValidationResult {
+  passed: boolean;
+  timingSource: SpeechTimingSource;
+  durationViolations: Array<{ chunkIndex: number; durationSec: number; wordCount: number; text: string }>;
+  wordCountViolations: Array<{ chunkIndex: number; wordCount: number; text: string }>;
+  lineCountViolations: Array<{ chunkIndex: number; lineCount: number; text: string }>;
+  intervalViolations: Array<{ chunkIndex: number; reason: string; startOffset: number; endOffset: number }>;
+  longActualSpeechWarnings: Array<{ chunkIndex: number; durationSec: number; wordCount: number; text: string }>;
+  singleWordCappedCount: number;
+  recommendations: string[];
+}
+
+export interface SpatialCollisionCheckResult {
+  passed: boolean;
+  platformSafeZonePassed: boolean;
+  subjectSafeZonePassed: boolean;
+  captionClearancePassed: boolean;
+  layerOverlapFree: boolean;
+  estimatedBoundsUsed: boolean;
+  reasons: string[];
+  headlineBounds?: NormalizedRect;
+  treatmentBounds?: NormalizedRect;
+  reservedCaptionRegion?: NormalizedRect;
 }
 
 export interface EditingRhythm {
@@ -600,6 +638,7 @@ export interface FinalSceneRenderContract {
     speechStart?: number;
     speechEnd?: number;
     speechDuration?: number;
+    timingSource?: SpeechTimingSource;
   };
   spatialAnalysis?: SubjectSpatialAnalysis;
   visualDecision?: VisualDecision;
@@ -610,6 +649,9 @@ export interface FinalSceneRenderContract {
     placement?: VisualTreatmentPlan['placement'];
     spatialPlacement?: SpatialRegionId;
     spatialAnchor?: NormalizedRect;
+    maxAnimationScale?: number;
+    estimatedBoundsUsed?: boolean;
+    suppressionReason?: string;
     reason: string;
   };
   motion: {
@@ -638,15 +680,30 @@ export interface FinalSceneRenderContract {
     layout?: HookTextLayout;
     spatialPlacement?: SpatialRegionId;
     spatialAnchor?: NormalizedRect;
+    maxAnimationScale?: number;
+    estimatedBoundsUsed?: boolean;
   };
   captions?: {
+    render?: boolean;
+    text?: string;
     caption: string;
     captionStyle: CaptionPreset;
     captionGrammar: CaptionGrammarType;
     captionMode: CaptionMode;
+    treatment?: 'NORMAL' | 'COMPACT' | 'SUBDUED' | 'EMPHASIZED' | 'MINIMAL';
     displayMode?: CaptionDisplayMode;
     highlightWords: string[];
     wordTimings?: WordTiming[];
+    timingSource?: SpeechTimingSource;
+    adaptivePosition?: 'LOWER' | 'CENTER-LOW' | 'UPPER-LOW';
+    reservedRegion?: NormalizedRect;
+    timingValidation?: CaptionTimingValidationResult;
+  };
+  spatialValidation?: SpatialCollisionCheckResult;
+  aiIntentStatus?: {
+    present: boolean;
+    fallbackReason?: AiIntentFallbackReason;
+    detail?: string;
   };
   sfx?: {
     approved: boolean;
@@ -758,6 +815,12 @@ export interface SceneEditPlan {
   speech_start?: number;
   speech_end?: number;
   speech_duration?: number;
+  speech_timing_source?: SpeechTimingSource;
+  word_timings_source?: 'actual_word' | 'estimated';
+  caption_timing_validation?: CaptionTimingValidationResult;
+  spatial_validation?: SpatialCollisionCheckResult;
+  aiIntentFallbackReason?: AiIntentFallbackReason;
+  aiIntentFallbackDetail?: string;
   // Step 9.3 Asset Relevance & Ranking Intelligence fields
   asset_match?: AssetMatchResult;
   // Step 9.4B Scene Composition & Attention Hierarchy
@@ -936,6 +999,7 @@ export type RenderCertificationRenderer = 'PREVIEW' | 'CANVAS' | 'WEBM' | 'MP4' 
 
 export type RenderCertificationCategory =
   | 'CAPTION'
+  | 'COMPOSITION'
   | 'MOTION'
   | 'EVIDENCE'
   | 'TRANSITION'
@@ -1282,8 +1346,19 @@ export interface RenderParityDiagnostics {
   hookLooksTooSmall?: boolean;
   captionLooksTooLong?: boolean;
   longCaptionChunks?: string[];
+  captionDurationViolations?: number;
+  captionWordCountViolations?: number;
+  captionLineCountViolations?: number;
+  captionIntervalViolations?: number;
+  longActualSpeechWarnings?: string[];
+  captionTimingValidationPassed?: boolean;
+  captionTimingSourceSummary?: string;
   captionBoxTooHeavy?: boolean;
   hookCaptionCollision?: boolean;
+  platformSafeZonePassed?: boolean;
+  subjectSafeZonePassed?: boolean;
+  estimatedBoundsUsed?: boolean;
+  spatialCollisionMethod?: string;
   finalVisualPolishScore?: number;
   recommendedDesignFix?: string;
   // B-roll Policy Diagnostics
@@ -1418,6 +1493,8 @@ export interface RenderParityDiagnostics {
     normalContractPathCount: number;
     legacyFallbackPathCount: number;
     legacyFallbackSceneIds: Array<number | string>;
+    aiIntentPresentCount?: number;
+    aiIntentFallbackReasonSummary?: Record<string, number>;
     contractVersion?: string;
     legacyFallbackWarnings?: string[];
     sceneTrace: Array<{
@@ -1426,6 +1503,7 @@ export interface RenderParityDiagnostics {
       contractPresent: boolean;
       renderPath: 'CONTRACT' | 'LEGACY_FALLBACK';
       aiCreativeIntentPresent: boolean;
+      aiIntentFallbackReason?: AiIntentFallbackReason;
       aiDecisionSurvival: {
         visual?: string;
         motion?: string;
@@ -1434,6 +1512,9 @@ export interface RenderParityDiagnostics {
       finalVisualDecision?: string;
       finalVisualTreatment?: string;
       treatmentRendered: boolean;
+      spatialPlacement?: SpatialRegionId;
+      spatialAnchor?: NormalizedRect;
+      spatialSuppressedReason?: string;
       finalMotion?: string;
       restraintRecommended: boolean;
       talkingHeadPriority?: string;
@@ -1447,6 +1528,13 @@ export interface RenderParityDiagnostics {
       renderSafetyReasons: string[];
     }>;
   };
+  ffmpegAvailable?: boolean;
+  encodingSucceeded?: boolean;
+  outputValidationPassed?: boolean;
+  finalExportApproved?: boolean;
+  decisionParityStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  actualVisualParityStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  finalExportReadinessStatus?: 'APPROVED' | 'BLOCKED' | 'NOT_VERIFIED';
   sfxSurvivalTrace?: {
     aiSfxIntentCount: number;
     approvedSfxContractCount: number;

@@ -23,6 +23,8 @@ import {
   classifyMarketingToken,
   buildCaptionChunks,
   determineCaptionDisplayMode,
+  resolveSceneSpeechTiming,
+  validateSceneCaptionTiming,
 } from '../engine/captionEngine';
 import {
   getRuntimeRhythmDirective,
@@ -524,39 +526,84 @@ function buildAssPositionFromSpatial(
   placement?: string,
   anchor?: { x: number; y: number; width: number; height: number },
   playWidth: number = 720,
-  playHeight: number = 1280
-): string {
+  playHeight: number = 1280,
+  estimatedTextLength?: number,
+  fontPt: number = 56
+): { tag: string; fitScalePct: number; adjustedForBounds: boolean } {
   if (anchor && anchor.width > 0 && anchor.height > 0) {
-    const x = Math.round(((anchor.x + anchor.width / 2) / 100) * playWidth);
-    const y = Math.round(((anchor.y + anchor.height / 2) / 100) * playHeight);
-    const alignment = placement === 'upper_left' || placement === 'side_left'
-      ? 7
-      : placement === 'upper_right' || placement === 'side_right'
-      ? 9
-      : placement === 'lower_safe'
-      ? 2
-      : placement === 'center'
-      ? 5
-      : 8;
-    return `{\\an${alignment}\\pos(${x},${y})}`;
+    const anchorW = Math.max(40, (anchor.width / 100) * playWidth);
+    const anchorH = Math.max(30, (anchor.height / 100) * playHeight);
+    let alignment = 8;
+    let x = Math.round(((anchor.x + anchor.width / 2) / 100) * playWidth);
+    let y = Math.round((anchor.y / 100) * playHeight);
+
+    if (placement === 'upper_left' || placement === 'side_left') {
+      alignment = 7;
+      x = Math.round((anchor.x / 100) * playWidth);
+      y = Math.round(((anchor.y + anchor.height / 2) / 100) * playHeight) - Math.round(fontPt * 0.55);
+      y = Math.max(Math.round((anchor.y / 100) * playHeight), y);
+    } else if (placement === 'upper_right' || placement === 'side_right') {
+      alignment = 9;
+      x = Math.round(((anchor.x + anchor.width) / 100) * playWidth);
+      y = Math.max(Math.round((anchor.y / 100) * playHeight), Math.round(((anchor.y + anchor.height / 2) / 100) * playHeight) - Math.round(fontPt * 0.55));
+    } else if (placement === 'lower_safe') {
+      alignment = 2;
+      x = Math.round(((anchor.x + anchor.width / 2) / 100) * playWidth);
+      y = Math.round(((anchor.y + anchor.height) / 100) * playHeight);
+    } else if (placement === 'center') {
+      alignment = 5;
+      x = Math.round(((anchor.x + anchor.width / 2) / 100) * playWidth);
+      y = Math.round(((anchor.y + anchor.height / 2) / 100) * playHeight);
+    } else {
+      alignment = 5;
+      x = Math.round(((anchor.x + anchor.width / 2) / 100) * playWidth);
+      y = Math.round(((anchor.y + anchor.height / 2) / 100) * playHeight);
+    }
+
+    let fitScalePct = 100;
+    let adjustedForBounds = false;
+    if (typeof estimatedTextLength === 'number' && estimatedTextLength > 0) {
+      const approxTextW = estimatedTextLength * fontPt * 0.56;
+      const maxAllowedW = anchorW * 0.92;
+      if (approxTextW > maxAllowedW) {
+        fitScalePct = Math.max(55, Math.min(100, Math.floor((maxAllowedW / approxTextW) * 100)));
+        adjustedForBounds = fitScalePct < 100;
+      }
+      const approxLineH = fontPt * 1.15;
+      if (approxLineH > anchorH * 0.92) {
+        const hScale = Math.max(55, Math.floor(((anchorH * 0.92) / approxLineH) * 100));
+        if (hScale < fitScalePct) {
+          fitScalePct = hScale;
+          adjustedForBounds = true;
+        }
+      }
+    }
+
+    const clampedX = Math.max(24, Math.min(playWidth - 24, x));
+    const clampedY = Math.max(40, Math.min(playHeight - 40, y));
+    return {
+      tag: `{\\an${alignment}\\pos(${clampedX},${clampedY})}`,
+      fitScalePct,
+      adjustedForBounds,
+    };
   }
 
   switch (placement) {
     case 'upper_left':
-      return '{\\an7\\pos(72,145)}';
+      return { tag: '{\\an7\\pos(72,145)}', fitScalePct: 100, adjustedForBounds: false };
     case 'upper_right':
-      return '{\\an9\\pos(648,145)}';
+      return { tag: '{\\an9\\pos(648,145)}', fitScalePct: 100, adjustedForBounds: false };
     case 'side_left':
-      return '{\\an7\\pos(72,430)}';
+      return { tag: '{\\an7\\pos(72,430)}', fitScalePct: 100, adjustedForBounds: false };
     case 'side_right':
-      return '{\\an9\\pos(648,430)}';
+      return { tag: '{\\an9\\pos(648,430)}', fitScalePct: 100, adjustedForBounds: false };
     case 'lower_safe':
-      return '{\\an2\\pos(360,930)}';
+      return { tag: '{\\an2\\pos(360,930)}', fitScalePct: 100, adjustedForBounds: false };
     case 'center':
-      return '{\\an5\\pos(360,600)}';
+      return { tag: '{\\an5\\pos(360,600)}', fitScalePct: 100, adjustedForBounds: false };
     case 'upper':
     default:
-      return '{\\an8\\pos(360,210)}';
+      return { tag: '{\\an8\\pos(360,210)}', fitScalePct: 100, adjustedForBounds: false };
   }
 }
 
@@ -607,8 +654,11 @@ function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmen
   if (!text) return null;
 
   const contractDecision = scene.finalRenderContract?.visualTreatment;
+  if (contractDecision && (!contractDecision.render || contractDecision.spatialPlacement === 'suppressed')) {
+    return null;
+  }
   const decision = contractDecision || getVisualTreatmentCompositionDecision(scene, plan);
-  if (!decision.render) return null;
+  if (!decision.render || decision.spatialPlacement === 'suppressed') return null;
 
   const style = getVisualTreatmentLayerStyle(plan);
   const bucket = getVisualTreatmentCounterBucket(plan);
@@ -632,11 +682,25 @@ function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmen
       ? 'side_right'
       : 'upper'
   );
-  const alignment = buildAssPositionFromSpatial(placement, decision.spatialAnchor, 720, 1280);
-  const anim = '{\\fad(100,160)\\fscx104\\fscy104\\t(0,180,\\fscx100\\fscy100)}';
+  const plainVtLines = text.replace(/\{[^}]+\}/g, '').split('\\N');
+  const maxVtChars = Math.max(1, ...plainVtLines.map((l) => l.length));
+  const posFit = buildAssPositionFromSpatial(placement, decision.spatialAnchor, 720, 1280, maxVtChars, 32);
+  if (posFit.adjustedForBounds && scene.finalRenderContract) {
+    const existingReasons = scene.finalRenderContract.renderSafety?.reasons || [];
+    const msg = `ASS visual treatment scaled to ${posFit.fitScalePct}% to fit approved spatialAnchor bounds`;
+    if (!existingReasons.includes(msg)) {
+      scene.finalRenderContract.renderSafety = {
+        status: 'MODIFIED_FOR_RENDER_SAFETY',
+        reasons: [...existingReasons, msg],
+      };
+    }
+  }
+  const startScale = Math.round(104 * (posFit.fitScalePct / 100));
+  const targetScale = posFit.fitScalePct;
+  const anim = `{\\fad(100,160)\\fscx${startScale}\\fscy${startScale}\\t(0,180,\\fscx${targetScale}\\fscy${targetScale})}`;
 
   return {
-    event: `Dialogue: 2,${formatAssTime(vtStart)},${formatAssTime(vtEnd)},${style},,0,0,0,,${alignment}${anim}${text}\n`,
+    event: `Dialogue: 2,${formatAssTime(vtStart)},${formatAssTime(vtEnd)},${style},,0,0,0,,${posFit.tag}${anim}${text}\n`,
     bucket,
   };
 }
@@ -799,8 +863,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       }
     }
 
-    const visualTreatmentEvent = scene.visual_treatment
-      ? buildVisualTreatmentAssEvent(scene, scene.visual_treatment as VisualTreatmentPlan, start, end)
+    const contractVtPlan = scene.finalRenderContract?.visualTreatment?.plan || scene.visual_treatment;
+    const visualTreatmentEvent = contractVtPlan
+      ? buildVisualTreatmentAssEvent(scene, contractVtPlan as VisualTreatmentPlan, start, end)
       : null;
     if (visualTreatmentEvent) {
       ass += visualTreatmentEvent.event;
@@ -815,20 +880,40 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     // 1b. Standard Upper Hook Headline on Layer 3 (Only if hasUpperHeadline is true)
     if (hasUpperHeadline) {
-      const punchyUpperText = formatPublicAssHeadline(scene);
+      const headlineSourceScene = contractHeadline?.text
+        ? { ...scene, hookText: contractHeadline.text, headline: contractHeadline.text, key_phrase: contractHeadline.text }
+        : scene;
+      const punchyUpperText = formatPublicAssHeadline(headlineSourceScene);
       if (punchyUpperText) {
-        const spatialOverride = contractHeadline
-          ? buildAssPositionFromSpatial(contractHeadline.spatialPlacement, contractHeadline.spatialAnchor, playWidth, playHeight)
-          : '';
-        const animatedHeadlineText = `${spatialOverride}{\\fscx118\\fscy118\\t(0,180,\\fscx100\\fscy100)}{\\fad(90,140)}${punchyUpperText}`;
+        const isCloseUpFace = scene.talking_head_framing?.framing_mode === 'close_up_impact' ||
+          (scene.talking_head_framing?.eyeline_y_percent !== undefined && scene.talking_head_framing.eyeline_y_percent < 30);
+
+        const hookStyle = contractHeadline?.style || resolveHookStyle(scene);
+        const currentCfg = HOOK_TEXT_STYLE_CONFIG[hookStyle] || HOOK_TEXT_STYLE_CONFIG.clean_creator;
+        const basePt = isCloseUpFace ? currentCfg.fontSize.assPtFaceProtected : currentCfg.fontSize.assPt;
+        const plainUpper = punchyUpperText.replace(/\{[^}]+\}/g, '').replace(/\\N/g, ' ').trim();
+
+        const posFit = contractHeadline
+          ? buildAssPositionFromSpatial(contractHeadline.spatialPlacement, contractHeadline.spatialAnchor, playWidth, playHeight, plainUpper.length, basePt)
+          : { tag: '', fitScalePct: 100, adjustedForBounds: false };
+
+        if (posFit.adjustedForBounds && scene.finalRenderContract) {
+          const existingReasons = scene.finalRenderContract.renderSafety?.reasons || [];
+          const msg = `ASS headline scaled to ${posFit.fitScalePct}% to fit approved spatialAnchor bounds`;
+          if (!existingReasons.includes(msg)) {
+            scene.finalRenderContract.renderSafety = {
+              status: 'MODIFIED_FOR_RENDER_SAFETY',
+              reasons: [...existingReasons, msg],
+            };
+          }
+        }
+
+        const startScale = Math.round(118 * (posFit.fitScalePct / 100));
+        const endScale = posFit.fitScalePct;
+        const animatedHeadlineText = `${posFit.tag}{\\fscx${startScale}\\fscy${startScale}\\t(0,180,\\fscx${endScale}\\fscy${endScale})}{\\fad(90,140)}${punchyUpperText}`;
         const headlineStart = start;
         const headlineEnd = Math.min(end, start + 2.8);
 
-        // Check speaker face safety zone
-        const isCloseUpFace = scene.talking_head_framing?.framing_mode === 'close_up_impact' ||
-          (scene.talking_head_framing?.eyeline_y_percent !== undefined && scene.talking_head_framing.eyeline_y_percent < 30);
-        
-        const hookStyle = resolveHookStyle(scene);
         const styleKey = hookStyle === 'fast_tiktok' ? 'FastTikTok' :
                         hookStyle === 'meta_ads' ? 'MetaAds' :
                         hookStyle === 'educational' ? 'Educational' :
@@ -837,7 +922,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         const styleToUse = isCloseUpFace ? `UpperHeadlineFaceProtected_${styleKey}` : `UpperHeadline_${styleKey}`;
         if (isHook || !hookTypographyRendered) {
           hookTypographyRendered = true;
-          hookText = punchyUpperText.replace(/\{[^}]+\}/g, '').trim();
+          hookText = plainUpper;
           subjectProtectedRegionUsed = Boolean(contractHeadline?.spatialAnchor || scene.spatial_analysis?.headProtectedRegion);
           subjectProtectionReason = subjectProtectedRegionUsed
             ? 'Heuristic subject protected region informed final ASS headline placement; no pixel-level face detection was performed.'
@@ -845,11 +930,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           hookSafeZone = subjectProtectedRegionUsed ? 'face_protected' : isCloseUpFace ? 'face_protected' : 'top_safe';
           hookBlockedByFace = false;
 
-          const currentCfg = HOOK_TEXT_STYLE_CONFIG[hookStyle] || HOOK_TEXT_STYLE_CONFIG.clean_creator;
           firstHookFontFamily = currentCfg.assFontName;
           firstHookFontResolved = checkHookFontResolved(currentCfg.fontFileName);
           firstHookFontSize = currentCfg.fontSize.previewDefaultPx;
-          firstHookLayout = resolveHookLayout(scene);
+          firstHookLayout = contractHeadline?.layout || resolveHookLayout(scene);
         }
 
         if (headlineEnd > headlineStart + 0.3) {
@@ -858,21 +942,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       }
     }
 
-    // 2. Adaptive Subtitles (1-2 lines per chunk, 3-5 words max, Step 9.2 & 9.2.2 Intelligence)
-    const rawCaption = sanitizeCaptionText(scene.caption || '').trim();
+    // 2. Adaptive Subtitles (Strictly bound to approved speech intervals & timingSource)
+    if (scene.finalRenderContract?.captions?.render === false) return;
+    const rawCaption = sanitizeCaptionText(scene.finalRenderContract?.captions?.text || scene.caption || '').trim();
     if (!rawCaption || scene.role === 'continuation') return;
 
-    const speechStart = typeof scene.speech_start === 'number' ? scene.speech_start : Number(scene.start) || 0;
-    const speechEnd = typeof scene.speech_end === 'number' ? scene.speech_end : Number(scene.end) || speechStart + 3;
-    const speechDur = typeof scene.speech_duration === 'number' && scene.speech_duration > 0
-      ? scene.speech_duration
-      : Math.max(0.1, speechEnd - speechStart);
+    const contractTiming = scene.finalRenderContract?.timing;
+    const contractCaptions = scene.finalRenderContract?.captions;
+    const resolvedTiming = resolveSceneSpeechTiming(scene);
+    const speechStart = contractTiming?.speechStart ?? resolvedTiming.speechStart;
+    const speechDur = contractTiming?.speechDuration ?? resolvedTiming.speechDuration;
+    const timingSource = contractTiming?.timingSource ?? contractCaptions?.timingSource ?? resolvedTiming.timingSource;
+    const wordTimings = contractCaptions?.wordTimings || scene.word_timings;
 
-    const hasUpperHead = shouldRenderUpperHeadline(scene);
+    const hasUpperHead = hasUpperHeadline;
     const hasEvidence = Boolean(scene.visual_evidence);
     const hasBrollMedia = Boolean(scene.broll);
-    const adaptivePosition = scene.caption_adaptive_position || resolveCaptionAdaptivePosition(scene, hasUpperHead, hasEvidence, hasBrollMedia);
-    const displayMode = scene.caption_display_mode || determineCaptionDisplayMode(
+    const adaptivePosition = contractCaptions?.adaptivePosition || scene.caption_adaptive_position || resolveCaptionAdaptivePosition(scene, hasUpperHead, hasEvidence, hasBrollMedia);
+    const displayMode = contractCaptions?.displayMode || scene.caption_display_mode || determineCaptionDisplayMode(
       scene.role || 'explanation',
       scene.caption_grammar || 'KEYWORD_EMPHASIS',
       scene.visual_evidence?.type,
@@ -884,7 +971,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     let styleName = 'Caption_Lower';
 
     // Step 9.4B.2: Composition Profile Caption Treatment
-    const captionTreatment = scene.composition_profile?.captionTreatment || 'NORMAL';
+    const captionTreatment = contractCaptions?.treatment || scene.composition_profile?.captionTreatment || 'NORMAL';
     const suppressExcessiveHighlights = scene.composition_profile?.suppressedElements?.includes('EXCESSIVE_CAPTION_HIGHLIGHTS');
 
     if (captionTreatment === 'SUBDUED') {
@@ -908,12 +995,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     }
 
     // Step 9.2.2: Single Source of Truth for chunking and timing
-    const chunks = buildCaptionChunks(rawCaption, scene.word_timings, speechDur, displayMode);
+    const chunks = buildCaptionChunks(rawCaption, wordTimings, speechDur, displayMode, timingSource);
     const highlights = (scene.highlight_words || []).map(h => h.toLowerCase().trim()).filter(Boolean);
 
     chunks.forEach((chunk) => {
       const absoluteChunkStart = speechStart + chunk.startOffset;
       const absoluteChunkEnd = speechStart + chunk.endOffset;
+      if (absoluteChunkEnd <= absoluteChunkStart + 0.04) return;
 
       // Join wrapped lines with ASS newline tag \N
       let assText = chunk.wrappedLines.map(l => l.text).join('\\N');
@@ -923,7 +1011,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       chunk.words.forEach((wObj) => {
         if (highlightedCount >= maxHighlightsAllowed) return;
         const word = wObj.word;
-        const wt = scene.word_timings?.[wObj.globalIndex];
+        const wt = wordTimings?.[wObj.globalIndex];
         const cleanWord = word.replace(/[^a-zA-Z0-9%]/g, '').toLowerCase();
         const roleForClassify = (scene.role || (isHook ? 'hook' : 'explanation')) as any;
         const cat = wt?.marketingCategory || classifyMarketingToken(word, roleForClassify);
@@ -945,9 +1033,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
       let assPosPrefix = '';
       const customPosY = (scene as any).captionPositionY ?? (scene as any).caption_position_y;
+      const reservedCaptionRegion = contractCaptions?.reservedRegion || scene.spatial_analysis?.reservedCaptionRegion;
       if (typeof customPosY === 'number' && customPosY > 0) {
         const yPx = Math.round((customPosY / 100) * playHeight);
         assPosPrefix = `{\\an2\\pos(${Math.round(playWidth / 2)},${yPx})}`;
+      } else if (reservedCaptionRegion && reservedCaptionRegion.height > 0) {
+        const yPx = Math.round(((reservedCaptionRegion.y + reservedCaptionRegion.height / 2) / 100) * playHeight);
+        const xPx = Math.round(((reservedCaptionRegion.x + reservedCaptionRegion.width / 2) / 100) * playWidth);
+        assPosPrefix = `{\\an5\\pos(${xPx},${yPx})}`;
       }
 
       ass += `Dialogue: 0,${formatAssTime(absoluteChunkStart)},${formatAssTime(absoluteChunkEnd)},${styleName},,0,0,0,,${assPosPrefix}${assText}\n`;
@@ -2925,16 +3018,19 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         frameSamplingFailureReason = 'Pixel-difference audit could not run because fewer than 2 raw frame buffers were extracted.';
       }
 
-      const hasHookInProj = req.project.scenes?.some((s, idx) => idx === 0 && ((s as any).hookText || s.headline || s.key_phrase || s.caption));
+      const firstSceneContractHeadline = req.project.scenes?.[0]?.finalRenderContract?.headline;
+      const hasHookInProj = firstSceneContractHeadline
+        ? Boolean(firstSceneContractHeadline.render && firstSceneContractHeadline.spatialPlacement !== 'suppressed')
+        : req.project.scenes?.some((s, idx) => idx === 0 && ((s as any).hookText || s.headline || s.key_phrase || s.caption));
       hookVisibleInSampledFrames = hasHookInProj ? (assResult.hookHeadlineVisible || assResult.hookTypographyRendered) : true;
 
       const hasCaptionsInProj = req.project.scenes?.some(s => s.caption && s.caption.trim().length > 0);
       captionVisibleInSampledFrames = hasCaptionsInProj;
 
-      const hasBrollPlanned = req.project.scenes?.some(s => (s.broll && s.broll.sourceUrl) || (['typography', 'motion_graphic', 'data_card'].includes(s.brollFormat || '') && shouldRenderInternalLayer(s.brollFormat || '', shouldRenderUpperHeadline(s))));
+      const hasBrollPlanned = req.project.scenes?.some(s => (s.broll && s.broll.sourceUrl) || (['typography', 'motion_graphic', 'data_card'].includes(s.brollFormat || '') && shouldRenderInternalLayer(s.brollFormat || '', shouldRenderUpperHeadline(s), s)));
       brollVisibleInSampledFrames = hasBrollPlanned ? (brollOverlayApplied || typographyRenderedCount > 0 || motionGraphicRenderedCount > 0 || (assResult.dataCardRenderedCount || 0) > 0) : true;
 
-      overlayRiskDetected = designAudit.hookCaptionCollision || designAudit.captionBoxTooHeavy || designAudit.captionLooksTooLong || designAudit.hookLooksTooSmall || staticFrameRisk;
+      overlayRiskDetected = designAudit.hookCaptionCollision || !designAudit.platformSafeZonePassed || !designAudit.subjectSafeZonePassed || designAudit.captionBoxTooHeavy || designAudit.captionLooksTooLong || (Boolean(hasHookInProj) && designAudit.hookLooksTooSmall) || staticFrameRisk;
 
       finalFrameAuditPassed = !frameSamplingFailed && visualChangeDetectedByPixelDiff && !overlayRiskDetected && hookVisibleInSampledFrames && captionVisibleInSampledFrames && brollVisibleInSampledFrames && previewFinalTalkingHeadMatched;
 
@@ -3015,6 +3111,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         contractPresent,
         renderPath,
         aiCreativeIntentPresent: Boolean(scene.aiCreativeIntent),
+        aiIntentFallbackReason: scene.aiIntentFallbackReason || contract?.aiIntentStatus?.fallbackReason,
         aiDecisionSurvival: {
           visual: scene.aiDecisionSurvival?.visualTreatment?.status,
           motion: scene.aiDecisionSurvival?.motion?.status,
@@ -3023,6 +3120,9 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         finalVisualDecision: scene.visualDecision,
         finalVisualTreatment: scene.visual_treatment?.template || scene.visual_treatment?.family || 'none',
         treatmentRendered: Boolean(contract?.visualTreatment?.render),
+        spatialPlacement: contract?.headline?.render ? contract.headline.spatialPlacement : contract?.visualTreatment?.spatialPlacement,
+        spatialAnchor: contract?.headline?.render ? contract.headline.spatialAnchor : contract?.visualTreatment?.spatialAnchor,
+        spatialSuppressedReason: contract?.headline?.suppressionReason || contract?.visualTreatment?.suppressionReason,
         typographyMode: contract?.headline?.mode || scene.typographyMode || 'NONE',
         editorialTypographyRendered: Boolean(contract?.headline?.render),
         emphasisText: contract?.headline?.text || scene.typographyEmphasisText || '',
@@ -3043,6 +3143,20 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         renderSafetyReasons: contract?.renderSafety?.reasons || [],
       };
     });
+    const aiIntentPresentCount = contractSceneTrace.filter((item) => item.aiCreativeIntentPresent).length;
+    const aiIntentFallbackReasonSummary = contractSceneTrace.reduce<Record<string, number>>((acc, item) => {
+      if (!item.aiCreativeIntentPresent) {
+        const key = item.aiIntentFallbackReason || 'AI_RESPONSE_MISSING';
+        acc[key] = (acc[key] || 0) + 1;
+      }
+      return acc;
+    }, {});
+    const timingSourceCounts: Record<string, number> = { actual_word: 0, actual_speech: 0, estimated: 0 };
+    scenes.forEach((s) => {
+      const val = validateSceneCaptionTiming(s);
+      timingSourceCounts[val.timingSource] = (timingSourceCounts[val.timingSource] || 0) + 1;
+    });
+    const captionTimingSourceSummary = `actual_word=${timingSourceCounts.actual_word}, actual_speech=${timingSourceCounts.actual_speech}, estimated=${timingSourceCounts.estimated}`;
     const legacyFallbackSceneIds = contractSceneTrace
       .filter((item) => item.renderPath === 'LEGACY_FALLBACK')
       .map((item) => item.sceneId);
@@ -3196,12 +3310,32 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         normalContractPathCount: contractSceneTrace.filter((item) => item.renderPath === 'CONTRACT').length,
         legacyFallbackPathCount: legacyFallbackSceneIds.length,
         legacyFallbackSceneIds,
+        aiIntentPresentCount,
+        aiIntentFallbackReasonSummary,
         contractVersion: contractVersions.join(', ') || undefined,
         legacyFallbackWarnings: legacyFallbackSceneIds.map((sceneId) =>
           `WARNING: Scene ${sceneId} rendered through LEGACY_FALLBACK instead of FinalSceneRenderContract.`
         ),
         sceneTrace: contractSceneTrace,
       },
+      ffmpegAvailable: true,
+      encodingSucceeded: Boolean(outputProbe.hasVideo && outputProbe.frameCount > 0),
+      outputValidationPassed: validationPassed,
+      finalExportApproved: validationPassed && creativeAudit.passed && finalFrameAuditPassed,
+      decisionParityStatus:
+        legacyFallbackSceneIds.length === 0 &&
+        visualTreatmentContractMatch &&
+        motionContractMatch &&
+        sfxContractMatch &&
+        restraintContractMatch
+          ? 'PASS'
+          : 'FAIL',
+      actualVisualParityStatus: frameSamplingFailed
+        ? 'NOT_VERIFIED'
+        : finalFrameAuditPassed && previewFinalTalkingHeadMatched && !designAudit.hookCaptionCollision && designAudit.platformSafeZonePassed && designAudit.subjectSafeZonePassed
+        ? 'PASS'
+        : 'FAIL',
+      finalExportReadinessStatus: validationPassed && creativeAudit.passed && finalFrameAuditPassed ? 'APPROVED' : 'BLOCKED',
       sfxSurvivalTrace: {
         aiSfxIntentCount: scenes.filter((scene) => scene.aiCreativeIntent?.sfxIntent && scene.aiCreativeIntent.sfxIntent !== 'none').length,
         approvedSfxContractCount: approvedSfxContractScenes.length,
@@ -3317,8 +3451,19 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       hookLooksTooSmall: designAudit.hookLooksTooSmall,
       captionLooksTooLong: designAudit.captionLooksTooLong,
       longCaptionChunks: designAudit.longCaptionChunks.length > 0 ? designAudit.longCaptionChunks : undefined,
+      captionDurationViolations: designAudit.captionDurationViolations,
+      captionWordCountViolations: designAudit.captionWordCountViolations,
+      captionLineCountViolations: designAudit.captionLineCountViolations,
+      captionIntervalViolations: designAudit.captionIntervalViolations,
+      longActualSpeechWarnings: designAudit.longActualSpeechWarnings.length > 0 ? designAudit.longActualSpeechWarnings : undefined,
+      captionTimingValidationPassed: designAudit.captionTimingValidationPassed,
+      captionTimingSourceSummary,
       captionBoxTooHeavy: designAudit.captionBoxTooHeavy,
       hookCaptionCollision: designAudit.hookCaptionCollision,
+      platformSafeZonePassed: designAudit.platformSafeZonePassed,
+      subjectSafeZonePassed: designAudit.subjectSafeZonePassed,
+      estimatedBoundsUsed: designAudit.estimatedBoundsUsed,
+      spatialCollisionMethod: designAudit.spatialCollisionMethod,
       finalVisualPolishScore: designAudit.finalVisualPolishScore,
       recommendedDesignFix: designAudit.recommendedDesignFix,
       sfxQualityScore: creativeAudit.sfxQualityScore,
@@ -3476,9 +3621,9 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       previewSfxTiming,
       finalSfxTiming,
       previewFinalInternalLayerMatched: (
-        ((scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s))).length === 0 || typographyRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s))).length) &&
-        ((scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s))).length === 0 || motionGraphicRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s))).length) &&
-        ((scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s))).length === 0 || (assResult.dataCardRenderedCount || 0) >= (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s))).length)
+        ((scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length === 0 || typographyRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length) &&
+        ((scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length === 0 || motionGraphicRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length) &&
+        ((scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length === 0 || (assResult.dataCardRenderedCount || 0) >= (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length)
       ),
     };
 
@@ -3666,6 +3811,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         sfx: 'failed',
         captions: 'failed',
         talkingHead: 'failed',
+        ffmpegAvailable: renderError?.failedStage !== 'server_ffmpeg_missing' && renderError?.failedStage !== 'server_ffprobe_missing',
+        encodingSucceeded: false,
+        outputValidationPassed: false,
+        finalExportApproved: false,
+        decisionParityStatus: 'NOT_VERIFIED',
+        actualVisualParityStatus: 'NOT_VERIFIED',
+        finalExportReadinessStatus: 'BLOCKED',
         motionApplied: false,
         motionFilterGraphUsed: false,
         motionFallbackUsed: renderError?.motionFallbackUsed ?? false,
@@ -3718,6 +3870,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         sfx: 'failed',
         captions: 'failed',
         talkingHead: 'failed',
+        ffmpegAvailable: renderError?.failedStage !== 'server_ffmpeg_missing' && renderError?.failedStage !== 'server_ffprobe_missing',
+        encodingSucceeded: false,
+        outputValidationPassed: false,
+        finalExportApproved: false,
+        decisionParityStatus: 'NOT_VERIFIED',
+        actualVisualParityStatus: 'NOT_VERIFIED',
+        finalExportReadinessStatus: 'BLOCKED',
         motionApplied: false,
         motionFilterGraphUsed: false,
         motionFallbackUsed: renderError?.motionFallbackUsed ?? false,

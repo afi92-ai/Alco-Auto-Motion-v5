@@ -1,6 +1,19 @@
 import { AlcoEditingProject, SceneEditPlan } from '../types';
-import { getActiveCaptionChunk, determineCaptionDisplayMode } from './captionEngine';
-import { sanitizeCaptionText } from '../utils/headlineSanitizer';
+import {
+  getActiveCaptionChunk,
+  determineCaptionDisplayMode,
+  resolveSceneSpeechTiming,
+  resolveCaptionAdaptivePosition,
+  getCaptionPositionMetrics,
+} from './captionEngine';
+import {
+  sanitizeCaptionText,
+  getPublicHeadline,
+  resolveHookStyle,
+  resolveHookLayout,
+  getHookFontConfig,
+  shouldRenderUpperHeadline,
+} from '../utils/headlineSanitizer';
 import {
   shouldRenderBrollLayer,
   shouldRenderEvidenceLayer,
@@ -155,9 +168,116 @@ export function getCameraTransform(scene: SceneEditPlan, currentTime: number) {
   return { scale: resScale, x: resX, y: resY };
 }
 
+export function drawUpperHeadlineOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  scene: SceneEditPlan,
+  sceneElapsed: number,
+  isSafeMode: boolean = false
+) {
+  const contractHeadline = scene.finalRenderContract?.headline;
+  if (contractHeadline && (!contractHeadline.render || contractHeadline.spatialPlacement === 'suppressed')) return;
+  if (!contractHeadline && !shouldRenderUpperHeadline(scene)) return;
+
+  const sceneDur = Math.max(0.1, (scene.end || 0) - (scene.start || 0));
+  if (sceneElapsed < 0 || sceneElapsed > Math.min(2.8, sceneDur)) return;
+
+  const headline = (contractHeadline ? contractHeadline.text : getPublicHeadline(scene)).trim();
+  if (!headline) return;
+
+  const words = headline.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return;
+
+  const style = contractHeadline?.style || resolveHookStyle(scene);
+  const layout = contractHeadline?.layout || resolveHookLayout(scene);
+  const fontConfig = getHookFontConfig(style);
+
+  const animDuration = (fontConfig.animDurationMs || 200) / 1000;
+  const animProgress = Math.min(1, Math.max(0, sceneElapsed / Math.max(0.05, animDuration)));
+  const exitStart = Math.min(2.6, Math.max(0.2, sceneDur - 0.3));
+  let alpha = 1;
+  if (sceneElapsed < animDuration) {
+    alpha = animProgress;
+  } else if (sceneElapsed > exitStart) {
+    alpha = Math.max(0, 1 - (sceneElapsed - exitStart) / 0.3);
+  }
+  if (alpha <= 0) return;
+
+  const anchor = contractHeadline?.spatialAnchor || { x: 8, y: 11, width: 84, height: 14 };
+  const boxX = (Math.max(0, Math.min(100, anchor.x)) / 100) * 720;
+  const boxY = (Math.max(0, Math.min(100, anchor.y)) / 100) * 1280;
+  const boxW = Math.max(80, (Math.max(5, Math.min(100, anchor.width)) / 100) * 720);
+  const boxH = Math.max(40, (Math.max(4, Math.min(100, anchor.height)) / 100) * 1280);
+
+  const isCloseUpFace =
+    scene.talking_head_framing?.framing_mode === 'close_up_impact' ||
+    (scene.talking_head_framing?.eyeline_y_percent !== undefined && scene.talking_head_framing.eyeline_y_percent < 28);
+  let fontSize = isCloseUpFace ? fontConfig.fontSize.assPtFaceProtected : fontConfig.fontSize.assPt;
+
+  let lines: string[] = [headline.toUpperCase()];
+  if ((layout === 'stacked_punch' || layout === 'split_emphasis' || anchor.width < 58) && words.length > 2) {
+    const mid = Math.ceil(words.length / 2);
+    lines = [
+      words.slice(0, mid).join(' ').toUpperCase(),
+      words.slice(mid).join(' ').toUpperCase(),
+    ];
+  }
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  const fontFamily = `"${fontConfig.assFontName}", "Montserrat", sans-serif`;
+
+  // Auto-fit font size so rendered text never exceeds approved spatialAnchor bounds
+  while (fontSize > 20) {
+    ctx.font = `900 ${fontSize}px ${fontFamily}`;
+    const widest = Math.max(...lines.map((ln) => ctx.measureText(ln).width));
+    const totalHeight = lines.length * fontSize * 1.18;
+    if (widest <= boxW * 0.92 && totalHeight <= boxH * 0.92) break;
+    fontSize -= 2;
+  }
+
+  ctx.font = `900 ${fontSize}px ${fontFamily}`;
+  ctx.textBaseline = 'middle';
+
+  const sp = contractHeadline?.spatialPlacement;
+  let drawX = boxX + boxW / 2;
+  ctx.textAlign = 'center';
+  if (sp === 'upper_left' || sp === 'side_left' || (!contractHeadline?.spatialAnchor && layout === 'left_editorial')) {
+    ctx.textAlign = 'left';
+    drawX = boxX + 8;
+  } else if (sp === 'upper_right' || sp === 'side_right') {
+    ctx.textAlign = 'right';
+    drawX = boxX + boxW - 8;
+  }
+
+  const lineStep = fontSize * 1.16;
+  const startY = boxY + boxH / 2 - ((lines.length - 1) * lineStep) / 2;
+  const popScale = sceneElapsed < animDuration ? 0.92 + 0.08 * Math.sin((animProgress * Math.PI) / 2) : 1;
+
+  ctx.translate(boxX + boxW / 2, boxY + boxH / 2);
+  ctx.scale(popScale, popScale);
+  ctx.translate(-(boxX + boxW / 2), -(boxY + boxH / 2));
+
+  if (!isSafeMode) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
+    ctx.shadowBlur = 12;
+  }
+  ctx.strokeStyle = '#020617';
+  ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.14));
+  ctx.lineJoin = 'round';
+  ctx.fillStyle = style === 'fast_tiktok' ? '#facc15' : '#ffffff';
+
+  lines.forEach((lineText, idx) => {
+    const y = startY + idx * lineStep;
+    ctx.strokeText(lineText, drawX, y);
+    ctx.fillText(lineText, drawX, y);
+  });
+
+  ctx.restore();
+}
+
 /**
- * Renders dynamic short video captions with active karaoke word highlight in lower-third safe zone
- * Parameters: max 2 lines, 2-3 words per line, no giant black boxes
+ * Renders dynamic short video captions with active karaoke word highlight in approved safe band
+ * Parameters: max 2 lines, 2-3 words per line, strictly bound to valid speech intervals
  */
 export function drawCaptionsOnCanvas(
   ctx: CanvasRenderingContext2D,
@@ -168,31 +288,36 @@ export function drawCaptionsOnCanvas(
   isSafeMode: boolean = false
 ) {
   if (!scene.caption || scene.role === 'continuation') return;
+  if (scene.finalRenderContract?.captions?.render === false) return;
 
-  const speechStart = typeof scene.speech_start === 'number' ? scene.speech_start : scene.start;
-  const speechEnd = typeof scene.speech_end === 'number' ? scene.speech_end : scene.end;
-  const speechDur = typeof scene.speech_duration === 'number' && scene.speech_duration > 0
-    ? scene.speech_duration
-    : Math.max(0.1, speechEnd - speechStart);
+  const contractTiming = scene.finalRenderContract?.timing;
+  const contractCaptions = scene.finalRenderContract?.captions;
+  const resolvedTiming = resolveSceneSpeechTiming(scene);
+
+  const speechStart = contractTiming?.speechStart ?? resolvedTiming.speechStart;
+  const speechDur = contractTiming?.speechDuration ?? resolvedTiming.speechDuration;
+  const timingSource = contractTiming?.timingSource ?? contractCaptions?.timingSource ?? resolvedTiming.timingSource;
+  const wordTimings = contractCaptions?.wordTimings || scene.word_timings;
   const speechElapsed = currentTime - speechStart;
 
-  if (speechElapsed < -0.05 || speechElapsed > speechDur + 0.15) return;
+  if (speechElapsed < 0 || speechElapsed > speechDur) return;
 
-  const cleanCap = sanitizeCaptionText(scene.caption || '');
+  const cleanCap = sanitizeCaptionText(contractCaptions?.text || scene.caption || '');
   const text = cleanCap.toUpperCase();
   const grammar = scene.caption_grammar || 'KEYWORD_EMPHASIS';
   const role = scene.role || 'explanation';
-  const displayMode = scene.caption_display_mode || determineCaptionDisplayMode(role, grammar, scene.visual_evidence?.type, sceneIndex);
+  const displayMode = contractCaptions?.displayMode || scene.caption_display_mode || determineCaptionDisplayMode(role, grammar, scene.visual_evidence?.type, sceneIndex);
 
   const { activeChunk, activeWordIdx, isWithinSpeechWindow } = getActiveCaptionChunk(
     text,
-    scene.word_timings,
-    Math.max(0, speechElapsed),
+    wordTimings,
+    speechElapsed,
     speechDur,
-    displayMode
+    displayMode,
+    timingSource
   );
 
-  if (!isWithinSpeechWindow && (speechElapsed < 0 || speechElapsed > speechDur)) return;
+  if (!isWithinSpeechWindow || !activeChunk.text) return;
 
   const wrappedLines = activeChunk.wrappedLines;
   if (!wrappedLines || wrappedLines.length === 0) return;
@@ -208,24 +333,35 @@ export function drawCaptionsOnCanvas(
     fontName = '"Outfit", "Montserrat", sans-serif';
   }
 
+  const hasUpperHead = scene.finalRenderContract?.headline
+    ? Boolean(scene.finalRenderContract.headline.render && scene.finalRenderContract.headline.spatialPlacement !== 'suppressed')
+    : shouldRenderUpperHeadline(scene);
+  const adaptivePosition =
+    contractCaptions?.adaptivePosition ||
+    scene.caption_adaptive_position ||
+    resolveCaptionAdaptivePosition(scene, hasUpperHead, Boolean(scene.visual_evidence), Boolean(scene.broll));
+
+  const customPosY = (scene as any).captionPositionY ?? (scene as any).caption_position_y;
+  const reservedRegion = contractCaptions?.reservedRegion || scene.spatial_analysis?.reservedCaptionRegion;
+
   let fontSize = 34;
-  let customPosY = (scene as any).captionPositionY ?? (scene as any).caption_position_y;
-  let baseY = typeof customPosY === 'number' && customPosY > 0 ? Math.round((customPosY / 100) * 1280) : 1040;
+  let baseY = typeof customPosY === 'number' && customPosY > 0
+    ? Math.round((customPosY / 100) * 1280)
+    : reservedRegion && reservedRegion.height > 0
+    ? Math.round(((reservedRegion.y + reservedRegion.height / 2) / 100) * 1280)
+    : getCaptionPositionMetrics(adaptivePosition, 720, 1280).assPosY;
   let lineHeight = 48;
 
   if (displayMode === 'hook_headline') {
     fontName = '"Bebas Neue", "Montserrat", sans-serif';
     fontSize = 42;
-    baseY = 1020;
     lineHeight = 52;
   } else if (displayMode === 'proof_badge') {
     fontSize = 30;
-    baseY = 1040;
     lineHeight = 44;
   } else if (displayMode === 'cta_emphasis') {
     fontName = '"Syne", "Montserrat", sans-serif';
     fontSize = 34;
-    baseY = 1030;
     lineHeight = 48;
   }
 
@@ -233,7 +369,7 @@ export function drawCaptionsOnCanvas(
   const startBlockY = baseY - totalBlockHeight / 2;
 
   // Step 9.4B.2: Composition Profile Caption Treatment
-  const captionTreatment = getEffectiveCaptionTreatment(scene);
+  const captionTreatment = contractCaptions?.treatment || getEffectiveCaptionTreatment(scene);
   const suppressExcessiveHighlights = isElementSuppressed('EXCESSIVE_CAPTION_HIGHLIGHTS', scene.composition_profile);
 
   let effectiveFontSize = fontSize;
@@ -273,7 +409,7 @@ export function drawCaptionsOnCanvas(
     lineObj.words.forEach((wObj, wIdx) => {
       const wWidth = wordWidths[wIdx];
       const isCurrentlySpoken = wObj.globalIndex === activeWordIdx;
-      const wt = scene.word_timings?.[wObj.globalIndex];
+      const wt = wordTimings?.[wObj.globalIndex];
       const isHighlight = Boolean(wt?.isHighlight) && !suppressExcessiveHighlights;
 
       if (isCurrentlySpoken) {
@@ -670,6 +806,9 @@ export function renderFrameToCanvas(
     );
   }
 
+  // 5.2 Draw Upper Editorial Headline strictly from FinalSceneRenderContract
+  drawUpperHeadlineOnCanvas(ctx, scene, sceneElapsed, isSafeMode);
+
   // 5.5 Draw Visual Treatment Overlay (ALCO Auto Motion V5 Visual Treatment Library)
   const visualTreatmentPlan = scene?.finalRenderContract?.visualTreatment?.plan || scene?.visual_treatment;
   const visualTreatmentDecision = scene?.finalRenderContract?.visualTreatment
@@ -677,18 +816,24 @@ export function renderFrameToCanvas(
     : visualTreatmentPlan
     ? getVisualTreatmentCompositionDecision(scene, visualTreatmentPlan, currentTime)
     : null;
-  if (visualTreatmentPlan && visualTreatmentDecision?.render) {
+  if (
+    visualTreatmentPlan &&
+    visualTreatmentDecision?.render &&
+    visualTreatmentDecision.spatialPlacement !== 'suppressed' &&
+    sceneElapsed >= (visualTreatmentDecision.startAfterSec || 0)
+  ) {
     const effectiveVisualTreatmentPlan = visualTreatmentDecision.placement
       ? { ...visualTreatmentPlan, placement: visualTreatmentDecision.placement }
       : visualTreatmentPlan;
     drawVisualTreatmentOnCanvas(
       ctx,
       effectiveVisualTreatmentPlan,
-      Math.max(0, sceneElapsed - visualTreatmentDecision.startAfterSec),
+      sceneElapsed - (visualTreatmentDecision.startAfterSec || 0),
       preloadedAssets?.evidenceImages,
       isSafeMode,
       720,
-      1280
+      1280,
+      visualTreatmentDecision.spatialAnchor
     );
   }
 

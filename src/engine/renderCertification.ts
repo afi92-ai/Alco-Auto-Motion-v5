@@ -48,6 +48,7 @@ import {
   shouldRenderBrollLayer,
   shouldRenderEvidenceLayer,
 } from './sceneCompositionEngine';
+import { validateSceneCaptionTiming } from './captionEngine';
 
 export type { Mp4RuntimeVerification };
 
@@ -280,7 +281,7 @@ export function validateRendererContracts(
       }
     }
 
-    // 6. Caption Timings & Integrity
+    // 6. Caption Timings & Shared Validation Rules
     if (scene.word_timings && Array.isArray(scene.word_timings) && scene.word_timings.length > 0) {
       const sceneDur = Math.max(0, (scene.end || 0) - (scene.start || 0));
       for (const wt of scene.word_timings) {
@@ -296,6 +297,54 @@ export function validateRendererContracts(
           break;
         }
       }
+    }
+
+    const timingVal = validateSceneCaptionTiming(scene);
+    if (timingVal.intervalViolations.length > 0 || timingVal.durationViolations.length > 0) {
+      const msg = [
+        ...timingVal.intervalViolations.map((v) => v.reason),
+        ...timingVal.durationViolations.map((v) => `estimated caption "${v.text}" (${v.durationSec.toFixed(1)}s > 3.5s)`),
+      ].join('; ');
+      issues.push({
+        code: 'CAPTION_TIMING_INVALID',
+        severity: 'BLOCKING',
+        renderer: 'ALL',
+        category: 'CAPTION',
+        sceneId: scene.id,
+        message: `${sceneLabel}: ${msg}`,
+      });
+    } else if (timingVal.wordCountViolations.length > 0 || timingVal.lineCountViolations.length > 0) {
+      issues.push({
+        code: 'CAPTION_CHUNK_DENSITY_WARNING',
+        severity: 'WARNING',
+        renderer: 'ALL',
+        category: 'CAPTION',
+        sceneId: scene.id,
+        message: `${sceneLabel}: Caption chunk exceeds recommended word/line density.`,
+      });
+    }
+    if (timingVal.longActualSpeechWarnings.length > 0) {
+      issues.push({
+        code: 'CAPTION_LONG_ACTUAL_SPEECH',
+        severity: 'INFO',
+        renderer: 'ALL',
+        category: 'CAPTION',
+        sceneId: scene.id,
+        message: `${sceneLabel}: Actual long spoken caption (${timingVal.longActualSpeechWarnings.map((w) => `${w.durationSec.toFixed(1)}s`).join(', ')}) preserved without truncation.`,
+      });
+    }
+
+    // 6b. Spatial Ownership & Collision Contract Validation
+    const spatialVal = scene.finalRenderContract?.spatialValidation || scene.spatial_validation;
+    if (spatialVal && !spatialVal.passed) {
+      issues.push({
+        code: 'SPATIAL_COMPOSITION_COLLISION',
+        severity: 'BLOCKING',
+        renderer: 'ALL',
+        category: 'COMPOSITION',
+        sceneId: scene.id,
+        message: `${sceneLabel}: Spatial composition contract check failed (${spatialVal.reasons.join('; ') || 'safe zone collision'}).`,
+      });
     }
   });
 

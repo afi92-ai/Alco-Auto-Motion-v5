@@ -22,6 +22,8 @@ import {
   generateWordTimings,
   resolveCaptionAdaptivePosition,
   calculateCaptionFontSize,
+  resolveSceneSpeechTiming,
+  validateSceneCaptionTiming,
 } from './captionEngine';
 import { evaluateSceneComposition } from './sceneCompositionEngine';
 import { calculateEditingRhythmPlan } from './editingRhythmEngine';
@@ -1432,13 +1434,40 @@ export function enrichSceneWithDecisionEngine(
     ? powerHighlights
     : (scene.highlight_words && scene.highlight_words.length > 0 ? scene.highlight_words.slice(0, 3) : []);
 
-  // Compute Word Timings with refined highlight tags
-  const generatedTimings = generateWordTimings(
-    sanitizedCaption,
-    sceneDuration,
-    finalHighlights,
-    scene.role || 'explanation'
-  );
+  // Preserve actual word timings if provided by ASR; otherwise generate weighted estimated timings.
+  const captionWordsForTiming = (sanitizedCaption || '').split(/\s+/).filter(Boolean);
+  const hasActualWordTimings =
+    (scene.word_timings_source === 'actual_word' || scene.speech_timing_source === 'actual_word') &&
+    Array.isArray(scene.word_timings) &&
+    scene.word_timings.length >= captionWordsForTiming.length &&
+    captionWordsForTiming.length > 0;
+  const resolvedTimingInfo = resolveSceneSpeechTiming(scene);
+  const timingSpeechDur = hasActualWordTimings
+    ? resolvedTimingInfo.speechDuration
+    : Math.max(0.2, typeof scene.speech_duration === 'number' && scene.speech_duration > 0 ? scene.speech_duration : sceneDuration);
+
+  const generatedTimings = hasActualWordTimings && scene.word_timings
+    ? scene.word_timings.map((wt) => {
+        const cleanWord = String(wt.word || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const isHighlight = finalHighlights.some((hw) => {
+          const h = hw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+          return h === cleanWord || (h.length > 2 && (cleanWord.includes(h) || h.includes(cleanWord)));
+        });
+        return { ...wt, isHighlight };
+      })
+    : generateWordTimings(
+        sanitizedCaption,
+        timingSpeechDur,
+        finalHighlights,
+        scene.role || 'explanation'
+      );
+
+  const speech_timing_source = hasActualWordTimings
+    ? 'actual_word'
+    : scene.speech_timing_source === 'actual_speech'
+    ? 'actual_speech'
+    : 'estimated';
+  const word_timings_source = hasActualWordTimings ? 'actual_word' : 'estimated';
 
   // Step 9.2: Safe-Zone Collision Avoidance & Adaptive Position
   const hasVisualEvidence = Boolean(scene.visual_evidence);
@@ -1463,6 +1492,15 @@ export function enrichSceneWithDecisionEngine(
     ? 'clean_minimal'
     : (finalHighlights.length >= 2 ? 'power_highlight' : 'selective_emphasis');
 
+  const caption_timing_validation = validateSceneCaptionTiming({
+    ...scene,
+    caption: sanitizedCaption || scene.caption,
+    word_timings: generatedTimings,
+    speech_duration: timingSpeechDur,
+    speech_timing_source,
+    word_timings_source,
+  });
+
   // If decision is KEEP_AROLL, PUNCH_IN, or TEXT_EMPHASIS, clear any external overlays
   const isNoOverlayDecision = ['KEEP_AROLL', 'PUNCH_IN', 'TEXT_EMPHASIS'].includes(visualDecision);
 
@@ -1474,6 +1512,9 @@ export function enrichSceneWithDecisionEngine(
     caption: sanitizedCaption || scene.caption,
     highlight_words: finalHighlights,
     word_timings: generatedTimings,
+    speech_timing_source,
+    word_timings_source,
+    caption_timing_validation,
     caption_adaptive_position,
     caption_font_size_pt: fontSizeMetrics.assPt,
     caption_density_status,
