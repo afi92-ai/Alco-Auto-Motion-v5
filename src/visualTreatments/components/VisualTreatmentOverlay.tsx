@@ -54,17 +54,26 @@ export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
   const progress = Math.min(1, Math.max(0, currentTimeInScene / duration));
   const p = plan.params;
 
-  // Placement class
+  // Placement class follows the approved composition placement, including flank regions.
+  const placement = placementOverride || plan.placement;
   const positionClass =
-    (placementOverride || plan.placement) === 'UPPER_THIRD'
-      ? 'top-8 sm:top-10'
-      : (placementOverride || plan.placement) === 'LOWER_THIRD'
-      ? 'bottom-20'
-      : 'top-20 sm:top-24';
+    placement === 'UPPER_THIRD'
+      ? 'top-8 sm:top-10 inset-x-3 items-center'
+      : placement === 'LOWER_THIRD'
+      ? 'bottom-20 inset-x-3 items-center'
+      : placement === 'UPPER_LEFT'
+      ? 'top-8 sm:top-10 left-3 sm:left-4 max-w-[56%] items-start'
+      : placement === 'UPPER_RIGHT'
+      ? 'top-8 sm:top-10 right-3 sm:right-4 max-w-[56%] items-end'
+      : placement === 'SIDE_LEFT'
+      ? 'top-24 sm:top-28 left-3 sm:left-4 max-w-[50%] items-start'
+      : placement === 'SIDE_RIGHT'
+      ? 'top-24 sm:top-28 right-3 sm:right-4 max-w-[50%] items-end'
+      : 'top-20 sm:top-24 inset-x-3 items-center';
 
   return (
     <div
-      className={`absolute ${positionClass} inset-x-3 z-35 pointer-events-none transition-opacity duration-150 flex flex-col items-center`}
+      className={`absolute ${positionClass} z-35 pointer-events-none transition-opacity duration-150 flex flex-col`}
       style={{ opacity }}
     >
       {/* 1. NUMBER_COUNTER */}

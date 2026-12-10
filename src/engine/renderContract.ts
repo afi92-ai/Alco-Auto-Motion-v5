@@ -1,5 +1,5 @@
 import type { FinalSceneRenderContract, SceneEditPlan, SoundEffectType } from '../types';
-import { getVisualTreatmentCompositionDecision } from './sceneCompositionEngine';
+import { getHeadlineCompositionDecision, getVisualTreatmentCompositionDecision } from './sceneCompositionEngine';
 import { getPublicHeadline, shouldRenderInternalLayer, shouldRenderUpperHeadline } from '../utils/headlineSanitizer';
 
 function isRealSfx(name?: SoundEffectType | string): name is SoundEffectType {
@@ -15,7 +15,8 @@ export function buildFinalSceneRenderContract(
     ? getVisualTreatmentCompositionDecision(scene, scene.visual_treatment)
     : { render: false, startAfterSec: 0, placement: undefined, reason: 'No approved visual treatment.' };
   const headlineText = getPublicHeadline(scene);
-  const headlineRender = shouldRenderUpperHeadline(scene);
+  const headlineDecision = getHeadlineCompositionDecision(scene);
+  const headlineRender = shouldRenderUpperHeadline(scene) && headlineDecision.render;
   const internalLayerRender = shouldRenderInternalLayer(scene.brollFormat || '', headlineRender, scene);
   const sfxName = isRealSfx(scene.sfxName) ? scene.sfxName : isRealSfx(scene.sound_effect) ? scene.sound_effect : 'none';
   const firstLayer = scene.sfxLayers && scene.sfxLayers.length > 0 ? scene.sfxLayers[0] : undefined;
@@ -40,7 +41,7 @@ export function buildFinalSceneRenderContract(
       startAfterSec: visualTreatmentDecision.startAfterSec,
       placement: visualTreatmentDecision.placement,
       spatialPlacement: visualTreatmentDecision.spatialPlacement || scene.spatial_analysis?.recommendedPlacement,
-      spatialAnchor: scene.spatial_analysis?.availableNegativeSpaces?.find(
+      spatialAnchor: visualTreatmentDecision.spatialAnchor || scene.spatial_analysis?.availableNegativeSpaces?.find(
         (ns) => ns.region === (visualTreatmentDecision.spatialPlacement || scene.spatial_analysis?.recommendedPlacement)
       )?.bounds,
       reason: visualTreatmentDecision.reason,
@@ -63,9 +64,15 @@ export function buildFinalSceneRenderContract(
     headline: {
       render: headlineRender,
       text: headlineText,
+      mode: scene.typographyMode || scene.aiCreativeIntent?.typographyIntent?.mode,
+      semanticPurpose: scene.typographySemanticPurpose || scene.aiCreativeIntent?.typographyIntent?.semanticPurpose,
+      suppressionReason: scene.typographySuppressionReason,
+      duplicationSimilarity: scene.typographyDuplicationSimilarity,
+      duplicationGuard: scene.typographyDuplicationGuard,
       style: scene.hook_style,
       layout: scene.hook_layout,
-      spatialPlacement: scene.spatial_analysis?.recommendedPlacement || 'upper',
+      spatialPlacement: headlineDecision.spatialPlacement || scene.spatial_analysis?.recommendedPlacement || 'upper',
+      spatialAnchor: headlineDecision.spatialAnchor,
     },
     captions: {
       caption: scene.caption,
@@ -140,6 +147,7 @@ export function applyFinalSceneRenderContract(scene: SceneEditPlan): SceneEditPl
     speech_start: contract.timing.speechStart ?? scene.speech_start,
     speech_end: contract.timing.speechEnd ?? scene.speech_end,
     speech_duration: contract.timing.speechDuration ?? scene.speech_duration,
+    spatial_analysis: contract.spatialAnalysis ?? scene.spatial_analysis,
     visualDecision: contract.visualDecision ?? scene.visualDecision,
     visual_treatment: contract.visualTreatment?.plan ?? scene.visual_treatment,
     motion: contract.motion?.preset ?? scene.motion,
@@ -149,6 +157,12 @@ export function applyFinalSceneRenderContract(scene: SceneEditPlan): SceneEditPl
     visual_intent: contract.evidence?.visualIntent ?? scene.visual_intent,
     broll: contract.evidence?.broll ?? scene.broll,
     headline: contract.headline?.text ?? scene.headline,
+    typographyMode: contract.headline?.mode ?? scene.typographyMode,
+    typographyEmphasisText: contract.headline?.text ?? scene.typographyEmphasisText,
+    typographySemanticPurpose: contract.headline?.semanticPurpose ?? scene.typographySemanticPurpose,
+    typographySuppressionReason: contract.headline?.suppressionReason ?? scene.typographySuppressionReason,
+    typographyDuplicationSimilarity: contract.headline?.duplicationSimilarity ?? scene.typographyDuplicationSimilarity,
+    typographyDuplicationGuard: contract.headline?.duplicationGuard ?? scene.typographyDuplicationGuard,
     hook_style: contract.headline?.style ?? scene.hook_style,
     hook_layout: contract.headline?.layout ?? scene.hook_layout,
     caption: contract.captions?.caption ?? scene.caption,

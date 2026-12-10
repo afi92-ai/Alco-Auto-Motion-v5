@@ -671,13 +671,19 @@ export function renderFrameToCanvas(
   }
 
   // 5.5 Draw Visual Treatment Overlay (ALCO Auto Motion V5 Visual Treatment Library)
-  const visualTreatmentDecision = scene?.visual_treatment
-    ? getVisualTreatmentCompositionDecision(scene, scene.visual_treatment, currentTime)
+  const visualTreatmentPlan = scene?.finalRenderContract?.visualTreatment?.plan || scene?.visual_treatment;
+  const visualTreatmentDecision = scene?.finalRenderContract?.visualTreatment
+    ? scene.finalRenderContract.visualTreatment
+    : visualTreatmentPlan
+    ? getVisualTreatmentCompositionDecision(scene, visualTreatmentPlan, currentTime)
     : null;
-  if (scene?.visual_treatment && visualTreatmentDecision?.render) {
+  if (visualTreatmentPlan && visualTreatmentDecision?.render) {
+    const effectiveVisualTreatmentPlan = visualTreatmentDecision.placement
+      ? { ...visualTreatmentPlan, placement: visualTreatmentDecision.placement }
+      : visualTreatmentPlan;
     drawVisualTreatmentOnCanvas(
       ctx,
-      scene.visual_treatment,
+      effectiveVisualTreatmentPlan,
       Math.max(0, sceneElapsed - visualTreatmentDecision.startAfterSec),
       preloadedAssets?.evidenceImages,
       isSafeMode,

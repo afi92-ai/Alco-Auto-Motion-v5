@@ -1084,6 +1084,10 @@ Rules for Director Decisions:
 5. AI CREATIVE INTENT:
    For each scene, include aiCreativeIntent. This is creative direction, not layout.
    Use it to explain focal message, visual need, restraint, evidence need, general treatment family, motion character, SFX intent, intensity, pacing, talking-head priority, coexistence guidance, confidence, and rationale.
+   Also include typographyIntent. Caption is transcript/readability; editorial typography is selective emphasis only.
+   typographyIntent.mode must be one of CAPTION_ONLY, KEYWORD_EMPHASIS, SHORT_HEADLINE, CLAIM, METRIC, CTA, NONE.
+   Do NOT turn the full spoken sentence into an upper headline. Prefer 1-5 meaningful words when emphasis helps.
+   If extra typography would duplicate the caption or clutter talking-head delivery, choose CAPTION_ONLY or NONE.
 
 Input Data:
 - Content Type: ${contentType || 'meta_ads'}
@@ -1186,6 +1190,21 @@ Generate the complete editing plan JSON.`;
                   type: Type.OBJECT,
                   properties: {
                     focalMessage: { type: Type.STRING },
+                    typographyIntent: {
+                      type: Type.OBJECT,
+                      properties: {
+                        mode: {
+                          type: Type.STRING,
+                          enum: ['CAPTION_ONLY', 'KEYWORD_EMPHASIS', 'SHORT_HEADLINE', 'CLAIM', 'METRIC', 'CTA', 'NONE'],
+                        },
+                        emphasisText: { type: Type.STRING, description: '1-5 meaningful words, not a full duplicate of the caption' },
+                        semanticPurpose: { type: Type.STRING },
+                        importance: { type: Type.NUMBER },
+                        confidence: { type: Type.NUMBER },
+                        rationale: { type: Type.STRING },
+                      },
+                      required: ['mode', 'semanticPurpose', 'importance', 'confidence', 'rationale'],
+                    },
                     visualNeed: {
                       type: Type.STRING,
                       enum: ['NONE', 'TEXT_EMPHASIS', 'STRUCTURED_VISUAL', 'AUTHENTIC_EVIDENCE', 'CTA_FOCUS'],

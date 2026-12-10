@@ -25,6 +25,7 @@ import {
 } from './captionEngine';
 import { evaluateSceneComposition } from './sceneCompositionEngine';
 import { calculateEditingRhythmPlan } from './editingRhythmEngine';
+import { resolveTypographyDecision } from './typographyIntent';
 
 /**
   * Mapping B-Roll types by Ad Role (10-stage marketing funnel)
@@ -1185,7 +1186,10 @@ export function enrichSceneWithDecisionEngine(
 ): SceneEditPlan {
   const adRole = mapContentRoleToAdRole(scene.role, scene.caption);
   const brollType = selectBrollTypeForAdRole(adRole, scene.caption, hasUserAsset);
-  const hookText = generatePunchyHookText(scene.headline || scene.caption, adRole, index);
+  const typographyDecision = resolveTypographyDecision(scene, index, totalScenes, allEnrichedScenesSoFar);
+  const hookText = typographyDecision.render && typographyDecision.emphasisText
+    ? typographyDecision.emphasisText
+    : '';
   const textEmphasisWords = extractTextEmphasisWords(scene.caption, hookText);
 
   const duration = scene.end - scene.start;
@@ -1439,7 +1443,7 @@ export function enrichSceneWithDecisionEngine(
   // Step 9.2: Safe-Zone Collision Avoidance & Adaptive Position
   const hasVisualEvidence = Boolean(scene.visual_evidence);
   const hasBroll = Boolean(scene.broll);
-  const hasUpperHeadline = Boolean(hookText || (index === 0 && scene.role === 'hook'));
+  const hasUpperHeadline = typographyDecision.render && Boolean(hookText);
   const caption_adaptive_position = resolveCaptionAdaptivePosition(
     scene,
     hasUpperHeadline,
@@ -1491,6 +1495,15 @@ export function enrichSceneWithDecisionEngine(
     sfxVoiceBalanceStatus,
     sound_effect: sfxName,
     hookText,
+    headline: typographyDecision.render ? hookText : undefined,
+    typographyIntent: scene.aiCreativeIntent?.typographyIntent,
+    typographyMode: typographyDecision.mode,
+    typographyEmphasisText: typographyDecision.emphasisText,
+    typographySemanticPurpose: typographyDecision.semanticPurpose,
+    typographySuppressionReason: typographyDecision.suppressionReason,
+    typographyDuplicationSimilarity: typographyDecision.duplicationSimilarity,
+    typographyDuplicationGuard: typographyDecision.duplicationGuard,
+    typographyDensityReason: typographyDecision.densityReason,
     textEmphasisWords,
     brollTypeUsed: brollRelevance.brollTypeUsed,
     brollSource: brollRelevance.brollSource,

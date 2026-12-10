@@ -350,6 +350,20 @@ export function getPublicHeadline(scene: Partial<SceneEditPlan> | any): string {
   if (!scene) return NATURAL_FALLBACKS.hook;
 
   const role = (scene.adRole || scene.role || 'hook').toLowerCase();
+  const typographyMode = scene.finalRenderContract?.headline?.mode || scene.typographyMode || scene.aiCreativeIntent?.typographyIntent?.mode;
+  const typographyText =
+    scene.finalRenderContract?.headline?.text ||
+    scene.typographyEmphasisText ||
+    scene.aiCreativeIntent?.typographyIntent?.emphasisText;
+
+  if (typographyMode === 'CAPTION_ONLY' || typographyMode === 'NONE' || scene.typographySuppressionReason) {
+    return '';
+  }
+
+  if (typographyText && typeof typographyText === 'string' && typographyText.trim()) {
+    const res = compressHookHeadline(typographyText, role);
+    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
+  }
 
   // 1. Try scene.headline
   if (scene.headline && typeof scene.headline === 'string' && scene.headline.trim()) {
@@ -375,14 +389,18 @@ export function getPublicHeadline(scene: Partial<SceneEditPlan> | any): string {
     if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
   }
 
-  // 5. Try caption extraction
-  if (scene.caption && typeof scene.caption === 'string' && scene.caption.trim()) {
+  // 5. Try caption extraction only for hook/CTA fallback. Regular scenes should stay caption-only unless typography intent approves emphasis.
+  if ((role === 'hook' || role === 'cta' || role === 'offer') && scene.caption && typeof scene.caption === 'string' && scene.caption.trim()) {
     const res = compressHookHeadline(scene.caption, role);
     if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
   }
 
-  // 6. Natural fallback based on role
-  return NATURAL_FALLBACKS[role] || NATURAL_FALLBACKS.hook;
+  // 6. Natural fallback only for opening/closing scenes where editorial text is expected.
+  if (role === 'hook' || role === 'cta' || role === 'offer') {
+    return NATURAL_FALLBACKS[role] || NATURAL_FALLBACKS.hook;
+  }
+
+  return '';
 }
 
 /**

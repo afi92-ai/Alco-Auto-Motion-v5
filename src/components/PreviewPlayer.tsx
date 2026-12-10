@@ -31,6 +31,7 @@ import {
   isEvidenceHoldActive,
   resolveEvidenceSceneForTime,
 } from '../engine/editingRhythmRuntime';
+import { getSpatialPlacementClasses } from '../engine/spatialAnalysisEngine';
 import { VisualTreatmentOverlay } from '../visualTreatments';
 
 interface PreviewPlayerProps {
@@ -605,7 +606,9 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     // Render Upper Hook Headline (Sanitized 3-6 words, Central HOOK_TEXT_STYLE_CONFIG, Pop-in 0.20s, Top Safe Zone)
     const renderUpperHookHeadline = () => {
       if (viewMode === 'raw' || !currentScene) return null;
-      if (!shouldRenderUpperHeadline(currentScene)) return null;
+      const contractHeadline = currentScene.finalRenderContract?.headline;
+      if (contractHeadline && (!contractHeadline.render || contractHeadline.spatialPlacement === 'suppressed')) return null;
+      if (!contractHeadline && !shouldRenderUpperHeadline(currentScene)) return null;
 
       const sceneStart = currentScene.start;
       const sceneEnd = currentScene.end;
@@ -636,7 +639,10 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       const isCloseUpFace = currentScene.talking_head_framing?.framing_mode === 'close_up_impact' ||
         (currentScene.talking_head_framing?.eyeline_y_percent !== undefined && currentScene.talking_head_framing.eyeline_y_percent < 28);
 
-      const topPositionClass = isCloseUpFace ? 'top-3 sm:top-4' : 'top-6 sm:top-8 md:top-10';
+      const contractPlacement = contractHeadline?.spatialPlacement && contractHeadline.spatialPlacement !== 'suppressed'
+        ? getSpatialPlacementClasses(contractHeadline.spatialPlacement)
+        : null;
+      const topPositionClass = contractPlacement?.containerClass || (isCloseUpFace ? 'top-3 sm:top-4' : 'top-6 sm:top-8 md:top-10');
 
       // Pop-in Animation (0.20s ease-out, scale 0.92 -> 1.00, translateY 12px -> 0px, opacity 0 -> 1)
       const animDuration = (fontConfig.animDurationMs || 200) / 1000;
@@ -653,7 +659,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       const scale = sceneElapsed < animDuration ? 0.92 + (1.00 - 0.92) * Math.sin(animProgress * Math.PI / 2) : 1.0;
       const translateY = sceneElapsed < animDuration ? 12 * (1 - Math.sin(animProgress * Math.PI / 2)) : 0;
 
-      let alignClass = 'items-center text-center';
+      let alignClass = contractPlacement?.alignClass || 'items-center text-center';
       if (layout === 'left_editorial') {
         alignClass = 'items-start text-left pl-6 sm:pl-10 pr-12';
       }
@@ -671,7 +677,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
 
       return (
         <div
-          className={`absolute ${topPositionClass} inset-x-0 px-3 sm:px-6 flex flex-col ${alignClass} z-40 pointer-events-none transition-all duration-150`}
+          className={`absolute ${topPositionClass} ${contractPlacement ? '' : 'inset-x-0'} px-3 sm:px-6 flex flex-col ${alignClass} z-40 pointer-events-none transition-all duration-150`}
           style={{
             opacity,
             transform: `translateY(${translateY}px) scale(${scale})`,

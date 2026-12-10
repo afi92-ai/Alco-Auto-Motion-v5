@@ -20,9 +20,11 @@ import {
   AdRole,
   SubjectSpatialAnalysis,
   SpatialRegionId,
+  NormalizedRect,
 } from '../types';
 import type { VisualTreatmentPlan, TreatmentPlacement } from '../visualTreatments/types';
 import { getPublicHeadline } from '../utils/headlineSanitizer';
+import { isRectClearOfProtectedZone } from './spatialAnalysisEngine';
 
 export type PrimaryAttentionElement =
   | 'TALENT_TALKING_HEAD'
@@ -127,6 +129,7 @@ export interface VisualTreatmentLayerDecision {
   startAfterSec: number;
   placement: TreatmentPlacement;
   spatialPlacement?: SpatialRegionId;
+  spatialAnchor?: NormalizedRect;
   reason: string;
 }
 
@@ -243,6 +246,7 @@ function buildSharedCompositionContract(profile: SceneCompositionProfile): Share
   const treatmentAllowed =
     !treatmentSuppressed &&
     !ctaActive &&
+    spatial?.recommendedPlacement !== 'suppressed' &&
     profile.maxVisualLayers > 1 &&
     profile.compositionDensity !== 'MINIMAL';
 
@@ -250,6 +254,9 @@ function buildSharedCompositionContract(profile: SceneCompositionProfile): Share
   let preferredRegion: CompositionRegion = 'UPPER';
   if (spatial && spatial.is_talking_head) {
     switch (spatial.recommendedPlacement) {
+      case 'suppressed':
+        preferredRegion = 'SUBJECT';
+        break;
       case 'upper_left':
         preferredRegion = 'UPPER_LEFT';
         break;
@@ -311,6 +318,8 @@ function buildSharedCompositionContract(profile: SceneCompositionProfile): Share
       maxConcurrentVisualLayers: Math.max(0, profile.maxVisualLayers - 1),
       reason: treatmentAllowed
         ? `Visual treatments allowed via Subject-Aware negative space [${preferredRegion}].`
+        : spatial?.recommendedPlacement === 'suppressed'
+        ? 'Visual treatment suppressed: no heuristic subject-protected negative space is available.'
         : 'Visual treatment is suppressed by the scene attention budget.',
     },
     evidenceAvailability: {
@@ -821,15 +830,23 @@ function hasDuplicateSemanticText(scene: Partial<SceneEditPlan> | any, plan?: Vi
   const treatmentText = getTreatmentText(plan);
   if (!treatmentText) return false;
 
-  const headline = getPublicHeadline(scene).toLowerCase();
-  if (!headline) return false;
+  const comparisonTexts = [
+    getPublicHeadline(scene),
+    scene.typographyEmphasisText,
+    scene.finalRenderContract?.headline?.text,
+    scene.caption,
+  ].filter(Boolean).map((text) => String(text).toLowerCase());
 
   const treatmentWords = new Set(treatmentText.split(/\s+/).filter((w) => w.length >= 4));
-  const headlineWords = headline.split(/\s+/).filter((w) => w.length >= 4);
-  if (headlineWords.length === 0 || treatmentWords.size === 0) return false;
+  if (treatmentWords.size === 0) return false;
 
-  const overlaps = headlineWords.filter((w) => treatmentWords.has(w)).length;
-  return overlaps >= Math.min(2, headlineWords.length);
+  return comparisonTexts.some((text) => {
+    const words = text.split(/\s+/).filter((w) => w.length >= 4);
+    if (words.length === 0) return false;
+    const overlaps = words.filter((w) => treatmentWords.has(w)).length;
+    const overlapRatio = overlaps / Math.max(1, Math.min(words.length, treatmentWords.size));
+    return overlaps >= Math.min(2, words.length) || overlapRatio >= 0.72;
+  });
 }
 
 function isTextHeavyTreatment(plan?: VisualTreatmentPlan): boolean {
@@ -857,6 +874,122 @@ function toTreatmentPlacement(region: CompositionRegion): TreatmentPlacement {
   if (region === 'SIDE_LEFT') return 'SIDE_LEFT';
   if (region === 'SIDE_RIGHT') return 'SIDE_RIGHT';
   return 'UPPER_THIRD';
+}
+
+function toCompositionRegion(region?: SpatialRegionId): CompositionRegion {
+  if (region === 'upper_left') return 'UPPER_LEFT';
+  if (region === 'upper_right') return 'UPPER_RIGHT';
+  if (region === 'side_left') return 'SIDE_LEFT';
+  if (region === 'side_right') return 'SIDE_RIGHT';
+  if (region === 'lower_safe') return 'LOWER';
+  if (region === 'center') return 'CENTER';
+  return 'UPPER';
+}
+
+function estimateTextFit(
+  text: string,
+  anchor: NormalizedRect | undefined,
+  category: 'headline' | 'compact_card' | 'large_card',
+  spatial?: SubjectSpatialAnalysis
+): { fits: boolean; reason: string } {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return { fits: true, reason: 'No text payload requires spatial fit.' };
+  if (!anchor) return { fits: false, reason: 'No validated negative-space anchor is available.' };
+
+  const fontHeightPct = category === 'headline' ? 5.2 : category === 'compact_card' ? 4.4 : 5.8;
+  const maxCharsPerLine = Math.max(8, Math.floor(anchor.width * (category === 'headline' ? 1.35 : 1.05)));
+  const estimatedLines = Math.max(1, Math.ceil(clean.length / maxCharsPerLine));
+  const requiredHeight = estimatedLines * fontHeightPct + (category === 'large_card' ? 7 : 4);
+  const fitsWidth = clean.length <= maxCharsPerLine * (category === 'headline' ? 2 : 4);
+  const fitsHeight = requiredHeight <= anchor.height;
+  const clearOfHead = !spatial?.is_talking_head || isRectClearOfProtectedZone(anchor, spatial.headProtectedRegion, 0);
+
+  return {
+    fits: fitsWidth && fitsHeight && clearOfHead,
+    reason: `Estimated ${category} fit: chars=${clean.length}, lines=${estimatedLines}, region=${Math.round(anchor.width)}x${Math.round(anchor.height)}%, requiredHeight=${Math.round(requiredHeight)}%, subjectProtectedClear=${clearOfHead}.`,
+  };
+}
+
+function findValidatedAnchor(
+  spatial: SubjectSpatialAnalysis | undefined,
+  preferred: SpatialRegionId | undefined,
+  text: string,
+  category: 'headline' | 'compact_card' | 'large_card'
+): { placement: SpatialRegionId; anchor?: NormalizedRect; fit: ReturnType<typeof estimateTextFit> } {
+  if (!spatial) {
+    return {
+      placement: preferred || 'upper',
+      anchor: undefined,
+      fit: { fits: true, reason: 'No spatial analysis available; legacy placement retained.' },
+    };
+  }
+
+  const candidates = [
+    preferred,
+    spatial.recommendedPlacement,
+    ...(spatial.alternativePlacements || []),
+    'lower_safe',
+  ].filter(Boolean) as SpatialRegionId[];
+  const uniqueCandidates = Array.from(new Set(candidates));
+
+  for (const placement of uniqueCandidates) {
+    if (placement === 'suppressed') continue;
+    const region = spatial.availableNegativeSpaces.find((space) => space.region === placement);
+    if (!region) continue;
+    const fit = estimateTextFit(text, region.bounds, category, spatial);
+    if (fit.fits) {
+      return { placement, anchor: region.bounds, fit };
+    }
+  }
+
+  return {
+    placement: 'suppressed',
+    anchor: undefined,
+    fit: {
+      fits: false,
+      reason: `No heuristic subject-protected negative-space region can fit ${category} text without intersecting the estimated head rectangle.`,
+    },
+  };
+}
+
+export function getHeadlineCompositionDecision(
+  scene: Partial<SceneEditPlan> | any
+): {
+  render: boolean;
+  spatialPlacement?: SpatialRegionId;
+  spatialAnchor?: NormalizedRect;
+  reason: string;
+} {
+  const headline = getPublicHeadline(scene);
+  if (!headline) {
+    return { render: false, reason: 'No public headline text is available.' };
+  }
+
+  const spatial = scene?.composition_profile?.spatialAnalysis || scene?.spatial_analysis;
+  if (!spatial?.is_talking_head) {
+    return {
+      render: true,
+      spatialPlacement: spatial?.recommendedPlacement || 'upper',
+      spatialAnchor: spatial?.availableNegativeSpaces?.find((space: any) => space.region === (spatial?.recommendedPlacement || 'upper'))?.bounds,
+      reason: 'Headline uses legacy/top placement because no talking-head protected region is active.',
+    };
+  }
+
+  const fit = findValidatedAnchor(spatial, spatial.recommendedPlacement, headline, 'headline');
+  if (fit.placement === 'suppressed') {
+    return {
+      render: false,
+      spatialPlacement: 'suppressed',
+      reason: `Subject-Aware Protection: Upper headline suppressed because no heuristic subject-protected region fits the text. ${fit.fit.reason}`,
+    };
+  }
+
+  return {
+    render: true,
+    spatialPlacement: fit.placement,
+    spatialAnchor: fit.anchor,
+    reason: `Headline placed in heuristic subject-protected negative space. ${fit.fit.reason}`,
+  };
 }
 
 export function getVisualTreatmentCompositionDecision(
@@ -893,12 +1026,35 @@ export function getVisualTreatmentCompositionDecision(
   }
 
   const spatial = profile.spatialAnalysis || scene.spatial_analysis;
+  const treatmentText = getTreatmentText(plan) || getPublicHeadline(scene) || plan.template;
+  const treatmentCategory = plan.template === 'KEYWORD_POP' || plan.template === 'CLAIM_CARD'
+    ? 'compact_card'
+    : 'large_card';
+  const preferredSpatial = spatial?.recommendedPlacement;
+  const validatedTreatmentRegion = findValidatedAnchor(
+    spatial,
+    preferredSpatial,
+    treatmentText,
+    treatmentCategory
+  );
+  if (spatial?.is_talking_head && validatedTreatmentRegion.placement === 'suppressed') {
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: 'CENTER',
+      spatialPlacement: 'suppressed',
+      reason: `Subject-Aware Protection: Visual treatment suppressed because no validated negative-space region fits. ${validatedTreatmentRegion.fit.reason}`,
+    };
+  }
+
   // If dominant talent occupies frame with minimal negative space, suppress large multi-line list / flow overlays
   if (spatial?.isCloseUpOrDominant && (plan.template === 'ANIMATED_LIST' || plan.template === 'ICON_NETWORK' || plan.template === 'BEFORE_AFTER')) {
     return {
       render: false,
       startAfterSec: 0,
       placement: 'LOWER_THIRD',
+      spatialPlacement: validatedTreatmentRegion.placement,
+      spatialAnchor: validatedTreatmentRegion.anchor,
       reason: 'Subject-Aware Protection: Dominant close-up talent requires clean talking-head delivery without large occluding graphics.',
     };
   }
@@ -916,7 +1072,8 @@ export function getVisualTreatmentCompositionDecision(
       render: false,
       startAfterSec,
       placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
-      spatialPlacement: spatial?.recommendedPlacement,
+      spatialPlacement: validatedTreatmentRegion.placement,
+      spatialAnchor: validatedTreatmentRegion.anchor,
       reason: 'Hook temporal ownership is active; visual treatment waits until the focal lock releases.',
     };
   }
@@ -926,13 +1083,27 @@ export function getVisualTreatmentCompositionDecision(
       render: false,
       startAfterSec,
       placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
-      spatialPlacement: spatial?.recommendedPlacement,
+      spatialPlacement: validatedTreatmentRegion.placement,
+      spatialAnchor: validatedTreatmentRegion.anchor,
       reason: 'Text-heavy treatment duplicates the upper headline while talking-head delivery is primary.',
     };
   }
 
+  if (duplicateText && textHeavy) {
+    return {
+      render: false,
+      startAfterSec,
+      placement: toTreatmentPlacement(shared.treatmentAvailability.preferredRegion),
+      spatialPlacement: validatedTreatmentRegion.placement,
+      spatialAnchor: validatedTreatmentRegion.anchor,
+      reason: 'Semantic occupancy guard: text-oriented treatment duplicates caption or approved editorial typography.',
+    };
+  }
+
   let resolvedPlacement: TreatmentPlacement = plan.placement;
-  if (shared.treatmentAvailability.preferredRegion) {
+  if (spatial?.is_talking_head) {
+    resolvedPlacement = toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement));
+  } else if (shared.treatmentAvailability.preferredRegion) {
     resolvedPlacement = toTreatmentPlacement(shared.treatmentAvailability.preferredRegion);
   } else if (hasUpperHeadline && textHeavy) {
     resolvedPlacement = toTreatmentPlacement(shared.treatmentAvailability.preferredRegion);
@@ -942,10 +1113,11 @@ export function getVisualTreatmentCompositionDecision(
     render: true,
     startAfterSec,
     placement: resolvedPlacement,
-    spatialPlacement: spatial?.recommendedPlacement,
+    spatialPlacement: spatial?.is_talking_head ? validatedTreatmentRegion.placement : spatial?.recommendedPlacement,
+    spatialAnchor: validatedTreatmentRegion.anchor,
     reason: startAfterSec > 0
-      ? 'Visual treatment is allowed after the hook-owned opening window.'
-      : 'Visual treatment is placed in safe negative space by the subject-aware composition engine.',
+      ? `Visual treatment is allowed after the hook-owned opening window. ${validatedTreatmentRegion.fit.reason}`
+      : `Visual treatment is placed in heuristic subject-protected negative space by the composition engine. ${validatedTreatmentRegion.fit.reason}`,
   };
 }
 

@@ -527,6 +527,14 @@ export type AiTreatmentFamilySuggestion =
 export type AiMotionIntent = 'STATIC' | 'SUBTLE_PUSH' | 'PUNCH' | 'PAN' | 'REVEAL' | 'HOLD';
 export type AiPacingIntent = 'CALM' | 'BALANCED' | 'FAST' | 'HOLD_FOR_READABILITY';
 export type AiTalkingHeadPriority = 'LOW' | 'MEDIUM' | 'HIGH';
+export type TypographyIntentMode =
+  | 'CAPTION_ONLY'
+  | 'KEYWORD_EMPHASIS'
+  | 'SHORT_HEADLINE'
+  | 'CLAIM'
+  | 'METRIC'
+  | 'CTA'
+  | 'NONE';
 export type AiCoexistenceGuidance =
   | 'AVOID_COMPETING_TEXT'
   | 'PRESERVE_TALKING_HEAD'
@@ -537,6 +545,14 @@ export type AiDecisionSurvivalStatus = 'PRESERVED' | 'MODIFIED_BY_GUARDRAIL' | '
 
 export interface AiCreativeIntent {
   focalMessage?: string;
+  typographyIntent?: {
+    mode: TypographyIntentMode;
+    emphasisText?: string;
+    semanticPurpose?: string;
+    importance?: number;
+    confidence?: number;
+    rationale?: string;
+  };
   visualNeed?: AiVisualNeed;
   visualPurpose?: VisualPurpose;
   restraintRecommended?: boolean;
@@ -613,9 +629,15 @@ export interface FinalSceneRenderContract {
   headline?: {
     render: boolean;
     text?: string;
+    mode?: TypographyIntentMode;
+    semanticPurpose?: string;
+    suppressionReason?: string;
+    duplicationSimilarity?: number;
+    duplicationGuard?: 'PASSED' | 'DOWNGRADED_TO_CAPTION_ONLY' | 'SUPPRESSED';
     style?: HookTextStyle;
     layout?: HookTextLayout;
     spatialPlacement?: SpatialRegionId;
+    spatialAnchor?: NormalizedRect;
   };
   captions?: {
     caption: string;
@@ -658,6 +680,14 @@ export interface SceneEditPlan {
   role: ContentRole;
   aiCreativeIntent?: AiCreativeIntent;
   aiDecisionSurvival?: AiDecisionSurvivalTrace;
+  typographyIntent?: AiCreativeIntent['typographyIntent'];
+  typographyMode?: TypographyIntentMode;
+  typographyEmphasisText?: string;
+  typographySemanticPurpose?: string;
+  typographySuppressionReason?: string;
+  typographyDuplicationSimilarity?: number;
+  typographyDuplicationGuard?: 'PASSED' | 'DOWNGRADED_TO_CAPTION_ONLY' | 'SUPPRESSED';
+  typographyDensityReason?: string;
   adRole?: AdRole;
   brollNeedScore?: number;
   brollNeedReasons?: string[];
@@ -1217,6 +1247,16 @@ export interface RenderParityDiagnostics {
   hookText?: string;
   hookSafeZone?: 'top_safe' | 'mid_safe' | 'face_protected';
   hookBlockedByFace?: boolean;
+  subjectSafetyMethod?: 'none' | 'heuristic_subject_estimate';
+  subjectProtectedRegionUsed?: boolean;
+  subjectProtectionIsFaceDetection?: boolean;
+  subjectProtectionReason?: string;
+  typographyModePerScene?: string;
+  editorialTypographyRenderedCount?: number;
+  typographyDensity?: string;
+  consecutiveEmphasisMax?: number;
+  typographySuppressionReasons?: string[];
+  semanticDuplicationGuardSummary?: string;
   hookHeadlineVisible?: boolean;
   hookHeadlineText?: string;
   hookFontFamily?: string;

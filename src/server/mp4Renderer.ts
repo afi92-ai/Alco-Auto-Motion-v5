@@ -520,6 +520,46 @@ function getVisualTreatmentCounterBucket(plan: VisualTreatmentPlan): 'typography
   return 'typography';
 }
 
+function buildAssPositionFromSpatial(
+  placement?: string,
+  anchor?: { x: number; y: number; width: number; height: number },
+  playWidth: number = 720,
+  playHeight: number = 1280
+): string {
+  if (anchor && anchor.width > 0 && anchor.height > 0) {
+    const x = Math.round(((anchor.x + anchor.width / 2) / 100) * playWidth);
+    const y = Math.round(((anchor.y + anchor.height / 2) / 100) * playHeight);
+    const alignment = placement === 'upper_left' || placement === 'side_left'
+      ? 7
+      : placement === 'upper_right' || placement === 'side_right'
+      ? 9
+      : placement === 'lower_safe'
+      ? 2
+      : placement === 'center'
+      ? 5
+      : 8;
+    return `{\\an${alignment}\\pos(${x},${y})}`;
+  }
+
+  switch (placement) {
+    case 'upper_left':
+      return '{\\an7\\pos(72,145)}';
+    case 'upper_right':
+      return '{\\an9\\pos(648,145)}';
+    case 'side_left':
+      return '{\\an7\\pos(72,430)}';
+    case 'side_right':
+      return '{\\an9\\pos(648,430)}';
+    case 'lower_safe':
+      return '{\\an2\\pos(360,930)}';
+    case 'center':
+      return '{\\an5\\pos(360,600)}';
+    case 'upper':
+    default:
+      return '{\\an8\\pos(360,210)}';
+  }
+}
+
 function buildVisualTreatmentAssText(plan: VisualTreatmentPlan): string | null {
   const p: any = plan.params || {};
 
@@ -566,7 +606,8 @@ function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmen
   const text = buildVisualTreatmentAssText(plan);
   if (!text) return null;
 
-  const decision = getVisualTreatmentCompositionDecision(scene, plan);
+  const contractDecision = scene.finalRenderContract?.visualTreatment;
+  const decision = contractDecision || getVisualTreatmentCompositionDecision(scene, plan);
   if (!decision.render) return null;
 
   const style = getVisualTreatmentLayerStyle(plan);
@@ -576,14 +617,22 @@ function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmen
   const vtEnd = Math.min(end, vtStart + duration);
   if (vtEnd <= vtStart + 0.3) return null;
 
-  const placement = decision.placement || plan.placement;
-  const alignment = placement === 'LOWER_THIRD'
-    ? '{\\an2\\pos(360,930)}'
-    : placement === 'UPPER_THIRD'
-    ? '{\\an8\\pos(360,210)}'
-    : placement === 'FULL_SCREEN'
-    ? '{\\an5\\pos(360,600)}'
-    : '{\\an5\\pos(360,560)}';
+  const placement = decision.spatialPlacement || (
+    decision.placement === 'LOWER_THIRD'
+      ? 'lower_safe'
+      : decision.placement === 'CENTER' || decision.placement === 'FULL_SCREEN'
+      ? 'center'
+      : decision.placement === 'UPPER_LEFT'
+      ? 'upper_left'
+      : decision.placement === 'UPPER_RIGHT'
+      ? 'upper_right'
+      : decision.placement === 'SIDE_LEFT'
+      ? 'side_left'
+      : decision.placement === 'SIDE_RIGHT'
+      ? 'side_right'
+      : 'upper'
+  );
+  const alignment = buildAssPositionFromSpatial(placement, decision.spatialAnchor, 720, 1280);
   const anim = '{\\fad(100,160)\\fscx104\\fscy104\\t(0,180,\\fscx100\\fscy100)}';
 
   return {
@@ -614,6 +663,10 @@ export function generateAssSubtitles(
   hookText: string;
   hookSafeZone: 'top_safe' | 'mid_safe' | 'face_protected';
   hookBlockedByFace: boolean;
+  subjectSafetyMethod: 'none' | 'heuristic_subject_estimate';
+  subjectProtectedRegionUsed: boolean;
+  subjectProtectionIsFaceDetection: boolean;
+  subjectProtectionReason: string;
   hookHeadlineVisible: boolean;
   hookHeadlineText: string;
   hookFontFamily: string;
@@ -628,6 +681,8 @@ export function generateAssSubtitles(
   let hookText = '';
   let hookSafeZone: 'top_safe' | 'mid_safe' | 'face_protected' = 'top_safe';
   let hookBlockedByFace = false;
+  let subjectProtectedRegionUsed = false;
+  let subjectProtectionReason = 'No talking-head protected region was applied to the rendered headline/treatment.';
 
   let firstHookFontFamily = 'Bricolage Grotesque';
   let firstHookFontResolved = true;
@@ -650,18 +705,18 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Bricolage Grotesque,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,205,1
+Style: Default,Bricolage Grotesque,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,205,1
 Style: Hook,Anton,44,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,4.2,1.8,2,30,30,205,1
 Style: Highlight,Sora,40,&H0000E5FF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,205,1
-Style: Caption_Lower,Bricolage Grotesque,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,205,1
-Style: Caption_CenterLow,Bricolage Grotesque,38,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,360,1
-Style: Caption_UpperLow,Bricolage Grotesque,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,510,1
+Style: Caption_Lower,Bricolage Grotesque,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,205,1
+Style: Caption_CenterLow,Bricolage Grotesque,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,360,1
+Style: Caption_UpperLow,Bricolage Grotesque,38,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,510,1
 Style: Caption_Hook,Anton,44,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,4.2,1.8,2,30,30,205,1
 Style: Caption_Proof,Sora,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.8,1.5,2,30,30,205,1
 Style: Caption_CTA,Bricolage Grotesque,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,4.0,1.6,2,30,30,205,1
 Style: Caption_Subdued,Plus Jakarta Sans,32,&H00E2E8F0,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.0,1.0,2,30,30,205,1
-Style: Caption_Compact,Bricolage Grotesque,32,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.2,1.2,2,30,30,205,1
-Style: Caption_Minimal,Bricolage Grotesque,28,&H00CBD5E1,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,2.8,1.0,2,30,30,205,1
+Style: Caption_Compact,Bricolage Grotesque,34,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,3.2,1.2,2,30,30,205,1
+Style: Caption_Minimal,Bricolage Grotesque,30,&H00CBD5E1,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,2.8,1.0,2,30,30,205,1
 Style: Caption_Emphasized,Bricolage Grotesque,44,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,4.2,1.8,2,30,30,205,1
 Style: UpperHeadline_CleanCreator,${cfgCleanCreator.assFontName},${cfgCleanCreator.fontSize.assPt},${cfgCleanCreator.baseTextColorHex},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,${cfgCleanCreator.strokeAss.outline},${cfgCleanCreator.strokeAss.shadow},8,48,48,130,1
 Style: UpperHeadlineFaceProtected_CleanCreator,${cfgCleanCreator.assFontName},${cfgCleanCreator.fontSize.assPtFaceProtected},${cfgCleanCreator.baseTextColorHex},&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,-1,0,1,${cfgCleanCreator.strokeAss.outline},${cfgCleanCreator.strokeAss.shadow},8,48,48,260,1
@@ -691,6 +746,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       hookText,
       hookSafeZone,
       hookBlockedByFace,
+      subjectSafetyMethod: 'none',
+      subjectProtectedRegionUsed: false,
+      subjectProtectionIsFaceDetection: false,
+      subjectProtectionReason,
       hookHeadlineVisible: false,
       hookHeadlineText: '',
       hookFontFamily: firstHookFontFamily,
@@ -708,7 +767,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     const isProof = scene.role === 'proof' || scene.adRole === 'proof' || (scene.role as string) === 'social_proof' || (scene.role as string) === 'metric_proof';
     const isCTA = scene.role === 'cta' || scene.adRole === 'cta' || scene.adRole === 'offer';
 
-    const hasUpperHeadline = shouldRenderUpperHeadline(scene);
+    const contractHeadline = scene.finalRenderContract?.headline;
+    const hasUpperHeadline = contractHeadline
+      ? Boolean(contractHeadline.render && contractHeadline.spatialPlacement !== 'suppressed')
+      : shouldRenderUpperHeadline(scene);
     const canRenderInternalLayer = shouldRenderInternalLayer(scene.brollFormat || '', hasUpperHeadline, scene);
 
     // 1a. Internal B-roll format layers on Layer 2 (Only if canRenderInternalLayer is true)
@@ -755,7 +817,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if (hasUpperHeadline) {
       const punchyUpperText = formatPublicAssHeadline(scene);
       if (punchyUpperText) {
-        const animatedHeadlineText = `{\\fscx118\\fscy118\\t(0,180,\\fscx100\\fscy100)}{\\fad(90,140)}${punchyUpperText}`;
+        const spatialOverride = contractHeadline
+          ? buildAssPositionFromSpatial(contractHeadline.spatialPlacement, contractHeadline.spatialAnchor, playWidth, playHeight)
+          : '';
+        const animatedHeadlineText = `${spatialOverride}{\\fscx118\\fscy118\\t(0,180,\\fscx100\\fscy100)}{\\fad(90,140)}${punchyUpperText}`;
         const headlineStart = start;
         const headlineEnd = Math.min(end, start + 2.8);
 
@@ -773,7 +838,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if (isHook || !hookTypographyRendered) {
           hookTypographyRendered = true;
           hookText = punchyUpperText.replace(/\{[^}]+\}/g, '').trim();
-          hookSafeZone = isCloseUpFace ? 'face_protected' : 'top_safe';
+          subjectProtectedRegionUsed = Boolean(contractHeadline?.spatialAnchor || scene.spatial_analysis?.headProtectedRegion);
+          subjectProtectionReason = subjectProtectedRegionUsed
+            ? 'Heuristic subject protected region informed final ASS headline placement; no pixel-level face detection was performed.'
+            : 'Platform safe-zone placement used without a subject protected region.';
+          hookSafeZone = subjectProtectedRegionUsed ? 'face_protected' : isCloseUpFace ? 'face_protected' : 'top_safe';
           hookBlockedByFace = false;
 
           const currentCfg = HOOK_TEXT_STYLE_CONFIG[hookStyle] || HOOK_TEXT_STYLE_CONFIG.clean_creator;
@@ -894,6 +963,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     hookText,
     hookSafeZone,
     hookBlockedByFace,
+    subjectSafetyMethod: subjectProtectedRegionUsed ? 'heuristic_subject_estimate' : 'none',
+    subjectProtectedRegionUsed,
+    subjectProtectionIsFaceDetection: false,
+    subjectProtectionReason,
     hookHeadlineVisible: hookTypographyRendered,
     hookHeadlineText: hookText || '',
     hookFontFamily: firstHookFontFamily,
@@ -2950,6 +3023,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         finalVisualDecision: scene.visualDecision,
         finalVisualTreatment: scene.visual_treatment?.template || scene.visual_treatment?.family || 'none',
         treatmentRendered: Boolean(contract?.visualTreatment?.render),
+        typographyMode: contract?.headline?.mode || scene.typographyMode || 'NONE',
+        editorialTypographyRendered: Boolean(contract?.headline?.render),
+        emphasisText: contract?.headline?.text || scene.typographyEmphasisText || '',
+        captionText: scene.caption || '',
+        semanticDuplicationGuard: contract?.headline?.duplicationGuard || scene.typographyDuplicationGuard || 'PASSED',
+        duplicationSimilarity: contract?.headline?.duplicationSimilarity ?? scene.typographyDuplicationSimilarity ?? 0,
+        typographySuppressionReason: contract?.headline?.suppressionReason || scene.typographySuppressionReason || '',
         finalMotion: scene.motion,
         restraintRecommended: Boolean(contract?.restraint?.recommended),
         talkingHeadPriority: contract?.restraint?.talkingHeadPriority,
@@ -2997,6 +3077,27 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const restraintContractMatch = contractSceneTrace.every((item, idx) =>
       item.restraintRecommended === Boolean(scenes[idx].finalRenderContract?.restraint?.recommended)
     );
+    const editorialTypographyScenes = contractSceneTrace.filter((item) => item.editorialTypographyRendered);
+    let consecutiveEmphasisMax = 0;
+    let currentConsecutiveEmphasis = 0;
+    contractSceneTrace.forEach((item) => {
+      if (item.editorialTypographyRendered) {
+        currentConsecutiveEmphasis++;
+        consecutiveEmphasisMax = Math.max(consecutiveEmphasisMax, currentConsecutiveEmphasis);
+      } else {
+        currentConsecutiveEmphasis = 0;
+      }
+    });
+    const typographyModePerScene = contractSceneTrace
+      .map((item) => `Scene ${item.sceneIndex}: ${item.typographyMode}${item.emphasisText ? ` "${item.emphasisText}"` : ''}`)
+      .join(' | ');
+    const typographySuppressionReasons = contractSceneTrace
+      .filter((item) => item.typographySuppressionReason)
+      .map((item) => `Scene ${item.sceneIndex}: ${item.typographySuppressionReason}`);
+    const semanticDuplicationGuardSummary = contractSceneTrace
+      .map((item) => `Scene ${item.sceneIndex}: ${item.semanticDuplicationGuard} (${Number(item.duplicationSimilarity || 0).toFixed(2)})`)
+      .join(' | ');
+    const typographyDensity = `${editorialTypographyScenes.length}/${contractSceneTrace.length} editorial typography scenes; max consecutive=${consecutiveEmphasisMax}`;
 
     const renderParity: RenderParityDiagnostics = {
       sourceMatched: !usedSyntheticFallback,
@@ -3133,6 +3234,16 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       hookText: assResult.hookText || undefined,
       hookSafeZone: assResult.hookSafeZone,
       hookBlockedByFace: assResult.hookBlockedByFace,
+      subjectSafetyMethod: assResult.subjectSafetyMethod,
+      subjectProtectedRegionUsed: assResult.subjectProtectedRegionUsed,
+      subjectProtectionIsFaceDetection: assResult.subjectProtectionIsFaceDetection,
+      subjectProtectionReason: assResult.subjectProtectionReason,
+      typographyModePerScene,
+      editorialTypographyRenderedCount: editorialTypographyScenes.length,
+      typographyDensity,
+      consecutiveEmphasisMax,
+      typographySuppressionReasons,
+      semanticDuplicationGuardSummary,
       hookHeadlineVisible: assResult.hookHeadlineVisible,
       hookHeadlineText: assResult.hookHeadlineText,
       hookFontFamily: assResult.hookFontFamily,

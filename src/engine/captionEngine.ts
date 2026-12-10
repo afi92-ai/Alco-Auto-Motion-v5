@@ -923,29 +923,29 @@ export function calculateCaptionFontSize(
   }
 
   // Scale font size based on lines & word count
-  let assPt = 40;
-  let previewPx = 16;
+  let assPt = 42;
+  let previewPx = 17;
 
   if (lineCount <= 1) {
     if (wordCount <= 3) {
-      assPt = isHookMode ? 46 : 42;
-      previewPx = isHookMode ? 20 : 18;
+      assPt = isHookMode ? 46 : 44;
+      previewPx = isHookMode ? 20 : 19;
     } else {
-      assPt = 40;
-      previewPx = 16;
+      assPt = 42;
+      previewPx = 17;
     }
   } else if (lineCount === 2) {
     if (wordCount <= 6) {
+      assPt = 40;
+      previewPx = 16;
+    } else {
       assPt = 38;
       previewPx = 15;
-    } else {
-      assPt = 36;
-      previewPx = 14;
     }
   } else {
     // 3 lines
-    assPt = 32;
-    previewPx = 13;
+    assPt = 34;
+    previewPx = 14;
   }
 
   // Mode adjustments
@@ -953,8 +953,8 @@ export function calculateCaptionFontSize(
     assPt = Math.min(assPt, 36);
     previewPx = Math.min(previewPx, 14);
   } else if (isCtaMode) {
-    assPt = Math.max(assPt, 38);
-    previewPx = Math.max(previewPx, 16);
+    assPt = Math.max(assPt, 40);
+    previewPx = Math.max(previewPx, 17);
   }
 
   return {
