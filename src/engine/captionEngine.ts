@@ -8,6 +8,7 @@ import {
   SpeechTimingSource,
   CaptionTimingValidationResult,
 } from '../types';
+import { sanitizeCaptionText } from '../utils/headlineSanitizer';
 
 // Stopwords in Indonesian and English that should NEVER be highlighted
 const STOPWORDS = new Set([
@@ -293,9 +294,7 @@ export function generateWordTimings(
   sceneRole?: ContentRole
 ): WordTiming[] {
   const words = (captionText || '').split(/\s+/).filter(Boolean);
-  if (words.length === 0) return [];
-
-  const safeDuration = Math.max(0.2, duration);
+  if (words.length === 0 || !Number.isFinite(duration) || duration <= 0) return [];
   const normalizedHighlights = highlightWords.map((w) =>
     w.toUpperCase().replace(/[^A-Z0-9]/g, '')
   );
@@ -323,10 +322,9 @@ export function generateWordTimings(
 
   let currentOffset = 0;
   return words.map((rawWord, idx) => {
-    const wordShare = (weights[idx] / totalWeight) * safeDuration;
-    const startOffset = Number(currentOffset.toFixed(2));
-    const endOffset = Number(Math.min(safeDuration, currentOffset + wordShare).toFixed(2));
-    currentOffset += wordShare;
+    const startOffset = (currentOffset / totalWeight) * duration;
+    currentOffset += weights[idx];
+    const endOffset = idx === words.length - 1 ? duration : (currentOffset / totalWeight) * duration;
 
     const cleanWord = rawWord.toUpperCase().replace(/[^A-Z0-9]/g, '');
     const isHighlight =
@@ -556,112 +554,150 @@ export function calculateCaptionLineWrapping(
   return lines;
 }
 
+type SceneCaptionTimingInput = Partial<Pick<import('../types').SceneEditPlan,
+  'start' | 'end' | 'caption' | 'speech_start' | 'speech_end' | 'speech_duration' |
+  'speech_timing_source' | 'word_timings_source' | 'word_timings' | 'word_timing_origin' |
+  'caption_display_mode' | 'caption_grammar' | 'role' | 'highlight_words' |
+  'visual_evidence' | 'finalRenderContract'
+>>;
+
 export interface ResolvedSceneSpeechTiming {
   speechStart: number;
   speechEnd: number;
   speechDuration: number;
   timingSource: SpeechTimingSource;
+  conflict?: { reason: string; startOffset: number; endOffset: number };
 }
 
-/**
- * Resolves scene speech timing without equating scene duration with actual speech timing without evidence.
- */
-export function resolveSceneSpeechTiming(scene: {
-  start?: number;
-  end?: number;
-  speech_start?: number;
-  speech_end?: number;
-  speech_duration?: number;
-  speech_timing_source?: SpeechTimingSource;
-  word_timings_source?: 'actual_word' | 'estimated';
-  word_timings?: WordTiming[];
-  finalRenderContract?: {
-    timing?: {
-      speechStart?: number;
-      speechEnd?: number;
-      speechDuration?: number;
-      timingSource?: SpeechTimingSource;
-    };
-    captions?: {
-      timingSource?: SpeechTimingSource;
-      wordTimings?: WordTiming[];
-    };
-  };
-}): ResolvedSceneSpeechTiming {
-  const sceneStart = Number(scene?.start ?? 0);
-  const sceneEnd = Number(scene?.end ?? sceneStart + 3);
-  const sceneDur = Math.max(0.1, sceneEnd - sceneStart);
+function validateWordIntervals(text: string, timings: WordTiming[] | undefined, duration = Infinity) {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (!Array.isArray(timings) || timings.length !== words.length || timings.length === 0) {
+    return 'Word timing count differs from caption word count';
+  }
+  const normalizeWord = (word: string) =>
+    word.toLowerCase().replace(/^\p{P}+|\p{P}+$/gu, '') || word.toLowerCase();
+  for (const [index, timing] of timings.entries()) {
+    if (!timing || typeof timing.word !== 'string' || normalizeWord(timing.word) !== normalizeWord(words[index])) {
+      return 'Word timing text differs at word ' + (index + 1);
+    }
+    const { startOffset, endOffset } = timing;
+    if (!Number.isFinite(startOffset) || !Number.isFinite(endOffset) ||
+        startOffset < 0 || endOffset <= startOffset || endOffset > duration) {
+      return 'Invalid offsets for word ' + (index + 1) + ' (' + timing.word + '): ' +
+        startOffset + 's–' + endOffset + 's within a ' + duration + 's interval';
+    }
+    if (index > 0 && startOffset < timings[index - 1].endOffset) {
+      return 'Word ' + (index + 1) + ' (' + timing.word + ') starts at ' + startOffset +
+        's before the preceding word ends at ' + timings[index - 1].endOffset + 's';
+    }
+  }
+}
 
-  const wordTimings = scene?.finalRenderContract?.captions?.wordTimings || scene?.word_timings;
-  const hasValidWordTimings =
-    Array.isArray(wordTimings) &&
-    wordTimings.length > 0 &&
-    wordTimings.every(
-      (wt, idx) =>
-        typeof wt?.startOffset === 'number' &&
-        typeof wt?.endOffset === 'number' &&
-        wt.endOffset >= wt.startOffset &&
-        (idx === 0 || wt.startOffset >= wordTimings[idx - 1].startOffset - 0.02)
-    );
+function getSceneWordTimings(scene: SceneCaptionTimingInput) {
+  return scene.word_timings ?? scene.finalRenderContract?.captions?.wordTimings;
+}
 
-  const explicitSource =
-    scene?.finalRenderContract?.captions?.timingSource ||
-    scene?.finalRenderContract?.timing?.timingSource ||
-    scene?.speech_timing_source;
+export function getActualWordOrigin(scene: SceneCaptionTimingInput) {
+  return scene.word_timing_origin ?? scene.finalRenderContract?.captions?.wordTimingOrigin ??
+    scene.finalRenderContract?.timing?.start ?? scene.start ?? 0;
+}
 
-  let timingSource: SpeechTimingSource = 'estimated';
-  if (explicitSource === 'actual_word' && hasValidWordTimings) {
-    timingSource = 'actual_word';
-  } else if (scene?.word_timings_source === 'actual_word' && hasValidWordTimings) {
-    timingSource = 'actual_word';
-  } else if (explicitSource === 'actual_speech') {
-    timingSource = 'actual_speech';
+/** Absolute speech bounds. Actual word offsets are stored relative to their original scene start. */
+export function resolveSceneSpeechTiming(scene: SceneCaptionTimingInput): ResolvedSceneSpeechTiming {
+  const sceneStart = scene.start ?? 0;
+  const sceneEnd = scene.end ?? sceneStart;
+  const contract = scene.finalRenderContract;
+  const explicitSource = scene.speech_timing_source ?? contract?.timing.timingSource ?? contract?.captions?.timingSource;
+  const timingSource: SpeechTimingSource = scene.word_timings_source === 'actual_word' || explicitSource === 'actual_word'
+    ? 'actual_word' : explicitSource ?? 'estimated';
+  const result = (speechStart: number, speechEnd: number) => ({
+    speechStart, speechEnd, speechDuration: speechEnd - speechStart, timingSource,
+  });
+  const failure = (reason: string, startOffset: number, endOffset: number) => ({
+    ...result(Number.isFinite(sceneStart) ? sceneStart : 0, Number.isFinite(sceneStart) ? sceneStart : 0),
+    conflict: { reason, startOffset, endOffset },
+  });
+  if (!Number.isFinite(sceneStart) || !Number.isFinite(sceneEnd) || sceneEnd <= sceneStart) {
+    return failure('Scene has no finite positive caption interval', 0, sceneEnd - sceneStart);
   }
 
-  const rawSpeechStart =
-    typeof scene?.finalRenderContract?.timing?.speechStart === 'number'
-      ? scene.finalRenderContract.timing.speechStart
-      : typeof scene?.speech_start === 'number'
-      ? scene.speech_start
-      : sceneStart;
-
-  const rawSpeechEnd =
-    typeof scene?.finalRenderContract?.timing?.speechEnd === 'number'
-      ? scene.finalRenderContract.timing.speechEnd
-      : typeof scene?.speech_end === 'number'
-      ? scene.speech_end
-      : sceneEnd;
-
-  const rawSpeechDur =
-    typeof scene?.finalRenderContract?.timing?.speechDuration === 'number' &&
-    scene.finalRenderContract.timing.speechDuration > 0
-      ? scene.finalRenderContract.timing.speechDuration
-      : typeof scene?.speech_duration === 'number' && scene.speech_duration > 0
-      ? scene.speech_duration
-      : Math.max(0.1, rawSpeechEnd - rawSpeechStart);
-
-  if (timingSource === 'actual_word' && hasValidWordTimings && wordTimings) {
-    const wtStart = Math.max(0, wordTimings[0].startOffset);
-    const wtEnd = Math.min(sceneDur, Math.max(wtStart + 0.1, wordTimings[wordTimings.length - 1].endOffset));
-    return {
-      speechStart: Number((sceneStart + wtStart).toFixed(3)),
-      speechEnd: Number((sceneStart + wtEnd).toFixed(3)),
-      speechDuration: Number(Math.max(0.1, wtEnd - wtStart).toFixed(3)),
-      timingSource: 'actual_word',
-    };
+  const rawStart = scene.speech_start ?? contract?.timing.speechStart;
+  const rawEnd = scene.speech_end ?? contract?.timing.speechEnd;
+  if (timingSource === 'actual_word') {
+    const words = getSceneWordTimings(scene);
+    const origin = getActualWordOrigin(scene);
+    const first = words?.[0]?.startOffset ?? NaN;
+    const last = words?.[words.length - 1]?.endOffset ?? NaN;
+    const start = origin + first;
+    const end = origin + last;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < sceneStart || end > sceneEnd || end <= start) {
+      return failure('Actual word timing conflicts with the scene boundary or has missing/invalid endpoints',
+        start - sceneStart, end - sceneStart);
+    }
+    // Legacy contracts derived actual-word speech bounds with their own rounding and clamps.
+    // Only explicit scene bounds are evidence independent of the word offsets.
+    if ((scene.speech_start !== undefined && (!Number.isFinite(scene.speech_start) || start < scene.speech_start)) ||
+        (scene.speech_end !== undefined && (!Number.isFinite(scene.speech_end) || end > scene.speech_end))) {
+      return failure('Actual word timing falls outside the declared speech bounds', start - sceneStart, end - sceneStart);
+    }
+    return result(start, end);
+  }
+  if (timingSource === 'actual_speech') {
+    if (rawStart === undefined || rawEnd === undefined || !Number.isFinite(rawStart) ||
+        !Number.isFinite(rawEnd) || rawStart < sceneStart || rawEnd > sceneEnd || rawEnd <= rawStart) {
+      return failure('Actual speech timing conflicts with the scene boundary or has missing/invalid endpoints',
+        (rawStart ?? NaN) - sceneStart, (rawEnd ?? NaN) - sceneStart);
+    }
+    return result(rawStart, rawEnd);
   }
 
-  // Only treat narrower speech bounds as actual_speech if explicitly flagged or meaningfully narrower than scene
-  const clampedStart = Math.max(sceneStart, Math.min(sceneEnd, rawSpeechStart));
-  const clampedEnd = Math.max(clampedStart + 0.1, Math.min(sceneEnd, rawSpeechEnd));
-  const speechDuration = Math.min(sceneDur, Math.max(0.1, rawSpeechDur));
+  const start = rawStart !== undefined && Number.isFinite(rawStart) ? Math.max(sceneStart, rawStart) : sceneStart;
+  const end = rawEnd !== undefined && Number.isFinite(rawEnd) ? Math.min(sceneEnd, rawEnd) : sceneEnd;
+  if (start >= end || (rawStart === contract?.timing.start && rawEnd === contract?.timing.end)) {
+    return result(sceneStart, sceneEnd);
+  }
+  return result(start, end);
+}
 
-  return {
-    speechStart: Number(clampedStart.toFixed(3)),
-    speechEnd: Number(clampedEnd.toFixed(3)),
-    speechDuration: Number(speechDuration.toFixed(3)),
-    timingSource,
-  };
+function resolveEstimatedWordTimings(
+  text: string, timings: WordTiming[] | undefined, duration: number, highlights?: string[], role?: ContentRole
+): WordTiming[] {
+  if (timings && timings[0]?.startOffset === 0 && timings[timings.length - 1]?.endOffset === duration &&
+      !validateWordIntervals(text, timings, duration)) return timings;
+  return generateWordTimings(text, duration, highlights, role);
+}
+
+/** Renderer and validator consume the same speech-relative caption offsets. */
+export function resolveSceneCaptionTiming(scene: SceneCaptionTimingInput, sceneIndex?: number) {
+  const speech = resolveSceneSpeechTiming(scene);
+  const captions = scene.finalRenderContract?.captions;
+  const text = sanitizeCaptionText(scene.caption ?? captions?.caption ?? captions?.text ?? '');
+  const displayMode = scene.caption_display_mode ?? captions?.displayMode ??
+    determineCaptionDisplayMode(scene.role || 'explanation', scene.caption_grammar || 'KEYWORD_EMPHASIS',
+      scene.visual_evidence?.type, sceneIndex ?? scene.finalRenderContract?.sceneIndex);
+  const storedWords = getSceneWordTimings(scene);
+  let wordTimings: WordTiming[] = [];
+  let conflict = speech.conflict;
+  if (!conflict && text) {
+    if (speech.timingSource === 'actual_word') {
+      const origin = getActualWordOrigin(scene);
+      const invalid = validateWordIntervals(text, storedWords);
+      if (invalid) {
+        conflict = { reason: invalid, startOffset: speech.speechStart - (scene.start ?? 0),
+          endOffset: speech.speechEnd - (scene.start ?? 0) };
+      } else {
+        wordTimings = storedWords!.map((word) => ({
+          ...word,
+          startOffset: origin + word.startOffset - speech.speechStart,
+          endOffset: origin + word.endOffset - speech.speechStart,
+        }));
+      }
+    } else {
+      wordTimings = resolveEstimatedWordTimings(text, storedWords, speech.speechDuration,
+        scene.highlight_words, scene.role);
+    }
+  }
+  return { ...speech, conflict, text, displayMode, wordTimings };
 }
 
 /**
@@ -684,7 +720,7 @@ export function buildCaptionChunks(
   const rawWords = clean.split(' ').filter(Boolean);
   const totalWords = rawWords.length;
   if (totalWords === 0) return [];
-  const safeDur = Math.max(0.1, speechDur);
+  if (!Number.isFinite(speechDur) || speechDur <= 0) return [];
 
   // Determine max words per chunk & max words per line based on display mode
   // Normal scenes: max 3-5 words per chunk (wrapped into 1-2 lines of 2-3 words)
@@ -704,16 +740,10 @@ export function buildCaptionChunks(
     maxWordsPerLine = 3;
   }
 
-  const hasValidWordTimings =
-    Array.isArray(wordTimings) &&
-    wordTimings.length >= totalWords &&
-    wordTimings.slice(0, totalWords).every(
-      (wt, idx) =>
-        typeof wt?.startOffset === 'number' &&
-        typeof wt?.endOffset === 'number' &&
-        wt.endOffset >= wt.startOffset &&
-        (idx === 0 || wt.startOffset >= wordTimings[idx - 1].startOffset - 0.02)
-    );
+  if (timingSource !== 'actual_word') {
+    wordTimings = resolveEstimatedWordTimings(clean, wordTimings, speechDur);
+  }
+  if (!wordTimings || validateWordIntervals(clean, wordTimings, speechDur)) return [];
 
   // Punctuation-aware dynamic chunking algorithm (3-5 words per chunk, splitting at natural pauses)
   const chunks: CaptionChunk[] = [];
@@ -740,22 +770,8 @@ export function buildCaptionChunks(
     }));
     const chunkText = sliceWords.join(' ');
 
-    let startOffset = 0;
-    let endOffset = safeDur;
-
-    if (hasValidWordTimings && wordTimings) {
-      const firstWt = wordTimings[i];
-      const lastWt = wordTimings[Math.min(totalWords - 1, i + sliceWords.length - 1)];
-      startOffset = firstWt ? firstWt.startOffset : (i / totalWords) * safeDur;
-      endOffset = lastWt ? lastWt.endOffset : Math.min(safeDur, ((i + sliceWords.length) / totalWords) * safeDur);
-    } else {
-      startOffset = Number(((i / totalWords) * safeDur).toFixed(2));
-      endOffset = Number((Math.min(safeDur, ((i + sliceWords.length) / totalWords) * safeDur)).toFixed(2));
-    }
-
-    const clampedStart = Math.max(0, Number(startOffset.toFixed(3)));
-    const maxAllowedEnd = hasValidWordTimings ? Math.max(safeDur, endOffset) : safeDur;
-    const clampedEnd = Math.min(maxAllowedEnd, Math.max(clampedStart + 0.05, Number(endOffset.toFixed(3))));
+    const startOffset = wordTimings[i].startOffset;
+    const endOffset = wordTimings[i + chunkSize - 1].endOffset;
 
     // Wrap chunk words into max 2 lines (2-3 words per line)
     const wrappedLines = calculateCaptionLineWrapping(chunkText, maxWordsPerLine, allowThreeLines);
@@ -772,8 +788,8 @@ export function buildCaptionChunks(
 
     chunks.push({
       chunkIndex,
-      startOffset: clampedStart,
-      endOffset: clampedEnd,
+      startOffset,
+      endOffset,
       words: chunkWords,
       wrappedLines,
       text: chunkText,
@@ -800,23 +816,8 @@ export function buildCaptionChunks(
         const firstWords = chk.words.slice(0, midWordIdx);
         const secondWords = chk.words.slice(midWordIdx);
 
-        // Preserve exact word timing boundary if available
-        let splitOffset = Number((chk.startOffset + dur * (firstWords.length / chk.words.length)).toFixed(3));
-        if (hasValidWordTimings && wordTimings) {
-          const lastFirstGlobal = firstWords[firstWords.length - 1]?.globalIndex;
-          const firstSecondGlobal = secondWords[0]?.globalIndex;
-          if (
-            typeof lastFirstGlobal === 'number' &&
-            typeof firstSecondGlobal === 'number' &&
-            wordTimings[lastFirstGlobal] &&
-            wordTimings[firstSecondGlobal]
-          ) {
-            const actualBoundary = wordTimings[lastFirstGlobal].endOffset;
-            if (actualBoundary > chk.startOffset && actualBoundary < chk.endOffset) {
-              splitOffset = Number(actualBoundary.toFixed(3));
-            }
-          }
-        }
+        const firstEnd = wordTimings[firstWords[firstWords.length - 1].globalIndex].endOffset;
+        const secondStart = wordTimings[secondWords[0].globalIndex].startOffset;
 
         const firstText = firstWords.map((w) => w.word).join(' ');
         const secondText = secondWords.map((w) => w.word).join(' ');
@@ -840,7 +841,7 @@ export function buildCaptionChunks(
         refinedChunks.push({
           chunkIndex: refinedChunks.length,
           startOffset: chk.startOffset,
-          endOffset: splitOffset,
+          endOffset: firstEnd,
           words: firstWords,
           wrappedLines: firstLines,
           text: firstText,
@@ -848,7 +849,7 @@ export function buildCaptionChunks(
 
         refinedChunks.push({
           chunkIndex: refinedChunks.length,
-          startOffset: splitOffset,
+          startOffset: secondStart,
           endOffset: chk.endOffset,
           words: secondWords,
           wrappedLines: secondLines,
@@ -858,7 +859,7 @@ export function buildCaptionChunks(
         refinedChunks.push({
           ...chk,
           chunkIndex: refinedChunks.length,
-          endOffset: Number((chk.startOffset + 3.5).toFixed(3)),
+          endOffset: chk.startOffset + 3.5,
         });
       } else {
         refinedChunks.push({
@@ -879,33 +880,15 @@ export function buildCaptionChunks(
  * Separates duration violations vs word-count vs line-count vs interval errors vs long actual speech.
  */
 export function validateSceneCaptionTiming(
-  scene: {
-    caption?: string;
-    start?: number;
-    end?: number;
-    speech_start?: number;
-    speech_end?: number;
-    speech_duration?: number;
-    speech_timing_source?: SpeechTimingSource;
-    word_timings_source?: 'actual_word' | 'estimated';
-    word_timings?: WordTiming[];
-    caption_display_mode?: string;
-    finalRenderContract?: any;
-  },
+  scene: SceneCaptionTimingInput,
   existingChunks?: CaptionChunk[],
-  timingSourceOverride?: SpeechTimingSource
+  timingSourceOverride?: SpeechTimingSource,
+  sceneIndex?: number
 ): CaptionTimingValidationResult {
-  const cleanCaption = String(scene?.finalRenderContract?.captions?.caption ?? scene?.caption ?? '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const resolved = resolveSceneSpeechTiming(scene);
-  const timingSource: SpeechTimingSource = timingSourceOverride || resolved.timingSource;
-  const wordTimings = scene?.finalRenderContract?.captions?.wordTimings || scene?.word_timings;
-  const displayMode = scene?.finalRenderContract?.captions?.displayMode || scene?.caption_display_mode || 'clean_floating';
-  const sceneDur =
-    typeof scene?.start === 'number' && typeof scene?.end === 'number' && scene.end > scene.start
-      ? scene.end - scene.start
-      : resolved.speechDuration;
+  const resolved = resolveSceneCaptionTiming(scene, sceneIndex);
+  const { text: cleanCaption, wordTimings, displayMode } = resolved;
+  const timingSource = timingSourceOverride ?? resolved.timingSource;
+  const sceneDur = (scene.end ?? 0) - (scene.start ?? 0);
 
   if (!cleanCaption) {
     return {
@@ -921,10 +904,9 @@ export function validateSceneCaptionTiming(
     };
   }
 
-  const chunks =
-    existingChunks && existingChunks.length > 0
-      ? existingChunks
-      : buildCaptionChunks(cleanCaption, wordTimings, resolved.speechDuration, displayMode, timingSource);
+  const chunks = existingChunks ?? buildCaptionChunks(
+    cleanCaption, wordTimings, resolved.speechDuration, displayMode, timingSource
+  );
 
   const durationViolations: CaptionTimingValidationResult['durationViolations'] = [];
   const wordCountViolations: CaptionTimingValidationResult['wordCountViolations'] = [];
@@ -932,6 +914,13 @@ export function validateSceneCaptionTiming(
   const intervalViolations: CaptionTimingValidationResult['intervalViolations'] = [];
   const longActualSpeechWarnings: CaptionTimingValidationResult['longActualSpeechWarnings'] = [];
   let singleWordCappedCount = 0;
+  if (resolved.conflict || chunks.length === 0) {
+    intervalViolations.push({
+      chunkIndex: -1,
+      ...(resolved.conflict ?? { reason: 'No positive caption chunks fit the speech interval',
+        startOffset: 0, endOffset: resolved.speechDuration }),
+    });
+  }
 
   const rawWords = cleanCaption.split(' ').filter(Boolean);
   if (
@@ -952,17 +941,18 @@ export function validateSceneCaptionTiming(
     const wordCount = chk.words.length;
     const lineCount = chk.wrappedLines.length;
 
-    if (chk.startOffset < -0.001 || chk.endOffset <= chk.startOffset) {
+    if (!Number.isFinite(chk.startOffset) || !Number.isFinite(chk.endOffset) ||
+        chk.startOffset < -0.001 || chk.endOffset <= chk.startOffset) {
       intervalViolations.push({
         chunkIndex: idx,
         reason: 'Invalid non-positive or negative chunk interval',
         startOffset: chk.startOffset,
         endOffset: chk.endOffset,
       });
-    } else if (chk.endOffset > sceneDur + 0.08) {
+    } else if (chk.endOffset > sceneDur + 0.08 || chk.endOffset > resolved.speechDuration) {
       intervalViolations.push({
         chunkIndex: idx,
-        reason: `Chunk end (${chk.endOffset.toFixed(2)}s) exceeds scene duration (${sceneDur.toFixed(2)}s)`,
+        reason: `Chunk end (${chk.endOffset.toFixed(2)}s) exceeds the speech interval (${resolved.speechDuration.toFixed(2)}s) within the scene (${sceneDur.toFixed(2)}s)`,
         startOffset: chk.startOffset,
         endOffset: chk.endOffset,
       });
@@ -1055,6 +1045,39 @@ export function validateSceneCaptionTiming(
   };
 }
 
+export function getSceneCaptionDiagnostics(scene: SceneCaptionTimingInput & { id?: string | number }, sceneIndex: number) {
+  const timing = resolveSceneCaptionTiming(scene, sceneIndex);
+  const chunks = buildCaptionChunks(timing.text, timing.wordTimings, timing.speechDuration,
+    timing.displayMode, timing.timingSource);
+  const validation = validateSceneCaptionTiming(scene, chunks, undefined, sceneIndex);
+  const diagnostics = [
+    ...validation.durationViolations.map((v) => ({ ...v, category: 'CAPTION_DURATION_EXCEEDED' as const,
+      reason: 'Estimated chunk exceeds 3.5s' })),
+    ...validation.wordCountViolations.map((v) => ({ ...v, category: 'CAPTION_WORD_COUNT_EXCEEDED' as const,
+      reason: v.wordCount + ' words exceeds limit of 5' })),
+    ...validation.lineCountViolations.map((v) => ({ ...v, category: 'CAPTION_LINE_COUNT_EXCEEDED' as const,
+      reason: v.lineCount + ' lines exceeds limit of 2' })),
+    ...validation.intervalViolations.map((v) => ({ ...v, category: 'CAPTION_INTERVAL_INVALID' as const })),
+  ];
+  return {
+    validation,
+    diagnostics: diagnostics.map((v) => {
+      const chunk = chunks[v.chunkIndex];
+      const start = 'startOffset' in v ? v.startOffset : chunk?.startOffset;
+      const end = 'endOffset' in v ? v.endOffset : chunk?.endOffset;
+      const offsetBase = v.chunkIndex < 0 && timing.conflict ? 'scene-relative' : 'speech-relative';
+      return {
+        category: v.category,
+        message: v.category + ' | Scene ' + (sceneIndex + 1) + ' (ID ' + (scene.id ?? '—') +
+          '), chunk ' + (v.chunkIndex < 0 ? '— (timing input)' : v.chunkIndex + 1) +
+          ' | "' + (chunk?.text ?? timing.text) + '" | start ' + start + 's, end ' + end +
+          's (' + offsetBase + '), scene duration ' + ((scene.end ?? 0) - (scene.start ?? 0)).toFixed(3) +
+          's, source ' + timing.timingSource + ' | ' + v.reason,
+      };
+    }),
+  };
+}
+
 /**
  * High-Retention Dynamic Time-Chunking Engine for Short Video Captions:
  * Divides spoken text into short 3-5 word active pages/chunks (max 2 lines, 2-3 words per line).
@@ -1076,7 +1099,7 @@ export function getActiveCaptionChunk(
   isWithinSpeechWindow: boolean;
 } {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
-  const safeDur = Math.max(0.1, sceneDur);
+  const safeDur = sceneDur;
   const emptyChunk: CaptionChunk = {
     chunkIndex: -1,
     startOffset: 0,
@@ -1093,53 +1116,18 @@ export function getActiveCaptionChunk(
   const rawWords = clean.split(' ').filter(Boolean);
   const totalWords = rawWords.length;
 
+  if (timingSource !== 'actual_word') {
+    wordTimings = resolveEstimatedWordTimings(clean, wordTimings, safeDur);
+  }
   const chunks = buildCaptionChunks(clean, wordTimings, safeDur, displayMode, timingSource);
 
   if (chunks.length === 0) {
     return { activeChunk: emptyChunk, activeWordIdx: -1, totalChunks: 0, allChunks: [], isWithinSpeechWindow: false };
   }
 
-  const firstStart = chunks[0].startOffset;
-  const lastEnd = chunks[chunks.length - 1].endOffset;
-
-  // Strict interval lookup: never return first/last chunk as fallback when outside valid intervals.
-  if (sceneElapsed < firstStart - 0.01 || sceneElapsed > lastEnd + 0.01) {
-    return {
-      activeChunk: emptyChunk,
-      activeWordIdx: -1,
-      totalChunks: chunks.length,
-      allChunks: chunks,
-      isWithinSpeechWindow: false,
-    };
-  }
-
-  let matchedChunk: CaptionChunk | null = null;
-  for (let c = 0; c < chunks.length; c++) {
-    const chk = chunks[c];
-    if (sceneElapsed >= chk.startOffset && sceneElapsed <= chk.endOffset) {
-      matchedChunk = chk;
-      break;
-    }
-  }
-
-  // Handle sub-frame rounding gap (<= 0.03s) strictly between contiguous chunks, not past lastEnd or large gaps
-  if (!matchedChunk) {
-    for (let c = 0; c < chunks.length - 1; c++) {
-      const cur = chunks[c];
-      const next = chunks[c + 1];
-      if (next.startOffset - cur.endOffset <= 0.04 && sceneElapsed >= cur.endOffset && sceneElapsed <= next.startOffset) {
-        matchedChunk = next;
-        break;
-      }
-    }
-  }
-
-  // Also check 10ms boundary nudge at start/end of first/last chunk
-  if (!matchedChunk && sceneElapsed >= firstStart - 0.01 && sceneElapsed < firstStart) {
-    matchedChunk = chunks[0];
-  } else if (!matchedChunk && sceneElapsed > lastEnd && sceneElapsed <= lastEnd + 0.01) {
-    matchedChunk = chunks[chunks.length - 1];
-  }
+  const matchedChunk = chunks.find((chunk) =>
+    sceneElapsed >= chunk.startOffset && sceneElapsed < chunk.endOffset
+  );
 
   if (!matchedChunk) {
     return {

@@ -26,7 +26,7 @@ import {
 import {
   getEvidenceHoldWindow,
 } from './editingRhythmRuntime';
-import { validateSceneCaptionTiming } from './captionEngine';
+import { getActualWordOrigin, resolveSceneSpeechTiming, validateSceneCaptionTiming } from './captionEngine';
 
 // Re-export types for direct module consumption
 export type {
@@ -411,8 +411,10 @@ function validateCaptionVsVisual(
     scene.word_timings &&
     scene.word_timings.length > 0
   ) {
-    const firstWordStart = scene.start + scene.word_timings[0].startOffset;
-    const lastWordEnd = scene.start + scene.word_timings[scene.word_timings.length - 1].endOffset;
+    const speech = resolveSceneSpeechTiming(scene);
+    const origin = speech.timingSource === 'actual_word' ? getActualWordOrigin(scene) : speech.speechStart;
+    const firstWordStart = origin + scene.word_timings[0]?.startOffset;
+    const lastWordEnd = origin + scene.word_timings[scene.word_timings.length - 1]?.endOffset;
 
     if (firstWordStart < scene.speech_start - 0.6 || lastWordEnd > scene.speech_end + 0.6) {
       issues.push({

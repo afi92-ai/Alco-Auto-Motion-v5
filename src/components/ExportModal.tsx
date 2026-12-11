@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   AlcoEditingProject,
   SceneEditPlan,
@@ -43,7 +43,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { fixWebmDuration } from '../engine/webmDurationFixer';
-import { attachFinalSceneRenderContract } from '../engine/renderContract';
+import { attachFinalSceneRenderContract, hasValidFinalSceneRenderContract } from '../engine/renderContract';
 import { analyzeSubjectSpatialLayout } from '../engine/spatialAnalysisEngine';
 import { getApprovedHeadline, isSpatialOrPostHocHeadlineSuppression } from '../utils/headlineSanitizer';
 import { reconcileScenesToSourceDuration } from '../utils/sceneDurationReconciler';
@@ -56,7 +56,8 @@ import {
   RenderCertificationRuntimeOptions,
   runRenderCertification,
 } from '../engine/renderCertification';
-import { validateSceneCaptionTiming } from '../engine/captionEngine';
+import { getSceneCaptionDiagnostics } from '../engine/captionEngine';
+import { calculateQualityScore } from '../engine/creativeQualityGate';
 import { ExportHeader } from './export/ExportHeader';
 import { ExportSettingsStage } from './export/ExportSettingsStage';
 import { RenderProgressStage } from './export/RenderProgressStage';
@@ -83,6 +84,31 @@ import type {
   StructuredQaFailureItem,
   FinalExportReadinessResult,
 } from './export/types';
+
+function prepareRenderProject(project: AlcoEditingProject, targetDuration?: number, preserveSourceDuration = false): AlcoEditingProject {
+  const initialScenes = project.scenes.map((scene, idx) =>
+    attachFinalSceneRenderContract(scene, idx, scene.finalRenderContract?.source));
+  const reconciliation = targetDuration === undefined ? undefined :
+    reconcileScenesToSourceDuration(initialScenes, targetDuration);
+  const scenes = reconciliation ? reconciliation.reconciledScenes.map((scene, idx) =>
+    attachFinalSceneRenderContract(scene, idx, scene.finalRenderContract?.source || 'legacy_fallback')) : initialScenes;
+  return {
+    ...project,
+    scenes,
+    total_duration: preserveSourceDuration ? project.total_duration : reconciliation?.finalTargetDuration ?? project.total_duration,
+    finalRenderContracts: scenes.map((scene) => scene.finalRenderContract)
+      .filter((contract): contract is NonNullable<typeof contract> => Boolean(contract)),
+  };
+}
+
+function getCaptionPreflightMessages(project: AlcoEditingProject): string[] {
+  return project.scenes.flatMap((scene, idx) => {
+    const { diagnostics } = getSceneCaptionDiagnostics(scene, idx);
+    if (diagnostics.length) return diagnostics.map(({ message }) => message);
+    return hasValidFinalSceneRenderContract(scene) ? [] :
+      ['Invalid final render contract for scene ' + (idx + 1) + ' (ID ' + scene.id + ')'];
+  });
+}
 
 export type {
   ExportTier,
@@ -1467,7 +1493,7 @@ export function buildRenderDiagnosticReport(
     `- Config Import Audit Detail: ${parity?.configImportAuditReason || 'NOT_VERIFIED'}`,
     `- Hook Looks Too Small: ${parity?.hookLooksTooSmall !== undefined ? (parity.hookLooksTooSmall ? 'YES (WARNING: Below 64pt)' : 'NO (Large Editorial Headline)') : 'NOT_VERIFIED'}`,
     `- Caption Looks Too Long: ${parity?.captionLooksTooLong !== undefined ? (parity.captionLooksTooLong ? 'YES (WARNING: >5 words/chunk or >2 lines)' : 'NO') : 'NOT_VERIFIED'}`,
-    `- Violating Caption Chunks: ${parity?.longCaptionChunks && parity.longCaptionChunks.length > 0 ? parity.longCaptionChunks.join('; ') : (parity ? 'None' : 'NOT_VERIFIED')}`,
+    `- Violating Caption Chunks: ${(parity?.captionDiagnostics ?? parity?.longCaptionChunks)?.join('; ') || (parity ? 'None' : 'NOT_VERIFIED')}`,
     `- Caption Box Too Heavy: ${parity?.captionBoxTooHeavy !== undefined ? (parity.captionBoxTooHeavy ? 'YES (WARNING: Heavy box used)' : 'NO (Clean Stroke & Shadow)') : 'NOT_VERIFIED'}`,
     `- Caption Box Audit Detail: ${parity?.captionBoxAuditReason || 'NOT_VERIFIED'}`,
     `- Hook-Caption Collision: ${parity?.hookCaptionCollision !== undefined ? (parity.hookCaptionCollision ? 'YES (CRITICAL)' : 'NO (Contract-Bounds Non-Overlapping)') : 'NOT_VERIFIED'}`,
@@ -1744,21 +1770,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     },
   }), []);
 
-  const createFreshAttempt = useCallback((projOverride?: AlcoEditingProject) => {
+  const createFreshAttempt = useCallback((targetDuration?: number, preserveSourceDuration = false) => {
+    const cleanBase = {
+      ...prepareRenderProject(currentProjectRef.current, targetDuration, preserveSourceDuration),
+      output_audit: undefined,
+    };
+    const captionMessages = getCaptionPreflightMessages(cleanBase);
+    if (captionMessages.length > 0) {
+      setRenderError(captionMessages.join('\n'));
+      setRenderStatusText('Render dibatalkan pada preflight caption.');
+      return null;
+    }
+    const cleanCert = runRenderCertification({ ...cleanBase, total_duration: targetDuration ?? cleanBase.total_duration }, {
+      mp4RuntimeVerification: 'NOT_VERIFIED',
+    });
+    if (!canStartPreRenderCertification(cleanCert)) {
+      setRenderError('Contract Certification memiliki blocking issue pada snapshot render.');
+      setRenderStatusText('Render dibatalkan pada preflight contract.');
+      return null;
+    }
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
     }
     attemptSeqRef.current += 1;
     const newAttemptId = `render_${Date.now()}_${attemptSeqRef.current}_${Math.random().toString(36).slice(2, 7)}`;
-    const base = projOverride || currentProjectRef.current;
-    const cleanBase: AlcoEditingProject = {
-      ...base,
-      output_audit: undefined,
-    };
-    const cleanCert = runRenderCertification(cleanBase, {
-      mp4RuntimeVerification: 'NOT_VERIFIED',
-    });
     const attemptProject: AlcoEditingProject = {
       ...cleanBase,
       render_certification: cleanCert,
@@ -2405,6 +2441,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     showQuickFixToast('Setting sudah diperbaiki. Render ulang diperlukan untuk melihat hasil final.');
   };
 
+  const preflightDuration = detectedSourceDuration || currentProject.total_duration || 24;
+  const serverTargetDuration = selectedTier === 'server_mp4'
+    ? (renderDurationMode === 'test_15s' ? Math.min(preflightDuration, 15) : preflightDuration)
+    : undefined;
+  const preflight = useMemo(() => {
+    const prepared = prepareRenderProject(currentProject, serverTargetDuration, renderDurationMode === 'test_15s');
+    return {
+      captionMessages: getCaptionPreflightMessages(prepared),
+      certification: runRenderCertification(
+        { ...prepared, total_duration: serverTargetDuration ?? prepared.total_duration },
+        { mp4RuntimeVerification: 'NOT_VERIFIED' }
+      ),
+    };
+  }, [currentProject, serverTargetDuration, renderDurationMode]);
+
   if (!isOpen) return null;
 
   const handleOpenFullTab = () => {
@@ -2534,11 +2585,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
    */
   const handleStartWebmRender = async (tier: 'safe_20fps' | 'standard_24fps') => {
     if (hasFailCheck) {
-      setRenderError("Render dikunci karena ada item FAIL. Perbaiki checklist dulu agar output tidak rusak.");
+      setRenderError(preflight.captionMessages.join('\n') || 'Render dikunci karena ada item FAIL pada checklist.');
       setRenderStatusText("Render dibatalkan: Ada item FAIL pada checklist.");
       return;
     }
-    const { attemptId, attemptProject } = createFreshAttempt();
+    const attempt = createFreshAttempt();
+    if (!attempt) return;
+    const { attemptId, attemptProject } = attempt;
     setIsRendering(true);
     setRenderProgress(0);
 
@@ -3065,11 +3118,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
    */
   const handleStartRenderFFmpeg = async () => {
     if (hasFailCheck) {
-      setRenderError("Render dikunci karena ada item FAIL. Perbaiki checklist dulu agar output tidak rusak.");
+      setRenderError(preflight.captionMessages.join('\n') || 'Render dikunci karena ada item FAIL pada checklist.');
       setRenderStatusText("Render dibatalkan: Ada item FAIL pada checklist.");
       return;
     }
-    const { attemptId, attemptProject } = createFreshAttempt();
+    const attempt = createFreshAttempt();
+    if (!attempt) return;
+    const { attemptId, attemptProject } = attempt;
     setIsRendering(true);
     setRenderProgress(0);
     setRenderStatusText('Memulai inisialisasi render FFmpeg...');
@@ -3354,11 +3409,15 @@ echo "Render Selesai: output_alco_24fps.mp4"
    */
   const handleStartServerMp4Render = async () => {
     if (hasFailCheck) {
-      setRenderError("Render dikunci karena ada item FAIL. Perbaiki checklist dulu agar output tidak rusak.");
+      setRenderError(preflight.captionMessages.join('\n') || 'Render dikunci karena ada item FAIL pada checklist.');
       setRenderStatusText("Render dibatalkan: Ada item FAIL pada checklist.");
       return;
     }
-    const { attemptId, attemptProject } = createFreshAttempt();
+    const sourceDur = detectedSourceDuration || currentProjectRef.current.total_duration || 24;
+    const isTest = renderDurationMode === 'test_15s';
+    const attempt = createFreshAttempt(isTest ? Math.min(sourceDur, 15) : sourceDur, isTest);
+    if (!attempt) return;
+    const { attemptId, attemptProject } = attempt;
     setIsRendering(true);
     setRenderProgress(10);
 
@@ -3367,7 +3426,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
     // Track diagnostics strictly within this attempt scope (NEVER read/spread prior attempts)
     let attemptErrorDiag: RenderDiagnosticInfo | null = null;
-    let projectToRender: AlcoEditingProject = attemptProject;
+    const projectToRender = attemptProject;
 
     try {
       // Batch 1 & 2: Pre-flight Backend Health Check (/api/render-health)
@@ -3528,32 +3587,6 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       setRenderStatusText('Mempersiapkan video sumber...');
       setRenderProgress(25);
-
-      const sourceDur = detectedSourceDuration || attemptProject.total_duration || 24;
-      projectToRender = {
-        ...attemptProject,
-        scenes: attemptProject.scenes.map((scene, idx) => attachFinalSceneRenderContract(scene, idx)),
-      };
-      projectToRender.finalRenderContracts = projectToRender.scenes
-        .map((scene) => scene.finalRenderContract)
-        .filter(Boolean) as NonNullable<AlcoEditingProject['finalRenderContracts']>;
-      if (renderDurationMode === 'full_duration') {
-        const reconciliation = reconcileScenesToSourceDuration(projectToRender.scenes, sourceDur);
-        const reconciledScenes = reconciliation.reconciledScenes.map((scene, idx) =>
-          attachFinalSceneRenderContract(scene, idx, scene.finalRenderContract?.source || 'legacy_fallback')
-        );
-        projectToRender = {
-          ...projectToRender,
-          scenes: reconciledScenes,
-          finalRenderContracts: reconciledScenes
-            .map((scene) => scene.finalRenderContract)
-            .filter(Boolean) as NonNullable<AlcoEditingProject['finalRenderContracts']>,
-          total_duration: reconciliation.finalTargetDuration,
-        };
-      }
-      // Lock snapshot of the exact project & contracts dispatched for this attempt
-      attemptProjectRef.current = projectToRender;
-      setAttemptProjectSnapshot(projectToRender);
 
       const formData = new FormData();
       formData.append('project', JSON.stringify(projectToRender));
@@ -4387,7 +4420,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
   const handleStartRenderCurrentTier = () => {
     if (hasFailCheck) {
-      setRenderError("Render dikunci karena ada item FAIL. Perbaiki checklist dulu agar output tidak rusak.");
+      setRenderError(preflight.captionMessages.join('\n') || 'Render dikunci karena ada item FAIL pada checklist.');
       setRenderStatusText("Render dibatalkan: Ada item FAIL pada checklist.");
       return;
     }
@@ -4478,21 +4511,12 @@ echo "Render Selesai: output_alco_24fps.mp4"
   };
 
   let hasHeavyBox = false;
-  let hasCaptionTimingFail = false;
-  let hasCaptionDensityWarn = false;
   let totalCaptionsCount = 0;
 
   currentProject.scenes.forEach((s) => {
     const text = (s.caption || '').trim();
     if (text) {
       totalCaptionsCount++;
-      const timingRes = validateSceneCaptionTiming(s);
-      if (timingRes.durationViolations.length > 0 || timingRes.intervalViolations.length > 0) {
-        hasCaptionTimingFail = true;
-      }
-      if (timingRes.wordCountViolations.length > 0 || timingRes.lineCountViolations.length > 0) {
-        hasCaptionDensityWarn = true;
-      }
     }
     const styleStr = String(s.caption_style || '');
     if (styleStr === 'solid_box' || styleStr === 'heavy_box' || (s as any).caption_mode === 'solid_box') {
@@ -4503,18 +4527,15 @@ echo "Render Selesai: output_alco_24fps.mp4"
   let captionCheckStatus: 'PASS' | 'WARNING' | 'FAIL' | 'BELUM DICEK' = 'PASS';
   let captionDetail = 'Clean floating (1-2 baris & interval tervalidasi)';
 
-  if (totalCaptionsCount === 0) {
+  if (preflight.captionMessages.length > 0) {
+    captionCheckStatus = 'FAIL';
+    captionDetail = preflight.captionMessages.join('\n');
+  } else if (totalCaptionsCount === 0) {
     captionCheckStatus = 'BELUM DICEK';
     captionDetail = 'Tanpa subtitle';
-  } else if (hasCaptionTimingFail) {
-    captionCheckStatus = 'FAIL';
-    captionDetail = 'Ada caption estimasi > 3.5s atau interval tidak valid';
   } else if (hasHeavyBox) {
     captionCheckStatus = 'WARNING';
     captionDetail = 'Box background tebal';
-  } else if (hasCaptionDensityWarn) {
-    captionCheckStatus = 'WARNING';
-    captionDetail = 'Ada chunk caption melebihi batas kata/baris';
   }
 
   const captionCheck = {
@@ -4599,15 +4620,20 @@ echo "Render Selesai: output_alco_24fps.mp4"
   let creativeQualityDetail = 'Quality Gate lolos';
 
   if (currentProject.creative_quality_report) {
-    if (currentProject.creative_quality_report.status === 'FAIL' || (currentProject.creative_quality_report.blockingIssueCount ?? 0) > 0) {
-      creativeQualityStatus = 'FAIL';
-      creativeQualityDetail = `${currentProject.creative_quality_report.blockingIssueCount} blocking issue terdeteksi`;
-    } else if (currentProject.creative_quality_report.status === 'PASS_WITH_WARNINGS') {
-      creativeQualityStatus = 'WARNING';
-      creativeQualityDetail = `${currentProject.creative_quality_report.warningCount ?? 0} warning (non-blocking)`;
+    const report = currentProject.creative_quality_report;
+    const issues = (report.issues || []).filter((issue) => issue.code !== 'CAPTION_TIMING_INVALID');
+    const quality = preflight.captionMessages.length === 0 && issues.length < (report.issues || []).length
+      ? calculateQualityScore(issues)
+      : report;
+    creativeQualityStatus = quality.status === 'PASS_WITH_WARNINGS' ? 'WARNING' : quality.status;
+    if (quality.status === 'FAIL') {
+      creativeQualityDetail = quality.blockingIssueCount > 0
+        ? quality.blockingIssueCount + ' blocking issue terdeteksi'
+        : 'Skor ' + quality.score + '/100';
+    } else if (quality.status === 'PASS_WITH_WARNINGS') {
+      creativeQualityDetail = (quality.warningCount ?? 0) + ' warning (non-blocking)';
     } else {
-      creativeQualityStatus = 'PASS';
-      creativeQualityDetail = `Skor ${currentProject.creative_quality_report.score}/100`;
+      creativeQualityDetail = 'Skor ' + quality.score + '/100';
     }
   } else {
     creativeQualityStatus = 'BELUM DICEK';
@@ -4623,7 +4649,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
   let renderCertificationStatus: 'PASS' | 'WARNING' | 'FAIL' | 'BELUM DICEK' = 'PASS';
   let renderCertificationDetail = 'Contract siap render';
 
-  const contractCert = currentProject.render_certification?.contractCertification;
+  const contractCert = preflight.certification.contractCertification;
   if (contractCert) {
     if (contractCert.status === 'NOT_CERTIFIED' || (contractCert.blockingIssueCount ?? 0) > 0) {
       renderCertificationStatus = 'FAIL';
@@ -4662,7 +4688,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
     ? 'Pre-render siap (output diverifikasi setelah render)'
     : 'Siap render WebM/MP4';
 
-  const canStartPreRender = canStartPreRenderCertification(currentProject.render_certification);
+  const canStartPreRender = canStartPreRenderCertification(preflight.certification);
 
   if (!sourceVideoValid) {
     exportReadyStatus = 'FAIL';

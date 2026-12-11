@@ -18,7 +18,8 @@ import {
 } from './spatialAnalysisEngine';
 import {
   resolveCaptionAdaptivePosition,
-  resolveSceneSpeechTiming,
+  resolveSceneCaptionTiming,
+  getActualWordOrigin,
   validateSceneCaptionTiming,
 } from './captionEngine';
 import {
@@ -198,8 +199,9 @@ export function buildFinalSceneRenderContract(
     finalRenderContract: undefined,
   };
 
-  const resolvedTiming = resolveSceneSpeechTiming(cleanScene);
-  const captionTimingValidation = validateSceneCaptionTiming(cleanScene, undefined, resolvedTiming.timingSource);
+  const resolvedTiming = resolveSceneCaptionTiming(scene, sceneIndex);
+  const captionTimingValidation = validateSceneCaptionTiming(scene, undefined, undefined, sceneIndex);
+  const actualWords = resolvedTiming.timingSource === 'actual_word';
   const candidateHeadline = evaluateCandidateHeadline(cleanScene);
   const headlineCandidateText = candidateHeadline.text;
 
@@ -389,9 +391,13 @@ export function buildFinalSceneRenderContract(
       captionStyle: cleanScene.caption_style,
       captionGrammar: cleanScene.caption_grammar,
       captionMode: cleanScene.caption_mode,
-      displayMode: cleanScene.caption_display_mode,
+      displayMode: resolvedTiming.displayMode,
       highlightWords: cleanScene.highlight_words || [],
-      wordTimings: cleanScene.word_timings,
+      wordTimings: actualWords
+        ? scene.word_timings ?? scene.finalRenderContract?.captions?.wordTimings
+        : resolvedTiming.wordTimings,
+      wordTimingTimebase: actualWords ? 'scene_relative' : 'speech_relative',
+      wordTimingOrigin: actualWords ? getActualWordOrigin(scene) : undefined,
       timingSource: resolvedTiming.timingSource,
       adaptivePosition,
       reservedRegion: reservedCaptionRegion,
@@ -438,6 +444,13 @@ export function attachFinalSceneRenderContract(
 
   return {
     ...scene,
+    speech_start: contract.timing.timingSource === 'estimated' ? contract.timing.speechStart : scene.speech_start,
+    speech_end: contract.timing.timingSource === 'estimated' ? contract.timing.speechEnd : scene.speech_end,
+    speech_duration: contract.timing.speechDuration,
+    speech_timing_source: contract.timing.timingSource,
+    word_timings_source: contract.captions?.wordTimingTimebase === 'scene_relative' ? 'actual_word' : 'estimated',
+    word_timings: contract.captions?.wordTimings,
+    word_timing_origin: contract.captions?.wordTimingOrigin,
     spatial_analysis: contract.spatialAnalysis ?? scene.spatial_analysis,
     caption_adaptive_position: contract.captions?.adaptivePosition ?? scene.caption_adaptive_position,
     caption_timing_validation: contract.captions?.timingValidation ?? scene.caption_timing_validation,
@@ -449,7 +462,26 @@ export function attachFinalSceneRenderContract(
 }
 
 export function hasValidFinalSceneRenderContract(scene: Partial<SceneEditPlan> | undefined): boolean {
-  return scene?.finalRenderContract?.contractVersion === 'final-scene-render-contract/v1';
+  const contract = scene?.finalRenderContract;
+  if (!scene || contract?.contractVersion !== 'final-scene-render-contract/v1' ||
+      contract.timing.start !== scene.start || contract.timing.end !== scene.end ||
+      !contract.captions?.wordTimingTimebase || contract.captions.timingValidation?.passed !== true) return false;
+
+  const timing = resolveSceneCaptionTiming(scene, contract.sceneIndex);
+  const contractTiming = contract.timing;
+  const actualWords = timing.timingSource === 'actual_word';
+  const expectedWords = actualWords ? scene.word_timings ?? contract.captions.wordTimings : timing.wordTimings;
+  const contractWords = contract.captions.wordTimings;
+  const sameWords = (contractWords?.length ?? 0) === (expectedWords?.length ?? 0) &&
+    (contractWords?.every((word, idx) => word && word.word === expectedWords?.[idx]?.word &&
+      word.startOffset === expectedWords?.[idx]?.startOffset && word.endOffset === expectedWords?.[idx]?.endOffset) ?? true);
+  return sameWords && contract.captions.caption === scene.caption &&
+    contract.captions.displayMode === timing.displayMode &&
+    contract.captions.wordTimingTimebase === (actualWords ? 'scene_relative' : 'speech_relative') &&
+    (!actualWords || contract.captions.wordTimingOrigin === getActualWordOrigin(scene)) &&
+    contractTiming.speechStart === timing.speechStart && contractTiming.speechEnd === timing.speechEnd &&
+    contractTiming.speechDuration === timing.speechDuration && contractTiming.timingSource === timing.timingSource &&
+    validateSceneCaptionTiming(scene, undefined, undefined, contract.sceneIndex).passed;
 }
 
 export function applyFinalSceneRenderContract(scene: SceneEditPlan): SceneEditPlan {

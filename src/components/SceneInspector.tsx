@@ -11,7 +11,7 @@ import {
 } from '../types';
 import { SFX_TO_PURPOSE_FALLBACK } from '../engine/decisionEngine';
 import { playSoundEffect } from '../utils/audioEffects';
-import { generateWordTimings, formatCaptionByMode } from '../engine/captionEngine';
+import { generateWordTimings, formatCaptionByMode, resolveSceneSpeechTiming } from '../engine/captionEngine';
 import {
   Sparkles,
   RefreshCw,
@@ -189,9 +189,15 @@ export const SceneInspector: React.FC<SceneInspectorProps> = ({
     updateSceneWithEditFlag({ motion, motion_scale: scale });
   };
 
+  const updateCaptionTimings = (caption: string, highlights: string[] = scene.highlight_words || []) => {
+    const timing = resolveSceneSpeechTiming(scene);
+    return timing.timingSource === 'actual_word'
+      ? scene.word_timings
+      : generateWordTimings(caption, timing.speechDuration, highlights, scene.role);
+  };
+
   const handleCaptionTextChange = (caption: string) => {
-    const segDur = Math.max(0.5, scene.end - scene.start);
-    const timings = generateWordTimings(caption, segDur, scene.highlight_words || []);
+    const timings = updateCaptionTimings(caption);
     updateSceneWithEditFlag({ caption, word_timings: timings });
   };
 
@@ -202,8 +208,7 @@ export const SceneInspector: React.FC<SceneInspectorProps> = ({
   const handleCaptionModeChange = (mode: CaptionMode) => {
     const baseText = scene.caption;
     const formatted = formatCaptionByMode(baseText, mode, scene.role);
-    const segDur = Math.max(0.5, scene.end - scene.start);
-    const timings = generateWordTimings(formatted, segDur, scene.highlight_words || []);
+    const timings = updateCaptionTimings(formatted);
     updateSceneWithEditFlag({ caption: formatted, caption_mode: mode, word_timings: timings });
   };
 
@@ -212,8 +217,7 @@ export const SceneInspector: React.FC<SceneInspectorProps> = ({
       .split(',')
       .map((w) => w.trim().toUpperCase())
       .filter(Boolean);
-    const segDur = Math.max(0.5, scene.end - scene.start);
-    const timings = generateWordTimings(scene.caption, segDur, words);
+    const timings = updateCaptionTimings(scene.caption, words);
     updateSceneWithEditFlag({ highlight_words: words, word_timings: timings });
   };
 

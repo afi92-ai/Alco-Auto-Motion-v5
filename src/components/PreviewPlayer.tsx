@@ -13,14 +13,13 @@ import {
 } from '../engine/sceneCompositionEngine';
 import {
   getActiveWordIndex,
-  determineCaptionDisplayMode,
   calculateCaptionLineWrapping,
   getActiveCaptionChunk,
   resolveCaptionAdaptivePosition,
   getCaptionPositionMetrics,
   calculateCaptionFontSize,
   getHighlightColorCategory,
-  resolveSceneSpeechTiming,
+  resolveSceneCaptionTiming,
 } from '../engine/captionEngine';
 import { getFaceSafeOverlayPlacement } from '../engine/talkingHeadDirector';
 import { TALKING_HEAD_MOTION_CONFIG, resolveTalkingHeadMotionProfile, clampScale } from '../config/talkingHeadMotionConfig';
@@ -845,26 +844,13 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     if (viewMode === 'raw' || !currentScene?.caption || currentScene.role === 'continuation') return null;
     if (currentScene.finalRenderContract?.captions?.render === false) return null;
 
-    const contractTiming = currentScene.finalRenderContract?.timing;
     const contractCaptions = currentScene.finalRenderContract?.captions;
-    const resolvedTiming = resolveSceneSpeechTiming(currentScene);
-
-    const speechStart = contractTiming?.speechStart ?? resolvedTiming.speechStart;
-    const speechDur = contractTiming?.speechDuration ?? resolvedTiming.speechDuration;
-    const timingSource = contractTiming?.timingSource ?? contractCaptions?.timingSource ?? resolvedTiming.timingSource;
-    const wordTimings = contractCaptions?.wordTimings || currentScene.word_timings;
+    const timing = resolveSceneCaptionTiming(currentScene, activeSceneIndex);
+    const { speechStart, speechDuration: speechDur, timingSource, wordTimings, text, displayMode } = timing;
     const speechElapsed = currentTime - speechStart;
+    if (timing.conflict || speechElapsed < 0 || speechElapsed >= speechDur) return null;
 
-    if (speechElapsed < 0 || speechElapsed > speechDur) {
-      return null;
-    }
-
-    const text = contractCaptions?.text || currentScene.caption;
-    const grammar = currentScene.caption_grammar || 'KEYWORD_EMPHASIS';
-    const role = currentScene.role || 'explanation';
     const intensity = currentScene.editing_intensity || 'MEDIUM';
-
-    const displayMode = contractCaptions?.displayMode || currentScene.caption_display_mode || determineCaptionDisplayMode(role, grammar, currentScene.visual_evidence?.type, activeSceneIndex);
 
     // Dynamic Time-Chunking: Strictly hides outside valid chunk intervals
     const { activeChunk, activeWordIdx, isWithinSpeechWindow } = getActiveCaptionChunk(

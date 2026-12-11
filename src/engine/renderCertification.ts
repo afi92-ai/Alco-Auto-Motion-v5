@@ -295,23 +295,6 @@ export function validateRendererContracts(
     }
 
     // 6. Caption Timings & Shared Validation Rules
-    if (scene.word_timings && Array.isArray(scene.word_timings) && scene.word_timings.length > 0) {
-      const sceneDur = Math.max(0, (scene.end || 0) - (scene.start || 0));
-      for (const wt of scene.word_timings) {
-        if (wt.startOffset < 0 || wt.endOffset < wt.startOffset || (sceneDur > 0 && wt.startOffset > sceneDur + 0.5)) {
-          issues.push({
-            code: 'CAPTION_TIMING_INVALID',
-            severity: 'ERROR',
-            renderer: 'ALL',
-            category: 'CAPTION',
-            sceneId: scene.id,
-            message: `${sceneLabel}: Invalid word timing offset for word "${wt.word}" [${wt.startOffset}s - ${wt.endOffset}s] exceeding scene duration ${sceneDur.toFixed(2)}s.`,
-          });
-          break;
-        }
-      }
-    }
-
     const timingVal = validateSceneCaptionTiming(scene);
     if (timingVal.intervalViolations.length > 0 || timingVal.durationViolations.length > 0) {
       const msg = [

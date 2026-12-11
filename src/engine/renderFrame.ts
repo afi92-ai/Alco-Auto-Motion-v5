@@ -1,13 +1,11 @@
 import { AlcoEditingProject, SceneEditPlan } from '../types';
 import {
   getActiveCaptionChunk,
-  determineCaptionDisplayMode,
-  resolveSceneSpeechTiming,
+  resolveSceneCaptionTiming,
   resolveCaptionAdaptivePosition,
   getCaptionPositionMetrics,
 } from './captionEngine';
 import {
-  sanitizeCaptionText,
   getPublicHeadline,
   resolveHookStyle,
   resolveHookLayout,
@@ -291,24 +289,13 @@ export function drawCaptionsOnCanvas(
   if (!scene.caption || scene.role === 'continuation') return;
   if (scene.finalRenderContract?.captions?.render === false) return;
 
-  const contractTiming = scene.finalRenderContract?.timing;
   const contractCaptions = scene.finalRenderContract?.captions;
-  const resolvedTiming = resolveSceneSpeechTiming(scene);
-
-  const speechStart = contractTiming?.speechStart ?? resolvedTiming.speechStart;
-  const speechDur = contractTiming?.speechDuration ?? resolvedTiming.speechDuration;
-  const timingSource = contractTiming?.timingSource ?? contractCaptions?.timingSource ?? resolvedTiming.timingSource;
-  const wordTimings = contractCaptions?.wordTimings || scene.word_timings;
+  const timing = resolveSceneCaptionTiming(scene, sceneIndex);
+  const { speechStart, speechDuration: speechDur, timingSource, wordTimings, displayMode } = timing;
   const speechElapsed = currentTime - speechStart;
+  if (timing.conflict || speechElapsed < 0 || speechElapsed >= speechDur) return;
 
-  if (speechElapsed < 0 || speechElapsed > speechDur) return;
-
-  const cleanCap = sanitizeCaptionText(contractCaptions?.text || scene.caption || '');
-  const text = cleanCap.toUpperCase();
-  const grammar = scene.caption_grammar || 'KEYWORD_EMPHASIS';
-  const role = scene.role || 'explanation';
-  const displayMode = contractCaptions?.displayMode || scene.caption_display_mode || determineCaptionDisplayMode(role, grammar, scene.visual_evidence?.type, sceneIndex);
-
+  const text = timing.text;
   const { activeChunk, activeWordIdx, isWithinSpeechWindow } = getActiveCaptionChunk(
     text,
     wordTimings,
@@ -399,7 +386,7 @@ export function drawCaptionsOnCanvas(
 
     let totalLineW = 0;
     const wordWidths = lineObj.words.map((w) => {
-      const wW = ctx.measureText(w.word).width;
+      const wW = ctx.measureText(w.word.toUpperCase()).width;
       totalLineW += wW + spaceW;
       return wW;
     });
@@ -434,7 +421,7 @@ export function drawCaptionsOnCanvas(
 
         ctx.shadowBlur = 0;
         ctx.fillStyle = '#020617';
-        ctx.fillText(wObj.word, wordX, lineY);
+        ctx.fillText(wObj.word.toUpperCase(), wordX, lineY);
       } else {
         if (!isSafeMode && captionTreatment !== 'SUBDUED' && captionTreatment !== 'MINIMAL') {
           ctx.shadowColor = 'rgba(0, 0, 0, 0.95)';
@@ -458,8 +445,8 @@ export function drawCaptionsOnCanvas(
         }
 
         ctx.fillStyle = textColor;
-        ctx.strokeText(wObj.word, wordX, lineY);
-        ctx.fillText(wObj.word, wordX, lineY);
+        ctx.strokeText(wObj.word.toUpperCase(), wordX, lineY);
+        ctx.fillText(wObj.word.toUpperCase(), wordX, lineY);
       }
 
       wordX += wWidth + spaceW;

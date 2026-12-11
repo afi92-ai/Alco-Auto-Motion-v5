@@ -7,7 +7,7 @@ import { AlcoEditingProject, AuditCheckStatus, SceneEditPlan, SceneLayerExecutio
 import type { VisualTreatmentPlan } from '../visualTreatments/types';
 import { enrichSceneWithDecisionEngine, selectSfxPurposeForScene, selectSfxNameForPurpose, getSfxDensityLimit, selectSfxForScene, selectBestSfxLayerForScene } from '../engine/decisionEngine';
 import { SFX_CONFIGS, INTERNAL_LAYER_CONFIGS, getLayerTiming, SHARED_MAPPING_VERSION } from '../utils/sharedMediaMapping';
-import { getPublicHeadline, formatPublicAssHeadline, resolveHookStyle, resolveHookLayout, sanitizeCaptionText, shouldRenderUpperHeadline, shouldRenderInternalLayer } from '../utils/headlineSanitizer';
+import { getPublicHeadline, formatPublicAssHeadline, resolveHookStyle, resolveHookLayout, shouldRenderUpperHeadline, shouldRenderInternalLayer } from '../utils/headlineSanitizer';
 import { HOOK_TEXT_STYLE_CONFIG } from '../config/hookTextStyleConfig';
 import { TALKING_HEAD_MOTION_CONFIG, resolveTalkingHeadMotionProfile, clampScale } from '../config/talkingHeadMotionConfig';
 import { SFX_EDITING_CONFIG } from '../config/sfxEditingConfig';
@@ -22,8 +22,8 @@ import {
   getHighlightColorCategory,
   classifyMarketingToken,
   buildCaptionChunks,
-  determineCaptionDisplayMode,
-  resolveSceneSpeechTiming,
+  resolveSceneCaptionTiming,
+  getSceneCaptionDiagnostics,
   validateSceneCaptionTiming,
 } from '../engine/captionEngine';
 import {
@@ -1107,27 +1107,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     // 2. Adaptive Subtitles (Strictly bound to approved speech intervals & timingSource)
     if (scene.finalRenderContract?.captions?.render === false) return;
-    const rawCaption = sanitizeCaptionText(scene.finalRenderContract?.captions?.text || scene.caption || '').trim();
-    if (!rawCaption || scene.role === 'continuation') return;
-
-    const contractTiming = scene.finalRenderContract?.timing;
+    const timing = resolveSceneCaptionTiming(scene, sIdx);
+    const { text: rawCaption, speechStart, speechDuration: speechDur, timingSource, wordTimings, displayMode } = timing;
+    if (!rawCaption || timing.conflict || scene.role === 'continuation') return;
     const contractCaptions = scene.finalRenderContract?.captions;
-    const resolvedTiming = resolveSceneSpeechTiming(scene);
-    const speechStart = contractTiming?.speechStart ?? resolvedTiming.speechStart;
-    const speechDur = contractTiming?.speechDuration ?? resolvedTiming.speechDuration;
-    const timingSource = contractTiming?.timingSource ?? contractCaptions?.timingSource ?? resolvedTiming.timingSource;
-    const wordTimings = contractCaptions?.wordTimings || scene.word_timings;
 
     const hasUpperHead = hasUpperHeadline;
     const hasEvidence = Boolean(scene.visual_evidence);
     const hasBrollMedia = Boolean(scene.broll);
     const adaptivePosition = contractCaptions?.adaptivePosition || scene.caption_adaptive_position || resolveCaptionAdaptivePosition(scene, hasUpperHead, hasEvidence, hasBrollMedia);
-    const displayMode = contractCaptions?.displayMode || scene.caption_display_mode || determineCaptionDisplayMode(
-      scene.role || 'explanation',
-      scene.caption_grammar || 'KEYWORD_EMPHASIS',
-      scene.visual_evidence?.type,
-      sIdx
-    );
 
     // Style resolution based on adaptive position & scene role
     const posNorm = String(adaptivePosition || 'LOWER').toUpperCase();
@@ -1162,9 +1150,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     const highlights = (scene.highlight_words || []).map(h => h.toLowerCase().trim()).filter(Boolean);
 
     chunks.forEach((chunk) => {
-      const absoluteChunkStart = speechStart + chunk.startOffset;
-      const absoluteChunkEnd = speechStart + chunk.endOffset;
-      if (absoluteChunkEnd <= absoluteChunkStart + 0.04) return;
+      // ASS timestamps have centisecond precision. Round inward to stay inside the approved window.
+      const absoluteChunkStart = Math.ceil((speechStart + chunk.startOffset) * 100) / 100;
+      const absoluteChunkEnd = Math.floor((speechStart + chunk.endOffset) * 100) / 100;
+      if (absoluteChunkEnd <= absoluteChunkStart) return;
 
       // Join wrapped lines with ASS newline tag \N
       let assText = chunk.wrappedLines.map(l => l.text).join('\\N');
@@ -1829,14 +1818,11 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const scenes: SceneEditPlan[] = [];
     for (let idx = 0; idx < rawScenes.length; idx++) {
       const rawScene = rawScenes[idx];
-      if (hasValidFinalSceneRenderContract(rawScene)) {
-        const contractTimingMismatch =
-          Math.abs((rawScene.finalRenderContract!.timing.start ?? 0) - (rawScene.start ?? 0)) > 0.05 ||
-          Math.abs((rawScene.finalRenderContract!.timing.end ?? 0) - (rawScene.end ?? 0)) > 0.05;
+      if (rawScene.finalRenderContract?.contractVersion === 'final-scene-render-contract/v1') {
         scenes.push(
-          contractTimingMismatch
-            ? attachFinalSceneRenderContract(rawScene, idx, rawScene.finalRenderContract!.source || 'approved_scene_plan')
-            : applyFinalSceneRenderContract(rawScene)
+          hasValidFinalSceneRenderContract(rawScene)
+            ? applyFinalSceneRenderContract(rawScene)
+            : attachFinalSceneRenderContract(rawScene, idx, rawScene.finalRenderContract.source)
         );
         continue;
       }
@@ -1850,6 +1836,11 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         enriched.visualDecision = 'KEEP_AROLL';
       }
       scenes.push(attachFinalSceneRenderContract(enriched, idx, 'legacy_fallback'));
+    }
+
+    const captionPreflight = scenes.flatMap((scene, idx) => getSceneCaptionDiagnostics(scene, idx).diagnostics);
+    if (captionPreflight.length > 0) {
+      throw new Error(captionPreflight.map((diagnostic) => diagnostic.message).join('\n'));
     }
 
     const targetFps = req.targetFps || 24;
@@ -4393,7 +4384,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       hookFontSize: assResult.hookFontSize,
       hookLayout: assResult.hookLayout,
       editorGuideVisible: false,
-      previewFinalHookParity: designAudit.previewFinalHookSizeMatched && designAudit.premiumSpacingApplied && designAudit.browserConfigHasNoServerImports && !designAudit.hookCaptionCollision && !designAudit.captionLooksTooLong,
+      previewFinalHookParity: designAudit.previewFinalHookSizeMatched && designAudit.premiumSpacingApplied && designAudit.browserConfigHasNoServerImports && !designAudit.hookCaptionCollision && designAudit.captionTimingValidationPassed,
       previewHookFontSize: assResult.hookFontSize,
       finalHookFontSize: assResult.hookFontSize,
       previewHookScaleRatio: designAudit.previewHookScaleRatio,
@@ -4463,6 +4454,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       captionWordCountViolations: designAudit.captionWordCountViolations,
       captionLineCountViolations: designAudit.captionLineCountViolations,
       captionIntervalViolations: designAudit.captionIntervalViolations,
+      captionDiagnostics: designAudit.captionDiagnostics,
       longActualSpeechWarnings: designAudit.longActualSpeechWarnings.length > 0 ? designAudit.longActualSpeechWarnings : undefined,
       captionTimingValidationPassed: designAudit.captionTimingValidationPassed,
       captionTimingSourceSummary,

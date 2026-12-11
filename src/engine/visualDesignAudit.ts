@@ -1,6 +1,6 @@
 import { AlcoEditingProject, AuditCheckStatus, HookTextStyle, NormalizedRect } from '../types';
 import { HOOK_TEXT_STYLE_CONFIG } from '../config/hookTextStyleConfig';
-import { validateSceneCaptionTiming } from './captionEngine';
+import { getSceneCaptionDiagnostics } from './captionEngine';
 import { expandRectByScale, isWithinPlatformSafeZone } from './sceneCompositionEngine';
 import {
   buildReservedCaptionRegion,
@@ -18,6 +18,7 @@ export interface VisualDesignAuditResult {
   browserConfigHasNoServerImports: boolean;
   captionLooksTooLong: boolean;
   longCaptionChunks: string[];
+  captionDiagnostics: string[];
   captionDurationViolations: number;
   captionWordCountViolations: number;
   captionLineCountViolations: number;
@@ -131,6 +132,7 @@ export function runVisualDesignAudit(
 
   // 3. Audit Caption Chunking & Shared Timing Rules across all scenes
   const longCaptionChunks: string[] = [];
+  const captionDiagnostics: string[] = [];
   const longActualSpeechWarnings: string[] = [];
   let captionDurationViolations = 0;
   let captionWordCountViolations = 0;
@@ -138,25 +140,15 @@ export function runVisualDesignAudit(
   let captionIntervalViolations = 0;
 
   scenes.forEach((scene, sIdx) => {
-    const timingValidation = validateSceneCaptionTiming(scene);
+    const { validation: timingValidation, diagnostics } = getSceneCaptionDiagnostics(scene, sIdx);
     captionDurationViolations += timingValidation.durationViolations.length;
     captionWordCountViolations += timingValidation.wordCountViolations.length;
     captionLineCountViolations += timingValidation.lineCountViolations.length;
     captionIntervalViolations += timingValidation.intervalViolations.length;
 
-    timingValidation.wordCountViolations.forEach((v) => {
-      longCaptionChunks.push(`Scene ${sIdx + 1} Chunk ${v.chunkIndex + 1} ("${v.text}") has ${v.wordCount} words (limit: 5).`);
-    });
-    timingValidation.lineCountViolations.forEach((v) => {
-      longCaptionChunks.push(`Scene ${sIdx + 1} Chunk ${v.chunkIndex + 1} ("${v.text}") has ${v.lineCount} lines (limit: 2).`);
-    });
-    timingValidation.durationViolations.forEach((v) => {
-      longCaptionChunks.push(
-        `Scene ${sIdx + 1} Chunk ${v.chunkIndex + 1} ("${v.text}") estimated duration ${v.durationSec.toFixed(1)}s exceeds 3.5s limit.`
-      );
-    });
-    timingValidation.intervalViolations.forEach((v) => {
-      longCaptionChunks.push(`Scene ${sIdx + 1} Chunk ${v.chunkIndex + 1}: ${v.reason}.`);
+    diagnostics.forEach(({ category, message }) => {
+      captionDiagnostics.push(message);
+      if (category !== 'CAPTION_INTERVAL_INVALID') longCaptionChunks.push(message);
     });
     timingValidation.longActualSpeechWarnings.forEach((w) => {
       longActualSpeechWarnings.push(
@@ -165,10 +157,10 @@ export function runVisualDesignAudit(
     });
   });
 
-  const captionTimingValidationPassed = longCaptionChunks.length === 0;
-  const captionLooksTooLong = !captionTimingValidationPassed;
-  if (captionLooksTooLong) {
-    parityFailureReasons.push(`Caption timing/chunking audit failed: ${longCaptionChunks.length} violations detected.`);
+  const captionTimingValidationPassed = captionDiagnostics.length === 0;
+  const captionLooksTooLong = longCaptionChunks.length > 0;
+  if (!captionTimingValidationPassed) {
+    parityFailureReasons.push(`Caption timing/chunking audit failed: ${captionDiagnostics.length} violations detected.`);
   }
 
   // 4. Audit Caption Box Heaviness accurately
@@ -657,7 +649,7 @@ export function runVisualDesignAudit(
   if (!duplicateUpperText) score -= 25;
   if (!metaAdsSafeZonePassed) score -= 15;
   if (!hookTextSanitized && headlineRenderedInFirstScene) score -= 20;
-  if (captionLooksTooLong) score -= 20;
+  if (!captionTimingValidationPassed) score -= 20;
   if (captionBoxTooHeavy) score -= 15;
   if (hookLooksTooSmall && headlineRenderedInFirstScene) score -= 15;
   if (!previewFinalHookSizeMatched && headlineRenderedInFirstScene) score -= 15;
@@ -680,8 +672,8 @@ export function runVisualDesignAudit(
       isGenericFallback && 'Hook fallback terlalu generik',
     ].filter(Boolean).join('; ');
     recommendedDesignFix = `Text Fix: ${hookIssues || 'Format headline tidak ideal'}.`;
-  } else if (longCaptionChunks.length > 0) {
-    recommendedDesignFix = `Caption Fix: ${longCaptionChunks[0]}`;
+  } else if (captionDiagnostics.length > 0) {
+    recommendedDesignFix = `Caption Fix: ${captionDiagnostics[0]}`;
   } else if (captionBoxTooHeavy) {
     recommendedDesignFix = `Style Fix: ${captionBoxAuditReason}. Remove heavy dark box behind subtitle text.`;
   } else if (hookLooksTooSmall && headlineRenderedInFirstScene) {
@@ -704,6 +696,7 @@ export function runVisualDesignAudit(
     browserConfigHasNoServerImports,
     captionLooksTooLong,
     longCaptionChunks,
+    captionDiagnostics,
     captionDurationViolations,
     captionWordCountViolations,
     captionLineCountViolations,

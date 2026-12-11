@@ -22,6 +22,7 @@ import {
   extractPowerHighlightWords,
   generateWordTimings,
   determineCaptionDisplayMode,
+  resolveSceneSpeechTiming,
 } from './captionEngine';
 import { determineBrollDecision } from './brollDirector';
 import { mapContentTypeToFunnelStage, selectCaptionGrammar } from './funnelEngine';
@@ -429,21 +430,12 @@ export function buildIntelligentEditPlan(
     const captionGrammar = selectCaptionGrammar(role, funnelStage, i);
     const captionText = formatCaptionByMode(seg.text, captionMode, role);
     const highlightWords = extractPowerHighlightWords(captionText, role === 'hook' ? 3 : 2);
-    const segWordsCount = captionText.split(/\s+/).filter(Boolean).length;
-    const hasActualWordTimings =
-      (seg?.word_timings_source === 'actual_word' || seg?.speech_timing_source === 'actual_word') &&
-      Array.isArray(seg?.word_timings) &&
-      seg.word_timings.length >= segWordsCount &&
-      segWordsCount > 0;
-    const speechTimingSource = hasActualWordTimings
-      ? 'actual_word'
-      : seg?.speech_timing_source === 'actual_speech'
-      ? 'actual_speech'
-      : 'estimated';
-    const wordTimings = hasActualWordTimings
+    const speechTiming = resolveSceneSpeechTiming(seg);
+    const speechTimingSource = speechTiming.timingSource;
+    const wordTimingsSource = speechTimingSource === 'actual_word' ? 'actual_word' : 'estimated';
+    const wordTimings = wordTimingsSource === 'actual_word'
       ? seg.word_timings
-      : generateWordTimings(captionText, segDur, highlightWords, role);
-    const wordTimingsSource = hasActualWordTimings ? 'actual_word' : 'estimated';
+      : generateWordTimings(captionText, speechTiming.speechDuration, highlightWords, role);
 
     let captionStyle: CaptionPreset = 'highlight';
     if (role === 'hook' || scores.hook_strength >= 85) {
@@ -535,9 +527,10 @@ export function buildIntelligentEditPlan(
       id: seg.id || i + 1,
       start: seg.start,
       end: seg.end,
-      speech_start: typeof seg?.speech_start === 'number' ? seg.speech_start : seg.start,
-      speech_end: typeof seg?.speech_end === 'number' ? seg.speech_end : seg.end,
-      speech_duration: typeof seg?.speech_duration === 'number' && seg.speech_duration > 0 ? seg.speech_duration : segDur,
+      speech_start: speechTiming.conflict ? seg.speech_start : speechTiming.speechStart,
+      speech_end: speechTiming.conflict ? seg.speech_end : speechTiming.speechEnd,
+      speech_duration: speechTiming.speechDuration,
+      word_timing_origin: wordTimingsSource === 'actual_word' ? seg.start : undefined,
       speech_timing_source: speechTimingSource,
       word_timings_source: wordTimingsSource,
       role,

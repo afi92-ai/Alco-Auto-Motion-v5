@@ -1435,26 +1435,21 @@ export function enrichSceneWithDecisionEngine(
     : (scene.highlight_words && scene.highlight_words.length > 0 ? scene.highlight_words.slice(0, 3) : []);
 
   // Preserve actual word timings if provided by ASR; otherwise generate weighted estimated timings.
-  const captionWordsForTiming = (sanitizedCaption || '').split(/\s+/).filter(Boolean);
-  const hasActualWordTimings =
-    (scene.word_timings_source === 'actual_word' || scene.speech_timing_source === 'actual_word') &&
-    Array.isArray(scene.word_timings) &&
-    scene.word_timings.length >= captionWordsForTiming.length &&
-    captionWordsForTiming.length > 0;
   const resolvedTimingInfo = resolveSceneSpeechTiming(scene);
-  const timingSpeechDur = hasActualWordTimings
-    ? resolvedTimingInfo.speechDuration
-    : Math.max(0.2, typeof scene.speech_duration === 'number' && scene.speech_duration > 0 ? scene.speech_duration : sceneDuration);
+  const hasActualWordTimings = resolvedTimingInfo.timingSource === 'actual_word';
+  const timingSpeechDur = resolvedTimingInfo.speechDuration;
 
-  const generatedTimings = hasActualWordTimings && scene.word_timings
-    ? scene.word_timings.map((wt) => {
-        const cleanWord = String(wt.word || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const storedWordTimings = scene.word_timings ?? scene.finalRenderContract?.captions?.wordTimings;
+  const generatedTimings = hasActualWordTimings
+    ? (Array.isArray(storedWordTimings) ? storedWordTimings.map((wt) => {
+        if (!wt) return wt;
+        const cleanWord = String(wt?.word || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
         const isHighlight = finalHighlights.some((hw) => {
           const h = hw.toUpperCase().replace(/[^A-Z0-9]/g, '');
           return h === cleanWord || (h.length > 2 && (cleanWord.includes(h) || h.includes(cleanWord)));
         });
         return { ...wt, isHighlight };
-      })
+      }) : undefined)
     : generateWordTimings(
         sanitizedCaption,
         timingSpeechDur,
@@ -1462,11 +1457,7 @@ export function enrichSceneWithDecisionEngine(
         scene.role || 'explanation'
       );
 
-  const speech_timing_source = hasActualWordTimings
-    ? 'actual_word'
-    : scene.speech_timing_source === 'actual_speech'
-    ? 'actual_speech'
-    : 'estimated';
+  const speech_timing_source = resolvedTimingInfo.timingSource;
   const word_timings_source = hasActualWordTimings ? 'actual_word' : 'estimated';
 
   // Step 9.2: Safe-Zone Collision Avoidance & Adaptive Position

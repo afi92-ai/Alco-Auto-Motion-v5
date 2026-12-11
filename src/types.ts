@@ -776,6 +776,8 @@ export interface FinalSceneRenderContract {
     displayMode?: CaptionDisplayMode;
     highlightWords: string[];
     wordTimings?: WordTiming[];
+    wordTimingTimebase?: 'scene_relative' | 'speech_relative';
+    wordTimingOrigin?: number;
     timingSource?: SpeechTimingSource;
     adaptivePosition?: 'LOWER' | 'CENTER-LOW' | 'UPPER-LOW';
     reservedRegion?: NormalizedRect;
@@ -898,6 +900,8 @@ export interface SceneEditPlan {
   speech_end?: number;
   speech_duration?: number;
   speech_timing_source?: SpeechTimingSource;
+  /** Original absolute scene start for actual word offsets. */
+  word_timing_origin?: number;
   word_timings_source?: 'actual_word' | 'estimated';
   caption_timing_validation?: CaptionTimingValidationResult;
   spatial_validation?: SpatialCollisionCheckResult;
@@ -1481,6 +1485,7 @@ export interface RenderParityDiagnostics {
   captionWordCountViolations?: number;
   captionLineCountViolations?: number;
   captionIntervalViolations?: number;
+  captionDiagnostics?: string[];
   longActualSpeechWarnings?: string[];
   captionTimingValidationPassed?: boolean;
   captionTimingSourceSummary?: string;

@@ -33,24 +33,24 @@ export function reconcileScenesToSourceDuration(
   const rawList: SceneEditPlan[] = (scenes || []).map((s, idx) => {
     const rawStart = Number(s.start) || 0;
     const rawEnd = Number(s.end) || 0;
-    const hasExplicitSpeechStart = typeof s.speech_start === 'number';
-    const hasExplicitSpeechEnd = typeof s.speech_end === 'number';
-    const origSpeechStart = hasExplicitSpeechStart ? s.speech_start! : rawStart;
-    const origSpeechEnd = hasExplicitSpeechEnd ? s.speech_end! : rawEnd;
-    const origSpeechDur = typeof s.speech_duration === 'number' && s.speech_duration > 0
-      ? s.speech_duration
-      : Math.max(0.1, origSpeechEnd - origSpeechStart);
+    const speechSource = s.word_timings_source === 'actual_word' ? 'actual_word' :
+      s.speech_timing_source ?? s.finalRenderContract?.timing.timingSource ??
+      s.finalRenderContract?.captions?.timingSource ?? 'estimated';
+    const fullSceneEstimate = speechSource === 'estimated' &&
+      (s.speech_start ?? rawStart) === rawStart && (s.speech_end ?? rawEnd) === rawEnd;
 
     return {
       ...s,
       id: typeof s.id === 'number' ? s.id : idx,
       start: rawStart,
       end: rawEnd,
-      speech_start: origSpeechStart,
-      speech_end: origSpeechEnd,
-      speech_duration: origSpeechDur,
-      speech_timing_source: s.speech_timing_source || (s.word_timings_source === 'actual_word' ? 'actual_word' : 'estimated'),
-      word_timings_source: s.word_timings_source || 'estimated',
+      speech_start: fullSceneEstimate ? undefined : s.speech_start,
+      speech_end: fullSceneEstimate ? undefined : s.speech_end,
+      speech_timing_source: speechSource,
+      word_timing_origin: speechSource === 'actual_word'
+        ? s.word_timing_origin ?? s.finalRenderContract?.captions?.wordTimingOrigin ??
+          s.finalRenderContract?.timing.start ?? rawStart
+        : undefined,
     };
   });
 
