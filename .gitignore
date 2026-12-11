@@ -8,6 +8,6 @@ coverage/
 .env*
 !.env.example
 
-# Do NOT ignore native desktop FFmpeg binaries
-!resources/ffmpeg/ffmpeg.exe
-!resources/ffmpeg/ffprobe.exe
+# Local FFmpeg binaries
+/resources/ffmpeg/ffmpeg.exe
+/resources/ffmpeg/ffprobe.exe
