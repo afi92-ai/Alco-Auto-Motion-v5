@@ -1145,6 +1145,8 @@ export interface SceneLayerExecutionRecord {
   layerType: 'headline' | 'internal_visual_layer' | 'visual_treatment' | 'external_broll';
   layerIdentity: string;
   expectedRenderStatus: 'REQUIRED' | 'SUPPRESSED' | 'NONE';
+  preparationStatus?: 'PREPARED' | 'NOT_PREPARED' | 'SUPPRESSED' | 'NOT_APPLICABLE';
+  executionStatus?: 'EXECUTED' | 'NOT_EXECUTED' | 'SKIPPED_SUPPRESSED' | 'NOT_VERIFIED';
   actualExecutionStatus: 'EXECUTED' | 'NOT_EXECUTED' | 'SKIPPED_SUPPRESSED' | 'NOT_VERIFIED';
   validationStatus: LayerValidationStatus;
   failureReason?: string;
@@ -1683,8 +1685,16 @@ export interface RenderParityDiagnostics {
   contractDecisionVerified?: boolean;
   rendererExecutionVerified?: boolean;
   contractDecisionStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  layerPreparationStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
   rendererExecutionStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
   pixelVisualStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  outputFileExists?: boolean;
+  outputFileReadable?: boolean;
+  outputFileSizeBytes?: number;
+  ffprobeOutputSucceeded?: boolean;
+  outputVideoStreamValid?: boolean;
+  outputDurationValid?: boolean;
+  outputFrameCountValid?: boolean;
   sceneLayerValidations?: SceneLayerExecutionRecord[];
   sfxSurvivalTrace?: {
     aiSfxIntentCount: number;
@@ -1747,6 +1757,7 @@ export interface RenderDiagnosticInfo {
   downloadUrl?: string;
   renderedBlobUrl?: string;
   fileSizeBytes?: number;
+  rendererKind?: 'server' | 'browser';
   diagnostics?: Record<string, any>;
   renderParity?: RenderParityDiagnostics;
 }

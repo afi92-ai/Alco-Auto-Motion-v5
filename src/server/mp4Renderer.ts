@@ -79,6 +79,13 @@ export interface ServerRenderDiagnostics {
   outputValidationPassed?: boolean;
   creativeApprovalPassed?: boolean;
   finalExportApproved?: boolean;
+  outputFileExists?: boolean;
+  outputFileReadable?: boolean;
+  outputFileSizeBytes?: number;
+  ffprobeOutputSucceeded?: boolean;
+  outputVideoStreamValid?: boolean;
+  outputDurationValid?: boolean;
+  outputFrameCountValid?: boolean;
   qaFailureDetails?: StructuredQaFailureItem[];
   sourceWidth?: number;
   sourceHeight?: number;
@@ -865,6 +872,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         layerType: 'internal_visual_layer',
         layerIdentity: isInternalFormat ? internalFormat : 'none',
         expectedRenderStatus: 'SUPPRESSED',
+        preparationStatus: 'SUPPRESSED',
+        executionStatus: 'SKIPPED_SUPPRESSED',
         actualExecutionStatus: 'SKIPPED_SUPPRESSED',
         validationStatus: 'NOT_APPLICABLE',
       });
@@ -901,14 +910,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           if (internalFormat === 'typography') typographyRenderedCount++;
           else if (internalFormat === 'motion_graphic') motionGraphicRenderedCount++;
           else dataCardRenderedCount++;
+          // Stage A: ASS dialogue prepared only; Stage B execution verified after FFmpeg + FFprobe
           assLayerRecords.push({
             sceneId,
             sceneIndex: sIdx + 1,
             layerType: 'internal_visual_layer',
             layerIdentity: internalFormat,
             expectedRenderStatus: 'REQUIRED',
-            actualExecutionStatus: 'EXECUTED',
-            validationStatus: 'PASS',
+            preparationStatus: 'PREPARED',
+            executionStatus: 'NOT_VERIFIED',
+            actualExecutionStatus: 'NOT_VERIFIED',
+            validationStatus: 'NOT_VERIFIED',
           });
         } else {
           assLayerRecords.push({
@@ -917,6 +929,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             layerType: 'internal_visual_layer',
             layerIdentity: internalFormat,
             expectedRenderStatus: 'REQUIRED',
+            preparationStatus: 'NOT_PREPARED',
+            executionStatus: 'NOT_EXECUTED',
             actualExecutionStatus: 'NOT_EXECUTED',
             validationStatus: 'FAIL',
             failureReason: `Scene ${sIdx + 1}: Approved internal layer (${internalFormat}) timing window <= 0.1s`,
@@ -929,6 +943,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           layerType: 'internal_visual_layer',
           layerIdentity: isInternalFormat ? internalFormat : String(internalFormat),
           expectedRenderStatus: 'REQUIRED',
+          preparationStatus: 'NOT_PREPARED',
+          executionStatus: 'NOT_EXECUTED',
           actualExecutionStatus: 'NOT_EXECUTED',
           validationStatus: 'FAIL',
           failureReason: `Scene ${sIdx + 1}: Approved internal layer (${internalFormat}) missing renderable content or unsupported format`,
@@ -945,6 +961,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         layerType: 'visual_treatment',
         layerIdentity: contractVtPlan?.template || contractVtPlan?.family || 'visual_treatment',
         expectedRenderStatus: 'SUPPRESSED',
+        preparationStatus: 'SUPPRESSED',
+        executionStatus: 'SKIPPED_SUPPRESSED',
         actualExecutionStatus: 'SKIPPED_SUPPRESSED',
         validationStatus: 'NOT_APPLICABLE',
       });
@@ -968,8 +986,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           layerType: 'visual_treatment',
           layerIdentity: contractVtPlan?.template || visualTreatmentEvent.bucket,
           expectedRenderStatus: 'REQUIRED',
-          actualExecutionStatus: 'EXECUTED',
-          validationStatus: 'PASS',
+          preparationStatus: 'PREPARED',
+          executionStatus: 'NOT_VERIFIED',
+          actualExecutionStatus: 'NOT_VERIFIED',
+          validationStatus: 'NOT_VERIFIED',
         });
       } else if (
         contractVt?.render &&
@@ -984,6 +1004,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           layerType: 'visual_treatment',
           layerIdentity: contractVtPlan.template || contractVtPlan.family,
           expectedRenderStatus: 'REQUIRED',
+          preparationStatus: 'NOT_PREPARED',
+          executionStatus: 'NOT_EXECUTED',
           actualExecutionStatus: 'NOT_EXECUTED',
           validationStatus: 'FAIL',
           failureReason: `Scene ${sIdx + 1}: Approved visual treatment (${contractVtPlan.template}) did not generate an ASS event`,
@@ -999,6 +1021,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         layerType: 'headline',
         layerIdentity: contractHeadline.mode || 'headline',
         expectedRenderStatus: 'SUPPRESSED',
+        preparationStatus: 'SUPPRESSED',
+        executionStatus: 'SKIPPED_SUPPRESSED',
         actualExecutionStatus: 'SKIPPED_SUPPRESSED',
         validationStatus: 'NOT_APPLICABLE',
       });
@@ -1007,7 +1031,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ? { ...scene, hookText: contractHeadline.text, headline: contractHeadline.text, key_phrase: contractHeadline.text }
         : scene;
       const punchyUpperText = formatPublicAssHeadline(headlineSourceScene);
-      let headlineExecutedForScene = false;
+      let headlinePreparedForScene = false;
       if (punchyUpperText) {
         const isCloseUpFace = scene.talking_head_framing?.framing_mode === 'close_up_impact' ||
           (scene.talking_head_framing?.eyeline_y_percent !== undefined && scene.talking_head_framing.eyeline_y_percent < 30);
@@ -1062,7 +1086,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         if (headlineEnd > headlineStart + 0.3) {
           ass += `Dialogue: 3,${formatAssTime(headlineStart)},${formatAssTime(headlineEnd)},${styleToUse},,0,0,0,,${animatedHeadlineText}\n`;
-          headlineExecutedForScene = true;
+          headlinePreparedForScene = true;
         }
       }
       assLayerRecords.push({
@@ -1071,9 +1095,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         layerType: 'headline',
         layerIdentity: contractHeadline?.mode || 'headline',
         expectedRenderStatus: 'REQUIRED',
-        actualExecutionStatus: headlineExecutedForScene ? 'EXECUTED' : 'NOT_EXECUTED',
-        validationStatus: headlineExecutedForScene ? 'PASS' : 'FAIL',
-        ...(headlineExecutedForScene
+        preparationStatus: headlinePreparedForScene ? 'PREPARED' : 'NOT_PREPARED',
+        executionStatus: headlinePreparedForScene ? 'NOT_VERIFIED' : 'NOT_EXECUTED',
+        actualExecutionStatus: headlinePreparedForScene ? 'NOT_VERIFIED' : 'NOT_EXECUTED',
+        validationStatus: headlinePreparedForScene ? 'NOT_VERIFIED' : 'FAIL',
+        ...(headlinePreparedForScene
           ? {}
           : { failureReason: `Scene ${sIdx + 1}: Approved headline produced empty ASS text or window <= 0.3s` }),
       });
@@ -1882,6 +1908,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
           layerType: 'external_broll',
           layerIdentity: 'external_broll',
           expectedRenderStatus: 'SUPPRESSED',
+          preparationStatus: 'SUPPRESSED',
+          executionStatus: 'SKIPPED_SUPPRESSED',
           actualExecutionStatus: 'SKIPPED_SUPPRESSED',
           validationStatus: 'NOT_APPLICABLE',
         });
@@ -1940,6 +1968,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
               layerType: recordLayerType,
               layerIdentity: recordLayerIdentity,
               expectedRenderStatus: 'REQUIRED',
+              preparationStatus: 'NOT_PREPARED',
+              executionStatus: 'NOT_EXECUTED',
               actualExecutionStatus: 'NOT_EXECUTED',
               validationStatus: 'FAIL',
               failureReason: windowReason,
@@ -1954,6 +1984,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
             layerType: recordLayerType,
             layerIdentity: recordLayerIdentity,
             expectedRenderStatus: 'REQUIRED',
+            preparationStatus: 'NOT_PREPARED',
+            executionStatus: 'NOT_EXECUTED',
             actualExecutionStatus: 'NOT_EXECUTED',
             validationStatus: 'FAIL',
             failureReason: dlReason,
@@ -1968,6 +2000,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
           layerType: 'external_broll',
           layerIdentity: 'external_broll',
           expectedRenderStatus: 'REQUIRED',
+          preparationStatus: 'NOT_PREPARED',
+          executionStatus: 'NOT_EXECUTED',
           actualExecutionStatus: 'NOT_EXECUTED',
           validationStatus: 'FAIL',
           failureReason: missingUrlReason,
@@ -2482,14 +2516,17 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         }
         currentVLabel = nextVLabel;
         asset.wiredInFilterGraph = true;
+        // Stage A: prepared and wired in filter graph; Stage B execution verified after FFmpeg + FFprobe
         brollLayerRecords.push({
           sceneId: asset.sceneId,
           sceneIndex: asset.sceneIdx + 1,
           layerType: asset.layerType,
           layerIdentity: asset.layerIdentity,
           expectedRenderStatus: 'REQUIRED',
-          actualExecutionStatus: 'EXECUTED',
-          validationStatus: 'PASS',
+          preparationStatus: 'PREPARED',
+          executionStatus: 'NOT_VERIFIED',
+          actualExecutionStatus: 'NOT_VERIFIED',
+          validationStatus: 'NOT_VERIFIED',
         });
       });
     }
@@ -2497,7 +2534,9 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     // Batch 6: Apply Modern Creator Captions ASS filter with custom font directory
     const fontsDir = path.join(process.cwd(), 'public', 'fonts');
     const escapedFontsDir = fontsDir.replace(/\\/g, '/').replace(/:/g, '\\:');
-    filterComplexLines.push(`[${currentVLabel}]ass='${escapedAssPath}':fontsdir='${escapedFontsDir}',format=yuv420p[v_final]`);
+    const assFilterExpr = `[${currentVLabel}]ass='${escapedAssPath}':fontsdir='${escapedFontsDir}',format=yuv420p[v_final]`;
+    filterComplexLines.push(assFilterExpr);
+    const assFilterWiredInGraph = filterComplexLines.some((line) => line.includes(`ass='${escapedAssPath}'`));
 
     // Batch 4: Natural Synthesized SFX Generation & Sidechain Balancing
     let audioFilterGraph = '';
@@ -2688,8 +2727,10 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       await execFileAsync(ffmpegPath, args, { maxBuffer: 1024 * 1024 * 60 });
     };
 
+    let ffmpegExecutionSucceeded = false;
     try {
       await runFfmpegParity();
+      ffmpegExecutionSucceeded = true;
     } catch (parityErr: any) {
       const errStr = parityErr?.message || String(parityErr);
       console.error('[Server MP4 Render] Full parity filter complex failed:', errStr);
@@ -2706,15 +2747,30 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       throw encErr;
     }
 
-    // 10. Probe output MP4 to rigorously validate output
+    // 10. Verify actual filesystem output and probe output MP4 with FFprobe
+    const outputFileExists = fs.existsSync(outputMp4Path);
+    let outputFileReadable = false;
+    let actualStatSize = 0;
+    if (outputFileExists) {
+      try {
+        await fs.promises.access(outputMp4Path, fs.constants.R_OK);
+        outputFileReadable = true;
+        actualStatSize = (await fs.promises.stat(outputMp4Path)).size;
+      } catch {
+        outputFileReadable = false;
+      }
+    }
+
     const outputProbe = await probeMediaWithFfprobe(outputMp4Path);
-    const outputDuration = outputProbe.duration > 0 ? outputProbe.duration : targetDuration;
+    const ffprobeOutputSucceeded = Boolean(outputProbe.hasVideo && outputProbe.duration > 0);
+    const outputVideoStreamValid = Boolean(outputProbe.hasVideo);
+    const outputDuration = outputProbe.duration > 0 ? outputProbe.duration : 0;
     const outputHasAudio = outputProbe.hasAudio;
     const videoDuration = outputProbe.videoDuration > 0 ? outputProbe.videoDuration : outputDuration;
     const audioDuration = outputHasAudio ? (outputProbe.audioDuration > 0 ? outputProbe.audioDuration : outputDuration) : 0;
-    const outputFps = outputProbe.fps || targetFps;
-    const outputFrameCount = Math.round(outputDuration * outputFps);
-    const fileSizeBytes = outputProbe.sizeBytes;
+    const outputFps = outputProbe.fps || 0;
+    const outputFrameCount = outputDuration > 0 && outputFps > 0 ? Math.round(outputDuration * outputFps) : 0;
+    const fileSizeBytes = actualStatSize > 0 ? actualStatSize : outputProbe.sizeBytes;
     const renderTimeSec = (Date.now() - startTime) / 1000;
 
     const audioVideoDurationDeltaMs = sourceHasAudio
@@ -2770,14 +2826,17 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const visualAudit = await analyzeVisualAuthenticity(outputMp4Path, outputDuration);
     const { visualVarianceScore, isSyntheticLooking, sampledFrameCount } = visualAudit;
 
-    // Multi-Factor Validation Rules
-    const isDurationOk = outputDuration >= targetDuration * 0.95;
-    const isFpsOk = Math.abs(outputFps - targetFps) <= 1;
+    // Multi-Factor Validation Rules (strict output proof — never assume duration/frames without probe)
+    const outputDurationValid = outputDuration > 0 && outputDuration >= targetDuration * 0.95;
+    const outputFrameCountValid = outputFrameCount > 0;
+    const isDurationOk = outputDurationValid;
+    const isFpsOk = outputFps > 0 && Math.abs(outputFps - targetFps) <= 1;
     const isTimelineSyncOk = (!sourceHasAudio || audioVideoTimelineMatched) && isStreamDurationSyncOk;
     const isAudioOk = (!sourceHasAudio || sourceAudioIsSilent || (!outputAudioIsSilent && outputHasAudio)) && isTimelineSyncOk;
     const isVisualOk = !usedSyntheticFallback && !isSyntheticLooking && visualVarianceScore >= 25;
     const isNoFallbackOk = !usedSyntheticFallback;
-    const isSizeOk = fileSizeBytes >= 30000;
+    const isSizeOk = outputFileExists && outputFileReadable && fileSizeBytes >= 30000;
+    const isOutputMediaValid = outputFileExists && outputFileReadable && ffprobeOutputSucceeded && outputVideoStreamValid && outputDurationValid && outputFrameCountValid;
 
     // SFX Mix error or output silence validation block (Batch 3)
     const sfxPlannedCount = sfxPlannedScenes.length;
@@ -2787,7 +2846,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const sfxFailedToMix = sfxPlannedCount > 0 && sfxMixGraphApplied && (outputAudioIsSilent || sfxAudioAnalysisStatus === 'failed');
     const isSfxOk = !sfxFailedToMix;
 
-    let validationPassed = isDurationOk && isFpsOk && isAudioOk && isVisualOk && isNoFallbackOk && isSizeOk && isSfxOk;
+    let validationPassed = isOutputMediaValid && isDurationOk && isFpsOk && isAudioOk && isVisualOk && isNoFallbackOk && isSizeOk && isSfxOk;
     let failureReason: string | undefined;
     let failedStage: RenderFailedStage | undefined;
     let technicalDetail: string | undefined;
@@ -2798,6 +2857,16 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       failedStage = 'server_receive_upload';
       technicalDetail = 'Render beralih ke synthetic fallback karena file video sumber tidak terbaca secara valid.';
       recommendedFix = 'Unggah file video MP4/MOV asli yang bisa diputar di browser.';
+    } else if (!outputFileExists || !outputFileReadable) {
+      failureReason = 'File MP4 output tidak ditemukan atau tidak dapat dibaca di server.';
+      failedStage = 'server_probe_output';
+      technicalDetail = `outputFileExists=${outputFileExists}, outputFileReadable=${outputFileReadable}, path=${outputMp4Path}`;
+      recommendedFix = 'Periksa permission disk / ruang penyimpanan server lalu render ulang.';
+    } else if (!ffprobeOutputSucceeded || !outputVideoStreamValid || !outputFrameCountValid) {
+      failureReason = 'Output MP4 gagal diverifikasi FFprobe atau tidak memiliki stream video yang valid.';
+      failedStage = 'server_probe_output';
+      technicalDetail = `ffprobeOutputSucceeded=${ffprobeOutputSucceeded}, outputVideoStreamValid=${outputVideoStreamValid}, outputDuration=${outputDuration}, outputFrameCount=${outputFrameCount}`;
+      recommendedFix = 'Periksa log FFmpeg / FFprobe pada server render.';
     } else if (!isSizeOk) {
       failureReason = 'Ukuran file MP4 output terlalu kecil atau rusak.';
       failedStage = 'server_probe_output';
@@ -3321,15 +3390,282 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         { typography: 0, motion_graphic: 0, data_card: 0, visualTreatment: 0, externalBroll: 0 }
       );
 
-      const sceneLayerValidationsAll: SceneLayerExecutionRecord[] = [
+      // Stage B: Independent Expected-Layers list from FinalSceneRenderContract reconciled against Stage A + FFmpeg + FFprobe
+      const prepRecordsAll: SceneLayerExecutionRecord[] = [
         ...(assResult.assLayerRecords || []),
         ...brollLayerRecords,
       ];
+      const stageBOutputMediaValid = Boolean(
+        ffmpegExecutionSucceeded &&
+        outputFileExists &&
+        outputFileReadable &&
+        ffprobeOutputSucceeded &&
+        outputVideoStreamValid &&
+        outputDuration > 0 &&
+        outputFrameCount > 0
+      );
+
+      type ExpectedLayerSpec = {
+        sceneId: number | string;
+        sceneIndex: number;
+        layerType: SceneLayerExecutionRecord['layerType'];
+        layerIdentity: string;
+        expectedRenderStatus: 'REQUIRED' | 'SUPPRESSED';
+        isAssetLayer: boolean;
+      };
+      const expectedLayerSpecs: ExpectedLayerSpec[] = [];
+
+      scenes.forEach((sc, sIdx) => {
+        const sceneId = sc.id ?? sIdx + 1;
+        const contractHeadline = sc.finalRenderContract?.headline;
+        const hasUpper = contractHeadline
+          ? Boolean(contractHeadline.render && contractHeadline.spatialPlacement !== 'suppressed')
+          : shouldRenderUpperHeadline(sc);
+
+        if (contractHeadline) {
+          expectedLayerSpecs.push({
+            sceneId,
+            sceneIndex: sIdx + 1,
+            layerType: 'headline',
+            layerIdentity: contractHeadline.mode || 'headline',
+            expectedRenderStatus: hasUpper ? 'REQUIRED' : 'SUPPRESSED',
+            isAssetLayer: false,
+          });
+        } else if (hasUpper) {
+          expectedLayerSpecs.push({
+            sceneId,
+            sceneIndex: sIdx + 1,
+            layerType: 'headline',
+            layerIdentity: 'headline',
+            expectedRenderStatus: 'REQUIRED',
+            isAssetLayer: false,
+          });
+        }
+
+        const cInt = sc.finalRenderContract?.internalVisualLayer;
+        const intFmt = cInt?.brollFormat || sc.brollFormat || 'none';
+        const isIntFmt = intFmt === 'typography' || intFmt === 'motion_graphic' || intFmt === 'data_card';
+        if (cInt) {
+          if (cInt.render && cInt.spatialPlacement !== 'suppressed') {
+            expectedLayerSpecs.push({
+              sceneId,
+              sceneIndex: sIdx + 1,
+              layerType: 'internal_visual_layer',
+              layerIdentity: isIntFmt ? intFmt : String(intFmt),
+              expectedRenderStatus: 'REQUIRED',
+              isAssetLayer: false,
+            });
+          } else {
+            expectedLayerSpecs.push({
+              sceneId,
+              sceneIndex: sIdx + 1,
+              layerType: 'internal_visual_layer',
+              layerIdentity: isIntFmt ? intFmt : 'none',
+              expectedRenderStatus: 'SUPPRESSED',
+              isAssetLayer: false,
+            });
+          }
+        } else if (isIntFmt && shouldRenderInternalLayer(intFmt, hasUpper, sc)) {
+          expectedLayerSpecs.push({
+            sceneId,
+            sceneIndex: sIdx + 1,
+            layerType: 'internal_visual_layer',
+            layerIdentity: intFmt,
+            expectedRenderStatus: 'REQUIRED',
+            isAssetLayer: false,
+          });
+        }
+
+        const cVt = sc.finalRenderContract?.visualTreatment;
+        const cVtPlan = (cVt?.plan || sc.visual_treatment) as VisualTreatmentPlan | undefined;
+        const vtAssetBacked = Boolean(cVtPlan && isAssetBackedTreatment(cVtPlan));
+        if (cVt) {
+          if (!cVt.render || cVt.spatialPlacement === 'suppressed') {
+            expectedLayerSpecs.push({
+              sceneId,
+              sceneIndex: sIdx + 1,
+              layerType: 'visual_treatment',
+              layerIdentity: cVtPlan?.template || cVtPlan?.family || 'visual_treatment',
+              expectedRenderStatus: 'SUPPRESSED',
+              isAssetLayer: vtAssetBacked,
+            });
+          } else if (cVtPlan && cVtPlan.family !== 'TALKING_HEAD') {
+            expectedLayerSpecs.push({
+              sceneId,
+              sceneIndex: sIdx + 1,
+              layerType: 'visual_treatment',
+              layerIdentity: cVtPlan.template || cVtPlan.family,
+              expectedRenderStatus: 'REQUIRED',
+              isAssetLayer: vtAssetBacked,
+            });
+          }
+        } else if (cVtPlan && cVtPlan.family !== 'TALKING_HEAD') {
+          expectedLayerSpecs.push({
+            sceneId,
+            sceneIndex: sIdx + 1,
+            layerType: 'visual_treatment',
+            layerIdentity: cVtPlan.template || cVtPlan.family,
+            expectedRenderStatus: 'REQUIRED',
+            isAssetLayer: vtAssetBacked,
+          });
+        }
+
+        const isGenBrollSuppressed = sc.composition_profile?.suppressedElements?.includes('GENERIC_BROLL') && !sc.visual_evidence;
+        const brollSrcUrl = sc.broll?.previewUrl || sc.broll?.sourceUrl || sc.visual_evidence?.userAssetUrl;
+        const brollDecision = sc.visualDecision || 'KEEP_AROLL';
+        const allowsBroll = (
+          ['BROLL', 'PRODUCT_DEMO', 'SCREENSHOT', 'GRAPH', 'SPLIT_SCREEN'].includes(brollDecision) ||
+          (Boolean(sc.visual_evidence) && isEvidenceHoldActive(sc, sc.start || 0))
+        ) && !isGenBrollSuppressed;
+        if (isGenBrollSuppressed && (sc.broll?.previewUrl || sc.broll?.sourceUrl)) {
+          expectedLayerSpecs.push({
+            sceneId,
+            sceneIndex: sIdx + 1,
+            layerType: 'external_broll',
+            layerIdentity: 'external_broll',
+            expectedRenderStatus: 'SUPPRESSED',
+            isAssetLayer: true,
+          });
+        } else if ((brollSrcUrl || (sc.broll && sc.broll.sourceUrl)) && allowsBroll) {
+          expectedLayerSpecs.push({
+            sceneId,
+            sceneIndex: sIdx + 1,
+            layerType: 'external_broll',
+            layerIdentity: 'external_broll',
+            expectedRenderStatus: 'REQUIRED',
+            isAssetLayer: true,
+          });
+        }
+      });
+
+      const sceneLayerValidationsReconciled: SceneLayerExecutionRecord[] = expectedLayerSpecs.map((spec) => {
+        const matchedPrep =
+          prepRecordsAll.find(
+            (r) => r.sceneId === spec.sceneId && r.layerType === spec.layerType && r.layerIdentity === spec.layerIdentity
+          ) ||
+          prepRecordsAll.find((r) => r.sceneId === spec.sceneId && r.layerType === spec.layerType);
+
+        if (spec.expectedRenderStatus === 'SUPPRESSED') {
+          return {
+            sceneId: spec.sceneId,
+            sceneIndex: spec.sceneIndex,
+            layerType: spec.layerType,
+            layerIdentity: spec.layerIdentity,
+            expectedRenderStatus: 'SUPPRESSED',
+            preparationStatus: 'SUPPRESSED',
+            executionStatus: 'SKIPPED_SUPPRESSED',
+            actualExecutionStatus: 'SKIPPED_SUPPRESSED',
+            validationStatus: 'NOT_APPLICABLE',
+          };
+        }
+
+        if (!matchedPrep) {
+          return {
+            sceneId: spec.sceneId,
+            sceneIndex: spec.sceneIndex,
+            layerType: spec.layerType,
+            layerIdentity: spec.layerIdentity,
+            expectedRenderStatus: 'REQUIRED',
+            preparationStatus: 'NOT_PREPARED',
+            executionStatus: 'NOT_EXECUTED',
+            actualExecutionStatus: 'NOT_EXECUTED',
+            validationStatus: 'FAIL',
+            failureReason: `Scene ${spec.sceneIndex}: Required ${spec.layerType} (${spec.layerIdentity}) has no Stage A preparation record.`,
+          };
+        }
+
+        if (matchedPrep.preparationStatus !== 'PREPARED') {
+          return {
+            sceneId: spec.sceneId,
+            sceneIndex: spec.sceneIndex,
+            layerType: spec.layerType,
+            layerIdentity: spec.layerIdentity,
+            expectedRenderStatus: 'REQUIRED',
+            preparationStatus: 'NOT_PREPARED',
+            executionStatus: 'NOT_EXECUTED',
+            actualExecutionStatus: 'NOT_EXECUTED',
+            validationStatus: 'FAIL',
+            failureReason: matchedPrep.failureReason || `Scene ${spec.sceneIndex}: Required ${spec.layerType} (${spec.layerIdentity}) failed Stage A preparation.`,
+          };
+        }
+
+        const wiredInGraph = spec.isAssetLayer
+          ? brollAssets.some(
+              (a) =>
+                a.sceneId === spec.sceneId &&
+                a.layerType === spec.layerType &&
+                a.layerIdentity === spec.layerIdentity &&
+                a.wiredInFilterGraph === true
+            )
+          : Boolean(assFilterWiredInGraph && assContent.includes('[Events]'));
+
+        if (!wiredInGraph) {
+          return {
+            sceneId: spec.sceneId,
+            sceneIndex: spec.sceneIndex,
+            layerType: spec.layerType,
+            layerIdentity: spec.layerIdentity,
+            expectedRenderStatus: 'REQUIRED',
+            preparationStatus: 'PREPARED',
+            executionStatus: 'NOT_EXECUTED',
+            actualExecutionStatus: 'NOT_EXECUTED',
+            validationStatus: 'FAIL',
+            failureReason: `Scene ${spec.sceneIndex}: Prepared ${spec.layerType} (${spec.layerIdentity}) was not wired into FFmpeg filter_complex.`,
+          };
+        }
+
+        if (!stageBOutputMediaValid) {
+          return {
+            sceneId: spec.sceneId,
+            sceneIndex: spec.sceneIndex,
+            layerType: spec.layerType,
+            layerIdentity: spec.layerIdentity,
+            expectedRenderStatus: 'REQUIRED',
+            preparationStatus: 'PREPARED',
+            executionStatus: 'NOT_VERIFIED',
+            actualExecutionStatus: 'NOT_VERIFIED',
+            validationStatus: 'NOT_VERIFIED',
+            failureReason: `Scene ${spec.sceneIndex}: ${spec.layerType} (${spec.layerIdentity}) prepared & wired, but Stage B FFmpeg/FFprobe output verification did not succeed.`,
+          };
+        }
+
+        return {
+          sceneId: spec.sceneId,
+          sceneIndex: spec.sceneIndex,
+          layerType: spec.layerType,
+          layerIdentity: spec.layerIdentity,
+          expectedRenderStatus: 'REQUIRED',
+          preparationStatus: 'PREPARED',
+          executionStatus: 'EXECUTED',
+          actualExecutionStatus: 'EXECUTED',
+          validationStatus: 'PASS',
+        };
+      });
+
+      // Preserve any unexpected FAIL prep records not covered by expectedLayerSpecs
+      prepRecordsAll.forEach((rec) => {
+        if (
+          rec.validationStatus === 'FAIL' &&
+          !sceneLayerValidationsReconciled.some(
+            (r) => r.sceneId === rec.sceneId && r.layerType === rec.layerType && r.layerIdentity === rec.layerIdentity
+          )
+        ) {
+          sceneLayerValidationsReconciled.push(rec);
+        }
+      });
+
+      (req as any).__sceneLayerValidationsReconciled = sceneLayerValidationsReconciled;
+
+      const sceneLayerValidationsAll = sceneLayerValidationsReconciled;
       const failedInternalOrTreatment = sceneLayerValidationsAll.some(
-        (r) => r.validationStatus === 'FAIL' && (r.layerType === 'internal_visual_layer' || r.layerType === 'visual_treatment')
+        (r) =>
+          (r.validationStatus === 'FAIL' || r.validationStatus === 'NOT_VERIFIED') &&
+          (r.layerType === 'internal_visual_layer' || r.layerType === 'visual_treatment')
       );
       const failedExternalBroll = sceneLayerValidationsAll.some(
-        (r) => r.validationStatus === 'FAIL' && r.layerType === 'external_broll'
+        (r) =>
+          (r.validationStatus === 'FAIL' || r.validationStatus === 'NOT_VERIFIED') &&
+          r.layerType === 'external_broll'
       );
 
       const hasApprovedVisualLayers =
@@ -3434,11 +3770,15 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const hasHookInProj: boolean = Boolean((req as any).__hasHookInProj);
     const visualTreatmentRenderedCount = assResult.visualTreatmentRenderedCount || 0;
 
-    const sceneLayerValidations: SceneLayerExecutionRecord[] = [
-      ...(assResult.assLayerRecords || []),
-      ...brollLayerRecords,
-    ];
-    const failedLayerRecords = sceneLayerValidations.filter((r) => r.validationStatus === 'FAIL');
+    const sceneLayerValidations: SceneLayerExecutionRecord[] =
+      (req as any).__sceneLayerValidationsReconciled || [
+        ...(assResult.assLayerRecords || []),
+        ...brollLayerRecords,
+      ];
+    const requiredLayerRecords = sceneLayerValidations.filter((r) => r.expectedRenderStatus === 'REQUIRED');
+    const failedLayerRecords = sceneLayerValidations.filter(
+      (r) => r.validationStatus === 'FAIL' || r.validationStatus === 'NOT_VERIFIED'
+    );
     const failedInternalLayerRecords = failedLayerRecords.filter(
       (r) => r.layerType === 'internal_visual_layer' || r.layerType === 'visual_treatment'
     );
@@ -3650,7 +3990,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     }
 
     // Separate technical encoding/output validation from creative QA approval
-    const encodingSucceeded = Boolean(outputProbe.hasVideo && outputProbe.frameCount > 0);
+    const encodingSucceeded = Boolean(
+      ffmpegExecutionSucceeded &&
+      outputFileExists &&
+      outputFileReadable &&
+      outputProbe.hasVideo &&
+      outputFrameCount > 0
+    );
     const technicalValidationPassed = validationPassed;
     const hasBlockingQaFailure =
       qaFailureDetails.length > 0 ||
@@ -3914,6 +4260,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       technicalValidationPassed,
       creativeApprovalPassed,
       finalExportApproved,
+      outputFileExists,
+      outputFileReadable,
+      outputFileSizeBytes: fileSizeBytes,
+      ffprobeOutputSucceeded,
+      outputVideoStreamValid,
+      outputDurationValid,
+      outputFrameCountValid,
       encodingStatus: encodingSucceeded ? 'SUCCESS' : 'FAILED',
       outputValidationStatus: technicalValidationPassed ? 'PASS' : 'FAIL',
       qaFailureDetails: qaFailureDetails.length > 0 ? qaFailureDetails : undefined,
@@ -3940,6 +4293,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         restraintContractMatch,
       rendererExecutionVerified:
         encodingSucceeded &&
+        assFilterWiredInGraph &&
         assResult.ass.includes('[Events]') &&
         failedLayerRecords.length === 0,
       contractDecisionStatus:
@@ -3950,20 +4304,24 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         restraintContractMatch
           ? 'PASS'
           : 'FAIL',
-      rendererExecutionStatus:
-        encodingSucceeded &&
-        assResult.ass.includes('[Events]') &&
-        failedLayerRecords.length === 0
-          ? 'PASS'
-          : 'FAIL',
-      pixelVisualStatus: frameSamplingFailed
+      layerPreparationStatus: requiredLayerRecords.some((r) => r.preparationStatus === 'NOT_PREPARED')
+        ? 'FAIL'
+        : requiredLayerRecords.some((r) => !r.preparationStatus)
         ? 'NOT_VERIFIED'
-        : (!visualChangeDetectedByPixelDiff || staticFrameRisk)
+        : 'PASS',
+      rendererExecutionStatus:
+        !encodingSucceeded ||
+        !assFilterWiredInGraph ||
+        !assResult.ass.includes('[Events]') ||
+        requiredLayerRecords.some((r) => r.validationStatus === 'FAIL' || r.executionStatus === 'NOT_EXECUTED')
+          ? 'FAIL'
+          : requiredLayerRecords.some((r) => r.validationStatus === 'NOT_VERIFIED' || r.executionStatus === 'NOT_VERIFIED')
+          ? 'NOT_VERIFIED'
+          : 'PASS',
+      pixelVisualStatus: (frameSamplingFailed || !visualChangeDetectedByPixelDiff || staticFrameRisk)
         ? 'FAIL'
         : 'NOT_VERIFIED',
-      actualVisualVerificationStatus: frameSamplingFailed
-        ? 'NOT_VERIFIED'
-        : (!visualChangeDetectedByPixelDiff || staticFrameRisk)
+      actualVisualVerificationStatus: (frameSamplingFailed || !visualChangeDetectedByPixelDiff || staticFrameRisk)
         ? 'FAIL'
         : 'NOT_VERIFIED',
       decisionParityStatus:
@@ -3975,7 +4333,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
           ? 'PASS'
           : 'FAIL',
       actualVisualParityStatus: frameSamplingFailed
-        ? 'NOT_VERIFIED'
+        ? 'FAIL'
         : (!visualChangeDetectedByPixelDiff ||
           staticFrameRisk ||
           !previewFinalTalkingHeadMatched ||
@@ -4307,6 +4665,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       outputValidationPassed: technicalValidationPassed,
       creativeApprovalPassed,
       finalExportApproved,
+      outputFileExists,
+      outputFileReadable,
+      outputFileSizeBytes: fileSizeBytes,
+      ffprobeOutputSucceeded,
+      outputVideoStreamValid,
+      outputDurationValid,
+      outputFrameCountValid,
       qaFailureDetails: qaFailureDetails.length > 0 ? qaFailureDetails : undefined,
       sourceWidth: sourceProbe.width,
       sourceHeight: sourceProbe.height,
@@ -4455,7 +4820,19 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         ffmpegAvailable: renderError?.failedStage !== 'server_ffmpeg_missing' && renderError?.failedStage !== 'server_ffprobe_missing',
         encodingSucceeded: false,
         outputValidationPassed: false,
+        technicalValidationPassed: false,
+        outputFileExists: false,
+        outputFileReadable: false,
+        outputFileSizeBytes: 0,
+        ffprobeOutputSucceeded: false,
+        outputVideoStreamValid: false,
+        outputDurationValid: false,
+        outputFrameCountValid: false,
         finalExportApproved: false,
+        contractDecisionStatus: 'NOT_VERIFIED',
+        layerPreparationStatus: 'NOT_VERIFIED',
+        rendererExecutionStatus: 'NOT_VERIFIED',
+        pixelVisualStatus: 'NOT_VERIFIED',
         decisionParityStatus: 'NOT_VERIFIED',
         actualVisualParityStatus: 'NOT_VERIFIED',
         finalExportReadinessStatus: 'BLOCKED',
@@ -4514,7 +4891,19 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         ffmpegAvailable: renderError?.failedStage !== 'server_ffmpeg_missing' && renderError?.failedStage !== 'server_ffprobe_missing',
         encodingSucceeded: false,
         outputValidationPassed: false,
+        technicalValidationPassed: false,
+        outputFileExists: false,
+        outputFileReadable: false,
+        outputFileSizeBytes: 0,
+        ffprobeOutputSucceeded: false,
+        outputVideoStreamValid: false,
+        outputDurationValid: false,
+        outputFrameCountValid: false,
         finalExportApproved: false,
+        contractDecisionStatus: 'NOT_VERIFIED',
+        layerPreparationStatus: 'NOT_VERIFIED',
+        rendererExecutionStatus: 'NOT_VERIFIED',
+        pixelVisualStatus: 'NOT_VERIFIED',
         decisionParityStatus: 'NOT_VERIFIED',
         actualVisualParityStatus: 'NOT_VERIFIED',
         finalExportReadinessStatus: 'BLOCKED',

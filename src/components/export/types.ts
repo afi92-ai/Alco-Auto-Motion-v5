@@ -58,6 +58,7 @@ export interface FinalExportReadinessResult {
   outputValidationStatus: OutputValidationStatus;
   actualVisualParityStatus: ActualVisualParityStatus;
   contractDecisionStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  layerPreparationStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
   rendererExecutionStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
   pixelVisualStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
   finalExportApprovalStatus: FinalExportApprovalStatus;

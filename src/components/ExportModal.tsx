@@ -311,33 +311,83 @@ export function evaluateFinalExportReadiness(
     (!runtimeCert || runtimeCert.status === 'NOT_VERIFIED' || runtimeCert.renderAttemptId === activeAttemptId)
   );
 
+  const resolvedBlobUrl = diagInfo?.renderedBlobUrl || serverDiag?.renderedBlobUrl;
+  const isBrowserRenderer = Boolean(
+    diagInfo?.rendererKind === 'browser' ||
+    serverDiag?.rendererKind === 'browser' ||
+    (typeof resolvedBlobUrl === 'string' && resolvedBlobUrl.startsWith('blob:'))
+  );
+
   const hasRenderOutput = !!(
     serverDiag?.outputDuration ||
     serverDiag?.outputFrameCount ||
-    serverDiag?.renderId ||
-    diagInfo?.renderId ||
     diagInfo?.downloadUrl ||
     diagInfo?.streamUrl ||
     diagInfo?.renderedBlobUrl
   );
 
-  const hasOutputMediaRef = Boolean(
-    options?.hasVerifiedOutputFile ||
+  const hasServerMediaUrl = Boolean(
     diagInfo?.downloadUrl ||
     diagInfo?.streamUrl ||
-    diagInfo?.renderedBlobUrl ||
     serverDiag?.downloadUrl ||
-    serverDiag?.streamUrl ||
-    serverDiag?.renderId ||
-    diagInfo?.renderId
+    serverDiag?.streamUrl
   );
   const resolvedOutputDur = serverDiag?.outputDuration ?? auditResult?.metrics?.outputDuration ?? 0;
   const resolvedFrameCount = serverDiag?.outputFrameCount ?? serverDiag?.frameCount ?? auditResult?.metrics?.encodedFrames ?? 0;
-  const resolvedSizeOk = serverDiag?.fileSizeBytes === undefined || serverDiag.fileSizeBytes >= 30000;
-  const hasVerifiedOutputFile =
-    options?.hasVerifiedOutputFile === false
-      ? false
-      : Boolean(hasOutputMediaRef && resolvedOutputDur > 0 && resolvedFrameCount > 0 && resolvedSizeOk);
+
+  let hasVerifiedOutputFile = false;
+  if (options?.hasVerifiedOutputFile !== false && allEvidenceMatchesAttempt) {
+    if (isBrowserRenderer) {
+      const browserBlobSize = serverDiag?.fileSizeBytes ?? diagInfo?.fileSizeBytes;
+      const hasValidBlobSize =
+        typeof browserBlobSize === 'number' &&
+        Number.isFinite(browserBlobSize) &&
+        browserBlobSize > 0;
+      hasVerifiedOutputFile = Boolean(
+        typeof resolvedBlobUrl === 'string' &&
+        resolvedBlobUrl.startsWith('blob:') &&
+        hasValidBlobSize &&
+        resolvedOutputDur > 0 &&
+        resolvedFrameCount > 0 &&
+        serverDiag?.encodingSucceeded === true &&
+        serverDiag?.technicalValidationPassed === true
+      );
+    } else {
+      const outputFileExists = (serverDiag?.outputFileExists ?? parityDiag?.outputFileExists) === true;
+      const outputFileReadable = (serverDiag?.outputFileReadable ?? parityDiag?.outputFileReadable) === true;
+      const serverFileSize =
+        serverDiag?.outputFileSizeBytes ??
+        serverDiag?.fileSizeBytes ??
+        parityDiag?.outputFileSizeBytes ??
+        diagInfo?.fileSizeBytes;
+      const hasValidServerSize =
+        typeof serverFileSize === 'number' &&
+        Number.isFinite(serverFileSize) &&
+        serverFileSize >= 30000;
+      const ffprobeSucceeded = (serverDiag?.ffprobeOutputSucceeded ?? parityDiag?.ffprobeOutputSucceeded) === true;
+      const videoStreamValid = (serverDiag?.outputVideoStreamValid ?? parityDiag?.outputVideoStreamValid) === true;
+      const durationValid =
+        (serverDiag?.outputDurationValid ?? parityDiag?.outputDurationValid) === true &&
+        resolvedOutputDur > 0;
+      const frameCountValid =
+        (serverDiag?.outputFrameCountValid ?? parityDiag?.outputFrameCountValid) === true &&
+        resolvedFrameCount > 0;
+      const serverTechnicalOk =
+        (serverDiag?.technicalValidationPassed ?? parityDiag?.technicalValidationPassed) === true;
+
+      hasVerifiedOutputFile = Boolean(
+        hasServerMediaUrl &&
+        outputFileExists &&
+        outputFileReadable &&
+        hasValidServerSize &&
+        ffprobeSucceeded &&
+        videoStreamValid &&
+        durationValid &&
+        frameCountValid &&
+        serverTechnicalOk
+      );
+    }
+  }
 
   // Separated Pre-Render Readiness (never fails simply because post-render output is absent)
   const hasSourceVideo = options?.hasSourceVideo !== undefined ? options.hasSourceVideo : true;
@@ -403,14 +453,14 @@ export function evaluateFinalExportReadiness(
         fallbackFailures.push('Source video not matched (used synthetic fallback background)');
       }
 
-      // 2. Motion dynamics not failed
-      if (parityDiag.motion === 'failed') {
-        fallbackFailures.push(`Motion dynamics failed: ${parityDiag.motionFallbackReason || parityDiag.motionDetails || 'motion graph failed'}`);
+      // 2. Motion dynamics positively verified
+      if (parityDiag.motion === 'failed' || (parityDiag.motion !== 'visible' && parityDiag.motion !== 'applied')) {
+        fallbackFailures.push(`Motion dynamics failed or unverified (${parityDiag.motionFallbackReason || parityDiag.motionDetails || parityDiag.motion || 'unknown'})`);
       }
 
-      // 3. Final frame audit passed
-      if (parityDiag.finalFrameAuditPassed === false) {
-        fallbackFailures.push(`Final frame sampling audit failed: ${parityDiag.finalVisualQAReason || 'Visual flaw detected in sampled frames'}`);
+      // 3. Final frame audit positively passed
+      if (parityDiag.finalFrameAuditPassed !== true) {
+        fallbackFailures.push(`Final frame sampling audit failed or unverified: ${parityDiag.finalVisualQAReason || 'Missing passing frame audit proof'}`);
       }
 
       // 4. Frame sampling not failed
@@ -418,14 +468,15 @@ export function evaluateFinalExportReadiness(
         fallbackFailures.push(`Frame sampling audit failed: ${parityDiag.frameSamplingFailureReason || 'Less than 2 raw frame buffers extracted'}`);
       }
 
-      // 5. Talking-head preview/final matched
-      if (parityDiag.previewFinalTalkingHeadMatched === false) {
-        fallbackFailures.push(`Talking-head preview/final parity mismatch: ${parityDiag.talkingHeadParityReason || 'Scale or eyeline parameters differ'}`);
+      // 5. Talking-head preview/final positively matched
+      if (parityDiag.previewFinalTalkingHeadMatched !== true) {
+        fallbackFailures.push(`Talking-head preview/final parity mismatch or unverified: ${parityDiag.talkingHeadParityReason || 'Missing parity proof'}`);
       }
 
-      // 6. SFX timeline matched
-      if (parityDiag.sfxTimelineMatched === false) {
-        fallbackFailures.push(`SFX timeline parity mismatch: ${parityDiag.sfxDropReason || parityDiag.previewFinalSfxMatchReason || 'Approved SFX dropped or timing mismatched'}`);
+      // 6. SFX timeline positively matched if SFX approved
+      const approvedSfxCountFallback = parityDiag.approvedSfxCount ?? parityDiag.sfxApprovedCount ?? (parityDiag.approvedSfxTimeline ? parityDiag.approvedSfxTimeline.length : 0);
+      if (parityDiag.sfxTimelineMatched === false || (approvedSfxCountFallback > 0 && parityDiag.sfxTimelineMatched !== true)) {
+        fallbackFailures.push(`SFX timeline parity mismatch: ${parityDiag.sfxDropReason || parityDiag.previewFinalSfxMatchReason || 'Approved SFX dropped or unverified'}`);
       }
 
       // 7. SFX not dropped by renderer
@@ -434,9 +485,9 @@ export function evaluateFinalExportReadiness(
       }
 
       // 8. SFX peak within target range
-      if (parityDiag.sfxPeakWithinTarget === false) {
+      if (parityDiag.sfxPeakWithinTarget === false || (approvedSfxCountFallback > 0 && parityDiag.sfxPeakWithinTarget !== true)) {
         const peakStr = typeof parityDiag.sfxBusPeakDb === 'number' ? `${parityDiag.sfxBusPeakDb.toFixed(1)} dB` : 'N/A';
-        fallbackFailures.push(`SFX terlalu keras: peak ${peakStr}, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
+        fallbackFailures.push(`SFX terlalu keras atau tidak terverifikasi: peak ${peakStr}, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
       }
 
       // 9. SFX clipping risk
@@ -445,25 +496,25 @@ export function evaluateFinalExportReadiness(
         fallbackFailures.push(`SFX clipping risk terdeteksi: peak audio ${peakStr} mendekati 0 dB (mencegah clipping)`);
       }
 
-      // 10. Creative editing quality gate passed
-      if (parityDiag.creativeGatePassed === false || (parityDiag.creativeAuditScore !== undefined && parityDiag.creativeAuditScore < 50)) {
-        fallbackFailures.push(`Creative Editing Quality Gate failed (Score: ${parityDiag.creativeAuditScore ?? 0}/100, Grade: ${parityDiag.creativeGrade || 'N/A'})`);
+      // 10. Creative editing quality gate positively passed
+      if (parityDiag.creativeGatePassed !== true || typeof parityDiag.creativeAuditScore !== 'number' || parityDiag.creativeAuditScore < 50) {
+        fallbackFailures.push(`Creative Editing Quality Gate failed or unverified (Score: ${parityDiag.creativeAuditScore ?? 'NOT_VERIFIED'}/100, Grade: ${parityDiag.creativeGrade || 'N/A'})`);
       }
 
-      // 11. Hook-caption / spatial collision & safe zones
+      // 11. Hook-caption / spatial collision & safe zones positively passed
       if (parityDiag.hookCaptionCollision === true) {
         fallbackFailures.push('Overlay risk detected: Hook-caption spatial collision');
       }
-      if (parityDiag.platformSafeZonePassed === false) {
-        fallbackFailures.push(`Platform Safe Zone failed: ${parityDiag.metaAdsSafeZoneReason || 'Overlay outside platform safe zone bounds'}`);
+      if (parityDiag.platformSafeZonePassed !== true) {
+        fallbackFailures.push(`Platform Safe Zone failed or unverified: ${parityDiag.metaAdsSafeZoneReason || 'Missing platform safe-zone proof'}`);
       }
-      if (parityDiag.subjectSafeZonePassed === false) {
-        fallbackFailures.push(`Subject Safe Zone (Heuristic) failed: ${parityDiag.subjectProtectionReason || 'Overlay intersects heuristic protected subject/head region'}`);
+      if (parityDiag.subjectSafeZonePassed !== true) {
+        fallbackFailures.push(`Subject Safe Zone (Heuristic) failed or unverified: ${parityDiag.subjectProtectionReason || 'Missing subject safe-zone proof'}`);
       }
 
-      // 12. Caption timing & length
-      if (parityDiag.captionTimingValidationPassed === false) {
-        fallbackFailures.push(`Caption timing validation failed (dur=${parityDiag.captionDurationViolations ?? 0}, words=${parityDiag.captionWordCountViolations ?? 0}, lines=${parityDiag.captionLineCountViolations ?? 0}, interval=${parityDiag.captionIntervalViolations ?? 0})`);
+      // 12. Caption timing & length positively passed
+      if (parityDiag.captionTimingValidationPassed !== true) {
+        fallbackFailures.push(`Caption timing validation failed or unverified (dur=${parityDiag.captionDurationViolations ?? 'N/A'}, words=${parityDiag.captionWordCountViolations ?? 'N/A'}, lines=${parityDiag.captionLineCountViolations ?? 'N/A'}, interval=${parityDiag.captionIntervalViolations ?? 'N/A'})`);
       }
       if (parityDiag.captionLooksTooLong === true) {
         fallbackFailures.push('Caption polish issue: Text chunk exceeds maximum recommended length');
@@ -475,7 +526,7 @@ export function evaluateFinalExportReadiness(
       }
 
       // 14. Audio output not silent if source audio detected
-      const sourceHasAudio = serverDiag?.sourceHasAudio === true || serverDiag?.audioPeakDb !== undefined || parityDiag.audioMatched !== false;
+      const sourceHasAudio = serverDiag?.sourceHasAudio === true || serverDiag?.audioPeakDb !== undefined || parityDiag.audioMatched === true;
       const outputAudioIsSilent = serverDiag?.outputAudioIsSilent === true || serverDiag?.outputHasAudio === false || (parityDiag as any).audioSilent === true;
       if (sourceHasAudio && outputAudioIsSilent) {
         fallbackFailures.push('Output audio missing or silent (Source audio detected but output audio is silent)');
@@ -484,19 +535,19 @@ export function evaluateFinalExportReadiness(
       // 15. Contract-approved hook & per-scene visual layer execution parity
       const firstScene = project.scenes[0];
       const hookRequired = firstScene ? sceneHasApprovedHeadline(firstScene) : false;
-      if (hookRequired && parityDiag.hookVisibilityStatus !== 'NOT_APPLICABLE' && (parityDiag.hookVisibleInSampledFrames === false || parityDiag.hookTypographyRendered === false)) {
+      if (hookRequired && parityDiag.hookVisibilityStatus !== 'NOT_APPLICABLE' && (parityDiag.hookVisibleInSampledFrames !== true || parityDiag.hookTypographyRendered !== true)) {
         fallbackFailures.push('Approved hook headline not rendered or missing in initial frames');
       }
 
       const approvedVisualRequired = project.scenes.some(sceneHasApprovedVisualLayer);
-      if (approvedVisualRequired && parityDiag.internalLayerStatus !== 'NOT_APPLICABLE' && (parityDiag.internalLayerParityPassed === false || parityDiag.externalBrollParityPassed === false)) {
-        fallbackFailures.push(`Approved visual overlay missing in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'Approved layer missing'})`);
+      if (approvedVisualRequired && parityDiag.internalLayerStatus !== 'NOT_APPLICABLE' && (parityDiag.internalLayerParityPassed !== true || parityDiag.externalBrollParityPassed !== true)) {
+        fallbackFailures.push(`Approved visual overlay missing or unverified in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'Approved layer missing'})`);
       }
 
       if (Array.isArray(parityDiag.sceneLayerValidations)) {
         parityDiag.sceneLayerValidations.forEach((rec) => {
-          if (rec.validationStatus === 'FAIL') {
-            const msg = rec.failureReason || `Scene ${rec.sceneId} missing approved ${rec.layerType} (${rec.layerIdentity})`;
+          if (rec.validationStatus === 'FAIL' || (rec.expectedRenderStatus === 'REQUIRED' && rec.validationStatus === 'NOT_VERIFIED')) {
+            const msg = rec.failureReason || `Scene ${rec.sceneId} missing verified execution for ${rec.layerType} (${rec.layerIdentity})`;
             if (!fallbackFailures.includes(msg)) fallbackFailures.push(msg);
           }
         });
@@ -532,9 +583,9 @@ export function evaluateFinalExportReadiness(
           : encodingExecutionStatus === 'NOT_VERIFIED'
           ? 'NOT_VERIFIED'
           : (parityDiag.outputValidationStatus ||
-              (parityDiag.technicalValidationPassed === true
+              ((serverDiag?.technicalValidationPassed === true || parityDiag.technicalValidationPassed === true)
                 ? 'PASS'
-                : parityDiag.technicalValidationPassed === false
+                : (serverDiag?.technicalValidationPassed === false || parityDiag.technicalValidationPassed === false)
                 ? 'FAIL'
                 : 'NOT_VERIFIED'));
 
@@ -544,6 +595,15 @@ export function evaluateFinalExportReadiness(
           ? 'PASS'
           : parityDiag.decisionParityStatus === 'FAIL'
           ? 'FAIL'
+          : 'NOT_VERIFIED');
+      const layerPreparationStatus: 'PASS' | 'FAIL' | 'NOT_VERIFIED' =
+        parityDiag.layerPreparationStatus ||
+        (Array.isArray(parityDiag.sceneLayerValidations)
+          ? (parityDiag.sceneLayerValidations.some((r) => r.expectedRenderStatus === 'REQUIRED' && r.preparationStatus === 'NOT_PREPARED')
+              ? 'FAIL'
+              : parityDiag.sceneLayerValidations.filter((r) => r.expectedRenderStatus === 'REQUIRED').every((r) => r.preparationStatus === 'PREPARED')
+              ? 'PASS'
+              : 'NOT_VERIFIED')
           : 'NOT_VERIFIED');
       const rendererExecutionStatus: 'PASS' | 'FAIL' | 'NOT_VERIFIED' =
         parityDiag.rendererExecutionStatus ||
@@ -561,7 +621,7 @@ export function evaluateFinalExportReadiness(
 
       const hasVisualFailure =
         fallbackFailures.length > 0 ||
-        parityDiag.finalFrameAuditPassed === false ||
+        parityDiag.finalFrameAuditPassed !== true ||
         parityDiag.actualVisualParityStatus === 'FAIL' ||
         parityDiag.actualVisualVerificationStatus === 'FAIL' ||
         pixelVisualStatus === 'FAIL';
@@ -572,9 +632,12 @@ export function evaluateFinalExportReadiness(
       const mandatoryQualityPassed =
         fallbackFailures.length === 0 &&
         qaFailureDetails.length === 0 &&
-        parityDiag.creativeApprovalPassed !== false &&
-        serverDiag?.creativeApprovalPassed !== false &&
-        parityDiag.previewFinalParityStatus !== 'failed';
+        parityDiag.creativeApprovalPassed === true &&
+        (serverDiag?.creativeApprovalPassed === undefined || serverDiag.creativeApprovalPassed === true) &&
+        parityDiag.previewFinalParityStatus === 'passed' &&
+        contractDecisionStatus === 'PASS' &&
+        layerPreparationStatus === 'PASS' &&
+        rendererExecutionStatus === 'PASS';
 
       const invariant = evaluateFinalApprovalInvariant({
         renderAttemptId: activeAttemptId,
@@ -595,6 +658,7 @@ export function evaluateFinalExportReadiness(
         outputValidationStatus,
         actualVisualParityStatus,
         contractDecisionStatus,
+        layerPreparationStatus,
         rendererExecutionStatus,
         pixelVisualStatus,
         finalExportApprovalStatus: invariant.finalExportApprovalStatus,
@@ -609,10 +673,10 @@ export function evaluateFinalExportReadiness(
         playbackQualityPass: invariant.approved || (outputValidationStatus === 'PASS' && !invariant.blockingReasons.some((f) => f.toLowerCase().includes('frame') || f.toLowerCase().includes('playback'))),
         sourceMatchedPass: parityDiag.sourceMatched === true && !isSynthetic,
         audioMatchedPass: !outputAudioIsSilent,
-        motionPass: parityDiag.motion !== 'failed',
-        sfxPass: parityDiag.sfxTimelineMatched !== false && parityDiag.sfxDroppedByRenderer !== true && parityDiag.sfxPeakWithinTarget !== false && parityDiag.sfxClippingRisk !== true,
-        captionsPass: parityDiag.captionLooksTooLong !== true && parityDiag.captionBoxTooHeavy !== true && parityDiag.captionTimingValidationPassed !== false,
-        talkingHeadPass: parityDiag.previewFinalTalkingHeadMatched !== false && parityDiag.subjectSafeZonePassed !== false,
+        motionPass: parityDiag.motion === 'visible' || parityDiag.motion === 'applied',
+        sfxPass: parityDiag.sfxDroppedByRenderer !== true && parityDiag.sfxClippingRisk !== true && (approvedSfxCountFallback === 0 || (parityDiag.sfxTimelineMatched === true && parityDiag.sfxPeakWithinTarget === true)),
+        captionsPass: parityDiag.captionLooksTooLong !== true && parityDiag.captionBoxTooHeavy !== true && parityDiag.captionTimingValidationPassed === true,
+        talkingHeadPass: parityDiag.previewFinalTalkingHeadMatched === true && parityDiag.subjectSafeZonePassed === true,
         parityPass: mandatoryQualityPassed && invariant.approved,
       };
     }
@@ -641,6 +705,7 @@ export function evaluateFinalExportReadiness(
       outputValidationStatus: idleOutputStatus,
       actualVisualParityStatus: 'NOT_VERIFIED',
       contractDecisionStatus: 'NOT_VERIFIED',
+      layerPreparationStatus: 'NOT_VERIFIED',
       rendererExecutionStatus: 'NOT_VERIFIED',
       pixelVisualStatus: 'NOT_VERIFIED',
       finalExportApprovalStatus: invariant.finalExportApprovalStatus,
@@ -665,19 +730,32 @@ export function evaluateFinalExportReadiness(
 
   const failureReasons: string[] = [];
 
-  // 1. Technical Playback & Stream Output Validation (FPS, frame count, duration, gap)
-  const playbackQualityPass = serverDiag?.technicalValidationPassed !== undefined
-    ? Boolean(serverDiag.technicalValidationPassed)
-    : !!auditResult.passed;
+  // 1. Technical Playback & Stream Output Validation (positively passed)
+  const checksAllPassed =
+    auditResult.checks.length > 0 &&
+    auditResult.checks.every((c) => c.passed === true);
+  const playbackQualityPass = isBrowserRenderer
+    ? Boolean(
+        auditResult.passed === true &&
+        auditResult.status === 'CERTIFIED_READY' &&
+        checksAllPassed &&
+        serverDiag?.technicalValidationPassed === true
+      )
+    : Boolean(
+        serverDiag?.technicalValidationPassed === true &&
+        auditResult.passed === true &&
+        auditResult.status === 'CERTIFIED_READY' &&
+        checksAllPassed
+      );
   if (!playbackQualityPass) {
-    failureReasons.push('Playback Quality check failed (frame rate, frame count, duration, or frame gap issue)');
+    failureReasons.push('Playback Quality check failed or unverified (frame rate, frame count, duration, or technical probe check)');
   }
 
   // 2. Source Matched true
   const isSynthetic = !!auditResult.metrics.usedSyntheticFallback || !!serverDiag?.usedSyntheticFallback;
-  const sourceMatchedPass = parityDiag ? parityDiag.sourceMatched !== false && !isSynthetic : !isSynthetic;
+  const sourceMatchedPass = parityDiag ? parityDiag.sourceMatched === true && !isSynthetic : !isSynthetic;
   if (!sourceMatchedPass) {
-    failureReasons.push('Source video not matched (used synthetic fallback background)');
+    failureReasons.push('Source video not matched (used synthetic fallback background or missing source proof)');
   }
 
   // 3. Audio Matched (If source audio detected, output audio must be detected and not silent, and lip-sync timeline difference <= 80ms)
@@ -711,79 +789,89 @@ export function evaluateFinalExportReadiness(
     }
   }
 
-  // 4. Motion bukan failed
+  // 4. Motion positively verified (when parityDiag present)
   const motionStatus = parityDiag?.motion;
-  const motionPass = motionStatus !== 'failed' && parityDiag?.motionApplied !== false;
+  const motionPass = parityDiag
+    ? Boolean((motionStatus === 'visible' || motionStatus === 'applied') && parityDiag.motionApplied === true)
+    : true;
   if (!motionPass) {
-    failureReasons.push(`Motion dynamics failed (${parityDiag?.motionFallbackReason || parityDiag?.motionDetails || 'fallback simple filter graph used'})`);
+    failureReasons.push(`Motion dynamics failed or unverified (${parityDiag?.motionFallbackReason || parityDiag?.motionDetails || 'missing motion proof'})`);
   }
 
-  // 5. SFX bukan failed jika SFX direncanakan
+  // 5. SFX positively verified if SFX approved
   const sfxStatus = parityDiag?.sfx;
   const approvedSfxCount = parityDiag?.approvedSfxCount ?? parityDiag?.sfxApprovedCount ?? (parityDiag?.approvedSfxTimeline ? parityDiag.approvedSfxTimeline.length : 0);
   const hasApprovedSfx = approvedSfxCount > 0;
   let sfxPass = true;
-  if (hasApprovedSfx) {
-    if ((sfxStatus as string) === 'failed' || parityDiag?.sfxApplied === false || parityDiag?.sfxMixGraphApplied === false || parityDiag?.previewFinalSfxMatched === false || parityDiag?.audibleSfxStatus === 'silent') {
+  if (hasApprovedSfx && parityDiag) {
+    if (
+      (sfxStatus as string) === 'failed' ||
+      parityDiag.sfxApplied !== true ||
+      parityDiag.sfxMixGraphApplied !== true ||
+      parityDiag.previewFinalSfxMatched !== true ||
+      parityDiag.audibleSfxStatus === 'silent'
+    ) {
       sfxPass = false;
-      failureReasons.push(`SFX audio failed (${parityDiag?.sfxFailureReason || parityDiag?.previewFinalSfxMatchReason || 'approved SFX not mixed into filter graph or audio output silent'})`);
+      failureReasons.push(`SFX audio failed or unverified (${parityDiag.sfxFailureReason || parityDiag.previewFinalSfxMatchReason || 'approved SFX not verified in mix graph'})`);
     }
 
-    if (parityDiag) {
-      if (parityDiag.sfxPeakWithinTarget === false) {
-        sfxPass = false;
-        const peakStr = typeof parityDiag.sfxBusPeakDb === 'number' ? `${parityDiag.sfxBusPeakDb.toFixed(1)} dB` : 'N/A';
-        failureReasons.push(`SFX terlalu keras: peak ${peakStr}, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
-      }
-      if (parityDiag.sfxClippingRisk === true) {
-        sfxPass = false;
-        const peakStr = typeof parityDiag.finalMixPeakDb === 'number' ? `${parityDiag.finalMixPeakDb.toFixed(1)} dB` : 'N/A';
-        failureReasons.push(`SFX clipping risk terdeteksi: peak audio ${peakStr} mendekati 0 dB (mencegah clipping)`);
-      }
+    if (parityDiag.sfxPeakWithinTarget !== true) {
+      sfxPass = false;
+      const peakStr = typeof parityDiag.sfxBusPeakDb === 'number' ? `${parityDiag.sfxBusPeakDb.toFixed(1)} dB` : 'N/A';
+      failureReasons.push(`SFX terlalu keras atau tidak terverifikasi: peak ${peakStr}, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
+    }
+    if (parityDiag.sfxClippingRisk === true) {
+      sfxPass = false;
+      const peakStr = typeof parityDiag.finalMixPeakDb === 'number' ? `${parityDiag.finalMixPeakDb.toFixed(1)} dB` : 'N/A';
+      failureReasons.push(`SFX clipping risk terdeteksi: peak audio ${peakStr} mendekati 0 dB (mencegah clipping)`);
     }
   }
 
-  // 6. Captions applied & timing validated
+  // 6. Captions applied & timing positively validated
   const captionStatus = parityDiag?.captions;
   const hasCaptionsInProject = project.scenes.some((s) => s.caption && s.caption.trim().length > 0);
   let captionsPass = true;
-  if (captionStatus === 'failed') {
-    captionsPass = false;
-    failureReasons.push('Captions rendering failed');
-  } else if (hasCaptionsInProject && captionStatus && captionStatus !== 'visible' && captionStatus !== 'applied') {
-    captionsPass = false;
-    failureReasons.push(`Captions not fully applied (status: ${captionStatus})`);
-  }
-  if (parityDiag?.captionTimingValidationPassed === false) {
-    captionsPass = false;
-    failureReasons.push(`Caption timing validation failed (dur=${parityDiag.captionDurationViolations ?? 0}, words=${parityDiag.captionWordCountViolations ?? 0}, lines=${parityDiag.captionLineCountViolations ?? 0}, interval=${parityDiag.captionIntervalViolations ?? 0})`);
+  if (parityDiag) {
+    if (captionStatus === 'failed') {
+      captionsPass = false;
+      failureReasons.push('Captions rendering failed');
+    } else if (hasCaptionsInProject && captionStatus !== 'visible' && captionStatus !== 'applied') {
+      captionsPass = false;
+      failureReasons.push(`Captions not verified as applied (status: ${captionStatus || 'NOT_VERIFIED'})`);
+    }
+    if (parityDiag.captionTimingValidationPassed !== true) {
+      captionsPass = false;
+      failureReasons.push(`Caption timing validation failed or unverified (dur=${parityDiag.captionDurationViolations ?? 'N/A'}, words=${parityDiag.captionWordCountViolations ?? 'N/A'}, lines=${parityDiag.captionLineCountViolations ?? 'N/A'}, interval=${parityDiag.captionIntervalViolations ?? 'N/A'})`);
+    }
   }
 
   // 7. Talking Head safe/applied & Subject Safe Zone (Heuristic)
   const talkingHeadStatus = parityDiag?.talkingHead;
   const hasTalkingHeadInProject = project.scenes.some((s) => s.talking_head_framing?.is_talking_head);
   let talkingHeadPass = true;
-  if (talkingHeadStatus === 'failed') {
-    talkingHeadPass = false;
-    failureReasons.push('Talking-head framing failed');
-  } else if (hasTalkingHeadInProject && talkingHeadStatus && talkingHeadStatus !== 'safe' && talkingHeadStatus !== 'applied') {
-    talkingHeadPass = false;
-    failureReasons.push(`Talking-head framing not secured (status: ${talkingHeadStatus})`);
-  }
-  if (parityDiag?.subjectSafeZonePassed === false) {
-    talkingHeadPass = false;
-    failureReasons.push(`Subject Safe Zone (Heuristic) failed: ${parityDiag.subjectProtectionReason || 'Overlay intersects protected subject/head region'}`);
+  if (parityDiag) {
+    if (talkingHeadStatus === 'failed') {
+      talkingHeadPass = false;
+      failureReasons.push('Talking-head framing failed');
+    } else if (hasTalkingHeadInProject && talkingHeadStatus !== 'safe' && talkingHeadStatus !== 'applied') {
+      talkingHeadPass = false;
+      failureReasons.push(`Talking-head framing not secured or unverified (status: ${talkingHeadStatus || 'NOT_VERIFIED'})`);
+    }
+    if (parityDiag.subjectSafeZonePassed !== true) {
+      talkingHeadPass = false;
+      failureReasons.push(`Subject Safe Zone (Heuristic) failed or unverified: ${parityDiag.subjectProtectionReason || 'Missing subject safe-zone proof'}`);
+    }
   }
 
-  // 8. Preview-Final Parity Audit
+  // 8. Preview-Final Parity Audit (positively passed when parityDiag present)
   const parityStatus = parityDiag?.previewFinalParityStatus;
   let parityPass = true;
-  if (parityStatus === 'failed') {
+  if (parityDiag && parityStatus !== 'passed') {
     parityPass = false;
-    if (parityDiag?.parityFailureReasons && parityDiag.parityFailureReasons.length > 0) {
+    if (parityDiag.parityFailureReasons && parityDiag.parityFailureReasons.length > 0) {
       parityDiag.parityFailureReasons.forEach((r) => failureReasons.push(`Render Parity failure: ${r}`));
     } else {
-      failureReasons.push('Preview-Final render parity audit failed');
+      failureReasons.push(`Preview-Final render parity audit ${parityStatus === 'failed' ? 'failed' : 'NOT_VERIFIED'}`);
     }
   }
 
@@ -798,9 +886,9 @@ export function evaluateFinalExportReadiness(
   const hasHookInProject = !hookSuppressedIntentionally && Boolean(hookSceneForParity && sceneHasApprovedHeadline(hookSceneForParity));
   let hookPass = true;
   if (hasHookInProject && parityDiag) {
-    if (parityDiag.hookVisibleInSampledFrames === false || parityDiag.hookTypographyRendered === false) {
+    if (parityDiag.hookVisibleInSampledFrames !== true || parityDiag.hookTypographyRendered !== true) {
       hookPass = false;
-      failureReasons.push('Approved hook headline not rendered in initial frame samples or ASS typography layer');
+      failureReasons.push('Approved hook headline execution proof missing in initial frame samples or ASS typography layer');
     }
   }
 
@@ -824,41 +912,41 @@ export function evaluateFinalExportReadiness(
   });
   let brollPass = true;
   if (parityDiag) {
-    if (hasExternalBroll && (parityDiag.broll === 'failed' || parityDiag.brollVisibleInSampledFrames === false || parityDiag.externalBrollParityPassed === false)) {
+    if (hasExternalBroll && (parityDiag.broll === 'failed' || parityDiag.brollVisibleInSampledFrames !== true || parityDiag.externalBrollParityPassed !== true)) {
       brollPass = false;
-      failureReasons.push(`Approved external B-roll missing or failed in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'External asset missing'})`);
+      failureReasons.push(`Approved external B-roll missing or unverified in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'Missing external asset execution proof'})`);
     }
-    if (hasApprovedInternalVisual && parityDiag.internalLayerStatus !== 'NOT_APPLICABLE' && parityDiag.internalLayerParityPassed === false) {
+    if (hasApprovedInternalVisual && parityDiag.internalLayerStatus !== 'NOT_APPLICABLE' && parityDiag.internalLayerParityPassed !== true) {
       brollPass = false;
-      failureReasons.push(`Approved internal visual layer missing in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'Contract visual layer missing'})`);
+      failureReasons.push(`Approved internal visual layer missing or unverified in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'Missing contract layer execution proof'})`);
     }
     if (Array.isArray(parityDiag.sceneLayerValidations)) {
       parityDiag.sceneLayerValidations.forEach((rec) => {
-        if (rec.validationStatus === 'FAIL') {
+        if (rec.validationStatus === 'FAIL' || (rec.expectedRenderStatus === 'REQUIRED' && rec.validationStatus === 'NOT_VERIFIED')) {
           if (rec.layerType === 'headline') hookPass = false;
           else brollPass = false;
-          const msg = rec.failureReason || `Scene ${rec.sceneId} missing approved ${rec.layerType} (${rec.layerIdentity})`;
+          const msg = rec.failureReason || `Scene ${rec.sceneId} missing verified execution for ${rec.layerType} (${rec.layerIdentity})`;
           if (!failureReasons.includes(msg)) failureReasons.push(msg);
         }
       });
     }
   }
 
-  // 12. Final Frame Sampling Audit, Pixel-Difference & Talking Head Parity
+  // 12. Final Frame Sampling Audit, Pixel-Difference & Talking Head Parity (positive proof required)
   let frameQASectionPass = true;
   if (parityDiag) {
     if (parityDiag.frameSamplingFailed === true) {
       frameQASectionPass = false;
       failureReasons.push(`Frame sampling audit failed: ${parityDiag.frameSamplingFailureReason || 'Less than 2 raw frame buffers extracted'}`);
-    } else if (parityDiag.previewFinalTalkingHeadMatched === false) {
+    } else if (parityDiag.previewFinalTalkingHeadMatched !== true) {
       frameQASectionPass = false;
-      failureReasons.push(`Talking-head preview/final parity mismatch: ${parityDiag.talkingHeadParityReason || 'Scale or eyeline parameters differ'}`);
-    } else if (parityDiag.finalFrameAuditPassed === false) {
+      failureReasons.push(`Talking-head preview/final parity mismatch or unverified: ${parityDiag.talkingHeadParityReason || 'Missing parity proof'}`);
+    } else if (parityDiag.finalFrameAuditPassed !== true) {
       frameQASectionPass = false;
-      failureReasons.push(`Final frame sampling audit failed: ${parityDiag.finalVisualQAReason || 'Visual flaw detected in sampled frames'}`);
-    } else if (parityDiag.visualChangeDetected === false || parityDiag.visualChangeDetectedByPixelDiff === false || parityDiag.staticFrameRisk === true) {
+      failureReasons.push(`Final frame sampling audit failed or unverified: ${parityDiag.finalVisualQAReason || 'Missing passing frame QA proof'}`);
+    } else if (parityDiag.visualChangeDetected !== true || parityDiag.visualChangeDetectedByPixelDiff !== true || parityDiag.staticFrameRisk === true) {
       frameQASectionPass = false;
-      failureReasons.push('Static video stream detected (insufficient pixel delta across sampled frames)');
+      failureReasons.push('Static video stream detected or pixel-diff motion proof missing');
     } else if (parityDiag.overlayRiskDetected === true) {
       frameQASectionPass = false;
       failureReasons.push(`Overlay risk detected in final render (${parityDiag.hookCaptionCollision ? 'Hook-caption spatial collision. ' : ''}${parityDiag.captionBoxTooHeavy ? 'Heavy subtitle box. ' : ''})`);
@@ -868,13 +956,13 @@ export function evaluateFinalExportReadiness(
   // 13. SFX Timeline Parity Audit
   let sfxParityPass = true;
   if (hasApprovedSfx && parityDiag) {
-    if (parityDiag.sfxTimelineMatched === false || parityDiag.sfxDroppedByRenderer === true) {
+    if (parityDiag.sfxTimelineMatched !== true || parityDiag.sfxDroppedByRenderer === true) {
       sfxParityPass = false;
-      failureReasons.push(`SFX timeline parity mismatch: ${parityDiag.sfxDropReason || parityDiag.previewFinalSfxMatchReason || 'Approved SFX dropped or timing mismatched in final render'}`);
+      failureReasons.push(`SFX timeline parity mismatch or unverified: ${parityDiag.sfxDropReason || parityDiag.previewFinalSfxMatchReason || 'Missing SFX parity proof'}`);
     }
   }
 
-  // 14. Creative Editing Quality Gate
+  // 14. Creative Editing Quality Gate (positive proof required)
   let creativeGatePass = true;
   if (project?.creative_quality_report) {
     if (project.creative_quality_report.status === 'FAIL' || (project.creative_quality_report.blockingIssueCount ?? 0) > 0) {
@@ -883,22 +971,22 @@ export function evaluateFinalExportReadiness(
     }
   }
   if (parityDiag) {
-    if (parityDiag.creativeGatePassed === false || (parityDiag.creativeAuditScore !== undefined && parityDiag.creativeAuditScore < 50)) {
+    if (parityDiag.creativeGatePassed !== true || typeof parityDiag.creativeAuditScore !== 'number' || parityDiag.creativeAuditScore < 50) {
       creativeGatePass = false;
-      failureReasons.push(`Creative Editing Quality Gate failed (Score: ${parityDiag.creativeAuditScore ?? 0}/100, Grade: ${parityDiag.creativeGrade || 'N/A'})`);
+      failureReasons.push(`Creative Editing Quality Gate failed or unverified (Score: ${parityDiag.creativeAuditScore ?? 'NOT_VERIFIED'}/100, Grade: ${parityDiag.creativeGrade || 'N/A'})`);
     }
   }
 
-  // 15. Single Upper-Text Layer & Platform/Meta Ads Safe Zone Audit
+  // 15. Single Upper-Text Layer & Platform/Meta Ads Safe Zone Audit (positive proof required)
   let upperTextSinglePass = true;
   if (parityDiag) {
-    if (parityDiag.duplicateUpperText === false || parityDiag.duplicateUpperTextStatus === 'FAIL') {
+    if (parityDiag.duplicateUpperText !== true || parityDiag.duplicateUpperTextStatus !== 'PASS') {
       upperTextSinglePass = false;
-      failureReasons.push(`Duplicate upper text layer detected: ${parityDiag.duplicateUpperTextReason || 'Multiple text layers in upper zone'}`);
+      failureReasons.push(`Duplicate upper text check failed or unverified: ${parityDiag.duplicateUpperTextReason || 'Missing duplicate upper-text check proof'}`);
     }
-    if (parityDiag.platformSafeZonePassed === false || parityDiag.metaAdsSafeZonePassed === false || parityDiag.metaAdsSafeZoneStatus === 'FAIL') {
+    if (parityDiag.platformSafeZonePassed !== true || parityDiag.metaAdsSafeZonePassed !== true || parityDiag.metaAdsSafeZoneStatus !== 'PASS') {
       upperTextSinglePass = false;
-      failureReasons.push(`Platform/Meta Ads safe zone audit failed: ${parityDiag.metaAdsSafeZoneReason || 'Overlay placed outside platform safe zones'}`);
+      failureReasons.push(`Platform/Meta Ads safe zone audit failed or unverified: ${parityDiag.metaAdsSafeZoneReason || 'Missing platform safe-zone proof'}`);
     }
   }
 
@@ -932,8 +1020,6 @@ export function evaluateFinalExportReadiness(
       ? 'FAILED'
       : serverDiag?.encodingSucceeded === true || parityDiag?.encodingSucceeded === true
       ? 'SUCCESS'
-      : !serverDiag && resolvedOutputDur > 0 && resolvedFrameCount > 0 && !diagInfo?.failedStage
-      ? 'SUCCESS'
       : diagInfo?.failedStage || diagInfo?.error || auditResult.isPlaybackCorrupt
       ? 'FAILED'
       : 'NOT_VERIFIED');
@@ -943,12 +1029,15 @@ export function evaluateFinalExportReadiness(
       ? 'FAIL'
       : encodingExecutionStatus === 'NOT_VERIFIED'
       ? 'NOT_VERIFIED'
-      : (parityDiag?.outputValidationStatus ||
-          (serverDiag?.technicalValidationPassed === true
-            ? 'PASS'
-            : serverDiag?.technicalValidationPassed === false
-            ? 'FAIL'
-            : (!serverDiag && playbackQualityPass && sourceMatchedPass && audioMatchedPass ? 'PASS' : 'FAIL')));
+      : isBrowserRenderer
+      ? (serverDiag?.technicalValidationPassed === true && playbackQualityPass && sourceMatchedPass && audioMatchedPass
+          ? 'PASS'
+          : 'FAIL')
+      : (parityDiag?.outputValidationStatus === 'PASS' && serverDiag?.technicalValidationPassed === true
+          ? 'PASS'
+          : (parityDiag?.outputValidationStatus === 'FAIL' || serverDiag?.technicalValidationPassed === false)
+          ? 'FAIL'
+          : 'NOT_VERIFIED');
 
   const contractDecisionStatus: 'PASS' | 'FAIL' | 'NOT_VERIFIED' =
     parityDiag?.contractDecisionStatus ||
@@ -956,6 +1045,15 @@ export function evaluateFinalExportReadiness(
       ? 'PASS'
       : parityDiag?.decisionParityStatus === 'FAIL'
       ? 'FAIL'
+      : 'NOT_VERIFIED');
+  const layerPreparationStatus: 'PASS' | 'FAIL' | 'NOT_VERIFIED' =
+    parityDiag?.layerPreparationStatus ||
+    (Array.isArray(parityDiag?.sceneLayerValidations)
+      ? (parityDiag!.sceneLayerValidations.some((r) => r.expectedRenderStatus === 'REQUIRED' && r.preparationStatus === 'NOT_PREPARED')
+          ? 'FAIL'
+          : parityDiag!.sceneLayerValidations.filter((r) => r.expectedRenderStatus === 'REQUIRED').every((r) => r.preparationStatus === 'PREPARED')
+          ? 'PASS'
+          : 'NOT_VERIFIED')
       : 'NOT_VERIFIED');
   const rendererExecutionStatus: 'PASS' | 'FAIL' | 'NOT_VERIFIED' =
     parityDiag?.rendererExecutionStatus ||
@@ -986,10 +1084,18 @@ export function evaluateFinalExportReadiness(
     ? 'FAIL'
     : 'NOT_VERIFIED';
 
-  const creativeApprovalOk =
-    serverDiag?.creativeApprovalPassed !== undefined
-      ? Boolean(serverDiag.creativeApprovalPassed)
-      : Boolean(auditResult.passed);
+  const creativeApprovalOk = isBrowserRenderer
+    ? Boolean(auditResult.passed === true && auditResult.status === 'CERTIFIED_READY' && checksAllPassed)
+    : Boolean(
+        serverDiag?.creativeApprovalPassed === true &&
+        parityDiag?.creativeApprovalPassed === true &&
+        auditResult.passed === true &&
+        auditResult.status === 'CERTIFIED_READY' &&
+        checksAllPassed &&
+        contractDecisionStatus === 'PASS' &&
+        layerPreparationStatus === 'PASS' &&
+        rendererExecutionStatus === 'PASS'
+      );
 
   const mandatoryQualityPassed =
     creativeApprovalOk &&
@@ -1044,6 +1150,7 @@ export function evaluateFinalExportReadiness(
     outputValidationStatus,
     actualVisualParityStatus,
     contractDecisionStatus,
+    layerPreparationStatus,
     rendererExecutionStatus,
     pixelVisualStatus,
     finalExportApprovalStatus: invariant.finalExportApprovalStatus,
@@ -1126,7 +1233,7 @@ export function buildRenderDiagnosticReport(
     `  - Render Safety Reasons: ${scene.renderSafetyReasons && scene.renderSafetyReasons.length > 0 ? scene.renderSafetyReasons.join('; ') : 'None'}`,
   ]) || [];
 
-  const hasVerifiedFileForReport = Boolean(
+  const hasAnyOutputRef = Boolean(
     context.videoDownloadUrl ||
     context.videoStreamUrl ||
     context.renderedBlobUrl ||
@@ -1134,9 +1241,7 @@ export function buildRenderDiagnosticReport(
     (diag as any)?.streamUrl ||
     (diag as any)?.renderedBlobUrl ||
     serverDiag?.downloadUrl ||
-    serverDiag?.streamUrl ||
-    serverDiag?.renderId ||
-    diag?.renderId
+    serverDiag?.streamUrl
   );
 
   const finalReadiness = evaluateFinalExportReadiness(
@@ -1147,7 +1252,7 @@ export function buildRenderDiagnosticReport(
     {
       hasSourceVideo: Boolean(context.videoFile || context.videoUrl),
       renderAttemptId: diag?.renderAttemptId ?? parity?.renderAttemptId ?? context.auditResult?.renderAttemptId ?? null,
-      hasVerifiedOutputFile: hasVerifiedFileForReport,
+      ...(hasAnyOutputRef ? {} : { hasVerifiedOutputFile: false }),
     }
   );
 
@@ -1176,6 +1281,7 @@ export function buildRenderDiagnosticReport(
     `- Encoding Execution: ${finalReadiness.encodingExecutionStatus}`,
     `- Output Validation: ${finalReadiness.outputValidationStatus}`,
     `- Contract Decision Verification: ${finalReadiness.contractDecisionStatus || parity?.contractDecisionStatus || 'NOT_VERIFIED'}`,
+    `- Layer Preparation Verification: ${finalReadiness.layerPreparationStatus || parity?.layerPreparationStatus || 'NOT_VERIFIED'}`,
     `- Renderer Execution Verification: ${finalReadiness.rendererExecutionStatus || parity?.rendererExecutionStatus || 'NOT_VERIFIED'}`,
     `- Actual Pixel-Level Verification: ${finalReadiness.pixelVisualStatus || parity?.pixelVisualStatus || finalReadiness.actualVisualParityStatus}`,
     `- Final Export Approval: ${finalReadiness.finalExportApprovalStatus}`,
@@ -1503,6 +1609,7 @@ export function buildRenderDiagnosticReport(
     '6. FINAL EXPORT READINESS AUDIT:',
     `- Pre-Render Readiness Status: ${finalReadiness.preRenderReadinessStatus}`,
     `- Encoding Execution Status: ${finalReadiness.encodingExecutionStatus}`,
+    `- Layer Preparation Status: ${finalReadiness.layerPreparationStatus || 'NOT_VERIFIED'}`,
     `- Output Validation Status: ${finalReadiness.outputValidationStatus}`,
     `- Actual Visual Parity Status: ${finalReadiness.actualVisualParityStatus}`,
     `- Final Export Approval Status: ${finalReadiness.finalExportApprovalStatus}`,
@@ -1598,6 +1705,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   });
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const healthAbortControllerRef = useRef<AbortController | null>(null);
+  const healthCheckSeqRef = useRef<number>(0);
   const videoHolderRef = useRef<HTMLDivElement | null>(null);
   const isCancelledRef = useRef<boolean>(false);
   const prevProjectRef = useRef<AlcoEditingProject | null>(null);
@@ -1727,6 +1836,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     isPlaceholder?: boolean;
     error?: string;
   }> => {
+    if (healthAbortControllerRef.current) {
+      healthAbortControllerRef.current.abort();
+    }
+    healthCheckSeqRef.current += 1;
+    const seq = healthCheckSeqRef.current;
+    const healthAbort = new AbortController();
+    healthAbortControllerRef.current = healthAbort;
+    const isStaleHealth = () => healthCheckSeqRef.current !== seq || healthAbort.signal.aborted;
+
     setBackendMode('checking');
     setHealthEndpointDiag(null);
     setPingEndpointDiag(null);
@@ -1747,9 +1865,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     let healthSuccess = false;
 
     try {
-      healthRes = await fetch(healthUrl, { headers: { Accept: 'application/json' } });
+      healthRes = await fetch(healthUrl, {
+        headers: { Accept: 'application/json' },
+        signal: healthAbort.signal,
+      });
+      if (isStaleHealth()) {
+        return { mode: 'missing', ffmpegAvailable: false, error: 'Health check dibatalkan.' };
+      }
       healthContentType = (healthRes.headers.get('content-type') || '').toLowerCase();
       healthText = await healthRes.text();
+      if (isStaleHealth()) {
+        return { mode: 'missing', ffmpegAvailable: false, error: 'Health check dibatalkan.' };
+      }
       healthIsHtml =
         healthText.includes('<html') ||
         healthText.includes('<!doctype') ||
@@ -1773,7 +1900,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         }
       }
     } catch (err: any) {
-      // Network/fetch error
+      if (isStaleHealth()) {
+        return { mode: 'missing', ffmpegAvailable: false, error: 'Health check dibatalkan.' };
+      }
+    }
+
+    if (isStaleHealth()) {
+      return { mode: 'missing', ffmpegAvailable: false, error: 'Health check dibatalkan.' };
     }
 
     const healthDetail: EndpointCheckDetail = {
@@ -1799,9 +1932,18 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     let pingSuccess = false;
 
     try {
-      pingRes = await fetch(pingUrl, { headers: { Accept: 'application/json' } });
+      pingRes = await fetch(pingUrl, {
+        headers: { Accept: 'application/json' },
+        signal: healthAbort.signal,
+      });
+      if (isStaleHealth()) {
+        return { mode: 'missing', ffmpegAvailable: false, error: 'Health check dibatalkan.' };
+      }
       pingContentType = (pingRes.headers.get('content-type') || '').toLowerCase();
       pingText = await pingRes.text();
+      if (isStaleHealth()) {
+        return { mode: 'missing', ffmpegAvailable: false, error: 'Health check dibatalkan.' };
+      }
       pingIsHtml =
         pingText.includes('<html') ||
         pingText.includes('<!doctype') ||
@@ -1818,7 +1960,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         }
       }
     } catch (err: any) {
-      // Network/fetch error
+      if (isStaleHealth()) {
+        return { mode: 'missing', ffmpegAvailable: false, error: 'Health check dibatalkan.' };
+      }
+    }
+
+    if (isStaleHealth()) {
+      return { mode: 'missing', ffmpegAvailable: false, error: 'Health check dibatalkan.' };
     }
 
     const pingDetail: EndpointCheckDetail = {
@@ -1921,11 +2069,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   }, []);
 
   useEffect(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    if (healthAbortControllerRef.current) {
+      healthAbortControllerRef.current.abort();
+      healthAbortControllerRef.current = null;
+    }
+    healthCheckSeqRef.current += 1;
+    renderAttemptIdRef.current = null;
+    attemptProjectRef.current = null;
+
     if (isOpen) {
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-        abortControllerRef.current = null;
-      }
       setIsRendering(false);
       setRenderProgress(0);
       setRenderStatusText('');
@@ -1942,13 +2098,27 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       setExportedFormat(null);
       setRenderAttemptId(null);
       setAttemptProjectSnapshot(null);
-      attemptProjectRef.current = null;
-      renderAttemptIdRef.current = null;
       setRenderError(null);
       const diag = ffmpegWasmExportService.getDiagnostics();
       setEnvDiag(diag);
       checkBackendHealth();
+    } else {
+      setIsRendering(false);
     }
+
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
+      if (healthAbortControllerRef.current) {
+        healthAbortControllerRef.current.abort();
+        healthAbortControllerRef.current = null;
+      }
+      healthCheckSeqRef.current += 1;
+      renderAttemptIdRef.current = null;
+      attemptProjectRef.current = null;
+    };
   }, [isOpen, checkBackendHealth]);
 
   // Separate project reset from review state updates:
@@ -2007,6 +2177,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
    */
   useEffect(() => {
     if (!videoUrl) return;
+    let cancelled = false;
 
     const testVideo = document.createElement('video');
     testVideo.crossOrigin = 'anonymous';
@@ -2014,6 +2185,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     testVideo.src = videoUrl;
 
     const handleProbeMetadata = () => {
+      if (cancelled) return;
       const dur = testVideo.duration;
       if (dur && isFinite(dur) && dur > 0) {
         setDetectedSourceDuration(dur);
@@ -2047,10 +2219,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     testVideo.oncanplay = handleProbeMetadata;
 
     testVideo.onerror = () => {
+      if (cancelled) return;
       setAudioDetectedInSource(true);
     };
 
     return () => {
+      cancelled = true;
+      testVideo.onloadedmetadata = null;
+      testVideo.oncanplay = null;
+      testVideo.onerror = null;
       testVideo.src = '';
     };
   }, [videoUrl]);
@@ -2398,14 +2575,17 @@ echo "Render Selesai: output_alco_24fps.mp4"
     let audioCtx: AudioContext | null = null;
     let audioSourceNode: MediaElementAudioSourceNode | null = null;
     let audioDestNode: MediaStreamAudioDestinationNode | null = null;
+    let canvasStream: MediaStream | null = null;
+    let combinedStream: MediaStream | null = null;
+    let recorder: MediaRecorder | null = null;
 
     try {
       // 2. Setup Canvas Stream with strict FPS
-      const canvasStream = canvas.captureStream(targetFps);
+      canvasStream = canvas.captureStream(targetFps);
       const videoTrack = canvasStream.getVideoTracks()[0];
 
       // 3. Audio Extraction & Muxing Setup
-      const combinedStream = new MediaStream();
+      combinedStream = new MediaStream();
       if (videoTrack) {
         combinedStream.addTrack(videoTrack);
       }
@@ -2501,7 +2681,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         selectedMime = fallbackMimeType;
       }
 
-      const recorder = new MediaRecorder(combinedStream, {
+      recorder = new MediaRecorder(combinedStream, {
         mimeType: selectedMime,
         videoBitsPerSecond: bitrate,
         audioBitsPerSecond: 128_000,
@@ -2595,7 +2775,17 @@ echo "Render Selesai: output_alco_24fps.mp4"
       if (isStaleAttempt(attemptId, abortController.signal)) return;
 
       const url = URL.createObjectURL(finalWebmBlob);
-      const hasValidEncodedFile = Boolean(url && pr.duration > 0 && pr.encodedFrameCount > 0);
+      if (isStaleAttempt(attemptId, abortController.signal)) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      const hasValidEncodedFile = Boolean(
+        url &&
+        Number.isFinite(finalWebmBlob.size) &&
+        finalWebmBlob.size > 0 &&
+        pr.duration > 0 &&
+        pr.encodedFrameCount > 0
+      );
 
       // Validation Criteria:
       // 1. Frame count >= 95% of target (dur * targetFps)
@@ -2725,8 +2915,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
           error: failureReasons[0] || 'Validasi kualitas output gagal.',
         }),
         renderAttemptId: attemptId,
+        rendererKind: 'browser',
+        fileSizeBytes: finalWebmBlob.size,
         renderedBlobUrl: url,
         diagnostics: {
+          rendererKind: 'browser',
+          renderedBlobUrl: url,
+          fileSizeBytes: finalWebmBlob.size,
           encodingSucceeded: hasValidEncodedFile,
           technicalValidationPassed: passed,
           outputDuration: pr.duration,
@@ -2748,6 +2943,11 @@ echo "Render Selesai: output_alco_24fps.mp4"
           hasVerifiedOutputFile: hasValidEncodedFile,
         }
       );
+
+      if (isStaleAttempt(attemptId, abortController.signal)) {
+        URL.revokeObjectURL(url);
+        return;
+      }
 
       setRenderedBlobUrl(url);
       setVideoStreamUrl(url);
@@ -2829,12 +3029,32 @@ echo "Render Selesai: output_alco_24fps.mp4"
         }
       );
     } finally {
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch (_) {}
+      }
+      if (sourceAudioVideoEl) {
+        try {
+          sourceAudioVideoEl.pause();
+          sourceAudioVideoEl.src = '';
+        } catch (_) {}
+      }
+      [canvasStream, combinedStream, audioDestNode?.stream].forEach((stream) => {
+        if (stream) {
+          stream.getTracks().forEach((track) => {
+            try {
+              track.stop();
+            } catch (_) {}
+          });
+        }
+      });
       if (audioCtx && audioCtx.state !== 'closed') {
         try {
           audioCtx.close();
         } catch (_) {}
       }
-      if (renderAttemptIdRef.current === attemptId) {
+      if (renderAttemptIdRef.current === attemptId && !abortController.signal.aborted) {
         setIsRendering(false);
       }
     }
@@ -2883,8 +3103,18 @@ echo "Render Selesai: output_alco_24fps.mp4"
       if (isStaleAttempt(attemptId, abortController.signal)) return;
 
       const url = URL.createObjectURL(result.blob);
+      if (isStaleAttempt(attemptId, abortController.signal)) {
+        URL.revokeObjectURL(url);
+        return;
+      }
       const pr = result.probeResult;
-      const hasValidEncodedFile = Boolean(url && pr.duration > 0 && pr.encodedFrameCount > 0);
+      const hasValidEncodedFile = Boolean(
+        url &&
+        Number.isFinite(result.blob.size) &&
+        result.blob.size > 0 &&
+        pr.duration > 0 &&
+        pr.encodedFrameCount > 0
+      );
       const isAudioOk = !audioDetectedInSource || (result.audioMuxed && pr.hasAudioTrack);
       const isDurationOk = pr.duration >= targetDuration * 0.90;
       const isFrameCountOk = pr.encodedFrameCount >= targetFrames * 0.90;
@@ -3000,8 +3230,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
           recommendedFix: 'Gunakan mode Server MP4 Render jika browser mengalami batasan memori atau dropped frame.',
         }),
         renderAttemptId: attemptId,
+        rendererKind: 'browser',
+        fileSizeBytes: result.blob.size,
         renderedBlobUrl: url,
         diagnostics: {
+          rendererKind: 'browser',
+          renderedBlobUrl: url,
+          fileSizeBytes: result.blob.size,
           encodingSucceeded: hasValidEncodedFile,
           technicalValidationPassed: passed,
           outputDuration: pr.duration,
@@ -3023,6 +3258,11 @@ echo "Render Selesai: output_alco_24fps.mp4"
           hasVerifiedOutputFile: hasValidEncodedFile,
         }
       );
+
+      if (isStaleAttempt(attemptId, abortController.signal)) {
+        URL.revokeObjectURL(url);
+        return;
+      }
 
       setRenderedBlobUrl(url);
       setVideoStreamUrl(url);
@@ -3102,7 +3342,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         }
       );
     } finally {
-      if (renderAttemptIdRef.current === attemptId) {
+      if (renderAttemptIdRef.current === attemptId && !abortController.signal.aborted) {
         setIsRendering(false);
       }
     }
@@ -3514,34 +3754,51 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       setRenderProgress(95);
 
-      const diag = { ...data.diagnostics, renderAttemptId: attemptId };
-      const rawParityPayload: RenderParityDiagnostics | undefined = data.renderParity || diag.renderParity;
+      const rawParityPayload: RenderParityDiagnostics | undefined = data.renderParity || data.diagnostics?.renderParity;
       const parityPayload: RenderParityDiagnostics | undefined = rawParityPayload
         ? { ...rawParityPayload, renderAttemptId: attemptId }
         : undefined;
 
-      const isTimelineSynced = !diag.sourceHasAudio || diag.audioVideoTimelineMatched !== false;
+      // server.ts passes renderParity verbatim while diagnostics only carries a subset of fields;
+      // merge verified server proof fields from renderParity onto diag so attempt evidence stays intact.
+      const diag = {
+        ...data.diagnostics,
+        rendererKind: 'server' as const,
+        encodingSucceeded: data.diagnostics?.encodingSucceeded ?? rawParityPayload?.encodingSucceeded,
+        technicalValidationPassed: data.diagnostics?.technicalValidationPassed ?? rawParityPayload?.technicalValidationPassed,
+        creativeApprovalPassed: data.diagnostics?.creativeApprovalPassed ?? rawParityPayload?.creativeApprovalPassed,
+        outputFrameCount: data.diagnostics?.outputFrameCount ?? data.diagnostics?.frameCount,
+        outputFileExists: data.diagnostics?.outputFileExists ?? rawParityPayload?.outputFileExists,
+        outputFileReadable: data.diagnostics?.outputFileReadable ?? rawParityPayload?.outputFileReadable,
+        outputFileSizeBytes: data.diagnostics?.outputFileSizeBytes ?? rawParityPayload?.outputFileSizeBytes ?? data.diagnostics?.fileSizeBytes,
+        ffprobeOutputSucceeded: data.diagnostics?.ffprobeOutputSucceeded ?? rawParityPayload?.ffprobeOutputSucceeded,
+        outputVideoStreamValid: data.diagnostics?.outputVideoStreamValid ?? rawParityPayload?.outputVideoStreamValid,
+        outputDurationValid: data.diagnostics?.outputDurationValid ?? rawParityPayload?.outputDurationValid,
+        outputFrameCountValid: data.diagnostics?.outputFrameCountValid ?? rawParityPayload?.outputFrameCountValid,
+        audioVideoTimelineMatched: data.diagnostics?.audioVideoTimelineMatched ?? rawParityPayload?.audioVideoTimelineMatched,
+        audioVideoDurationDeltaMs: data.diagnostics?.audioVideoDurationDeltaMs ?? rawParityPayload?.audioVideoDurationDeltaMs,
+        audioTimelineDuration: data.diagnostics?.audioTimelineDuration ?? rawParityPayload?.audioTimelineDuration,
+        videoTimelineDuration: data.diagnostics?.videoTimelineDuration ?? rawParityPayload?.videoTimelineDuration,
+        audioDuration: data.diagnostics?.audioDuration ?? rawParityPayload?.audioDuration,
+        videoDuration: data.diagnostics?.videoDuration ?? rawParityPayload?.videoDuration,
+        renderAttemptId: attemptId,
+      };
+
+      const isTimelineSynced = !diag.sourceHasAudio || diag.audioVideoTimelineMatched === true;
       const isAudioValid = (!diag.sourceHasAudio || diag.sourceAudioIsSilent || (diag.outputHasAudio === true && diag.outputAudioIsSilent !== true)) && isTimelineSynced;
-      const isVisualValid = !diag.usedSyntheticFallback && !diag.isSyntheticLooking && (diag.visualVarianceScore === undefined || diag.visualVarianceScore >= 25);
+      const isVisualValid = !diag.usedSyntheticFallback && !diag.isSyntheticLooking && (typeof diag.visualVarianceScore === 'number' && diag.visualVarianceScore >= 25);
       const isFallbackFree = !diag.usedSyntheticFallback;
       const targetAuditDuration = renderDurationMode === 'full_duration'
         ? (diag.sourceDuration || detectedSourceDuration || 24)
         : (diag.originalPlannedDuration || projectToRender.total_duration || 15);
-      const isDurationValid = diag.outputDuration >= targetAuditDuration * 0.95;
-      const isFpsValid = Math.abs(diag.fps - 24) <= 1;
-      const isSizeValid = (diag.fileSizeBytes || 0) >= 30000;
+      const isDurationValid = (diag.outputDuration ?? 0) >= targetAuditDuration * 0.95;
+      const isFpsValid = typeof diag.fps === 'number' && Math.abs(diag.fps - 24) <= 1;
+      const serverFileSize = diag.outputFileSizeBytes ?? diag.fileSizeBytes;
+      const isSizeValid = typeof serverFileSize === 'number' && Number.isFinite(serverFileSize) && serverFileSize >= 30000;
 
-      const encodingOk = diag.encodingSucceeded !== undefined
-        ? Boolean(diag.encodingSucceeded)
-        : Boolean(diag.outputDuration > 0 && diag.frameCount > 0);
-      const outputValidationOk = encodingOk && (
-        diag.technicalValidationPassed !== undefined
-          ? Boolean(diag.technicalValidationPassed)
-          : (isAudioValid && isVisualValid && isFallbackFree && isDurationValid && isFpsValid && isSizeValid)
-      );
-      const creativeApprovalOk = diag.creativeApprovalPassed !== undefined
-        ? Boolean(diag.creativeApprovalPassed)
-        : Boolean(data.success && diag.validationPassed);
+      const encodingOk = diag.encodingSucceeded === true;
+      const outputValidationOk = encodingOk && diag.technicalValidationPassed === true && isAudioValid && isVisualValid && isFallbackFree && isDurationValid && isFpsValid && isSizeValid;
+      const creativeApprovalOk = diag.creativeApprovalPassed === true && data.success === true && diag.validationPassed === true;
       const passed = Boolean(res.ok && data.success && diag.validationPassed && encodingOk && outputValidationOk && creativeApprovalOk);
 
       const rawStreamUrl = encodingOk ? (data.streamUrl || data.videoDataUrl || data.downloadUrl) : null;
@@ -3549,9 +3806,16 @@ echo "Render Selesai: output_alco_24fps.mp4"
       const hasVerifiedOutputFile = Boolean(
         encodingOk &&
         finalStreamUrl &&
+        diag.outputFileExists === true &&
+        diag.outputFileReadable === true &&
+        isSizeValid &&
+        diag.ffprobeOutputSucceeded === true &&
+        diag.outputVideoStreamValid === true &&
+        diag.outputDurationValid === true &&
+        diag.outputFrameCountValid === true &&
+        diag.technicalValidationPassed === true &&
         (diag.outputDuration ?? 0) > 0 &&
-        (diag.outputFrameCount ?? diag.frameCount ?? 0) > 0 &&
-        isSizeValid
+        (diag.outputFrameCount ?? diag.frameCount ?? 0) > 0
       );
 
       const checks: OutputQualityCheckItem[] = [
@@ -3804,7 +4068,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         }
       );
     } finally {
-      if (renderAttemptIdRef.current === attemptId) {
+      if (renderAttemptIdRef.current === attemptId && !abortController.signal.aborted) {
         setIsRendering(false);
       }
     }
@@ -3867,7 +4131,8 @@ echo "Render Selesai: output_alco_24fps.mp4"
    */
   const handleVerifiedDownload = async () => {
     if (isDownloading) return;
-    if (!finalReadiness.passed || !finalReadiness.renderAttemptId || renderAttemptIdRef.current !== finalReadiness.renderAttemptId) {
+    const downloadAttemptId = finalReadiness.renderAttemptId;
+    if (!finalReadiness.passed || !downloadAttemptId || renderAttemptIdRef.current !== downloadAttemptId) {
       setRenderError('Final Export Approval belum APPROVED atau berasal dari attempt yang tidak aktif.');
       return;
     }
@@ -3876,6 +4141,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
       setRenderError('URL download video belum tersedia. Silakan render video terlebih dahulu.');
       return;
     }
+    const isStaleDownload = () => renderAttemptIdRef.current !== downloadAttemptId;
 
     setIsDownloading(true);
     setDownloadError(null);
@@ -3884,10 +4150,12 @@ echo "Render Selesai: output_alco_24fps.mp4"
       // 1. Local Blob URL handling (WebM / ffmpeg.wasm)
       if (targetUrl.startsWith('blob:')) {
         const res = await fetch(targetUrl);
+        if (isStaleDownload()) return;
         if (!res.ok) {
           throw new Error(`Gagal membaca blob video lokal: HTTP ${res.status}`);
         }
         const blob = await res.blob();
+        if (isStaleDownload()) return;
         if (blob.size < 100 * 1024) {
           const diag: RenderDiagnosticInfo = {
             failedStage: 'final_download_validation',
@@ -3896,6 +4164,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
             recommendedFix: 'Render ulang video untuk menghasilkan file output yang valid.',
             httpStatus: res.status,
             httpContentType: blob.type,
+            renderAttemptId: downloadAttemptId,
           };
           setDiagnosticInfo(diag);
           throw new Error(diag.error);
@@ -3904,6 +4173,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         const ext = exportedFormat?.extension || 'mp4';
         if (ext === 'mp4') {
           const ab = await blob.slice(0, 32).arrayBuffer();
+          if (isStaleDownload()) return;
           const bArr = new Uint8Array(ab);
           let ascii32 = '';
           let hex32 = '';
@@ -3922,12 +4192,14 @@ echo "Render Selesai: output_alco_24fps.mp4"
               httpContentType: blob.type,
               responsePreview: ascii32,
               responseJsonValid: false,
+              renderAttemptId: downloadAttemptId,
             };
             setDiagnosticInfo(diag);
             throw new Error(diag.error);
           }
         }
 
+        if (isStaleDownload()) return;
         const filename = `alco_video_9x16_${Date.now()}.${ext}`;
         const a = document.createElement('a');
         a.href = targetUrl;
@@ -3936,7 +4208,9 @@ echo "Render Selesai: output_alco_24fps.mp4"
         a.click();
         document.body.removeChild(a);
         setDownloadSuccess(true);
-        setTimeout(() => setDownloadSuccess(false), 4000);
+        setTimeout(() => {
+          if (!isStaleDownload()) setDownloadSuccess(false);
+        }, 4000);
         return;
       }
 
@@ -3950,12 +4224,14 @@ echo "Render Selesai: output_alco_24fps.mp4"
           Accept: 'video/mp4, video/*',
         },
       });
+      if (isStaleDownload()) return;
 
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       const resStatus = response.status;
 
       if (!response.ok) {
         const errorText = await response.text().catch(() => '');
+        if (isStaleDownload()) return;
         const diag: RenderDiagnosticInfo = {
           failedStage: 'final_download_validation',
           error: `Server mengembalikan status HTTP ${resStatus} saat mengunduh video final.`,
@@ -3965,6 +4241,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpContentType: contentType,
           responsePreview: errorText.slice(0, 300),
           responseJsonValid: false,
+          renderAttemptId: downloadAttemptId,
         };
         setDiagnosticInfo(diag);
         throw new Error(diag.error);
@@ -3978,6 +4255,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       if (isHtmlContentType || (!contentType.includes('video/mp4') && !contentType.includes('video/'))) {
         const previewText = await response.text().catch(() => '');
+        if (isStaleDownload()) return;
         const diag: RenderDiagnosticInfo = {
           failedStage: 'final_download_validation',
           error: 'Validasi final MP4 gagal: Server mengembalikan halaman HTML / Cookie check, bukan file video MP4 asli.',
@@ -3987,12 +4265,14 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpContentType: contentType,
           responsePreview: previewText.slice(0, 300),
           responseJsonValid: false,
+          renderAttemptId: downloadAttemptId,
         };
         setDiagnosticInfo(diag);
         throw new Error(diag.error);
       }
 
       const blob = await response.blob();
+      if (isStaleDownload()) return;
       const blobSize = blob.size;
 
       // Validate Blob Size > 100 KB
@@ -4004,6 +4284,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           recommendedFix: 'Coba render ulang video melalui Server MP4 Render atau gunakan opsi Safe 20 FPS.',
           httpStatus: resStatus,
           httpContentType: contentType,
+          renderAttemptId: downloadAttemptId,
         };
         setDiagnosticInfo(diag);
         throw new Error(diag.error);
@@ -4011,6 +4292,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       // Check first 512 bytes for HTML / Cookie check signatures
       const arrayBuffer = await blob.slice(0, 512).arrayBuffer();
+      if (isStaleDownload()) return;
       const bytes = new Uint8Array(arrayBuffer);
       const textSample = new TextDecoder('utf-8', { fatal: false }).decode(bytes).toLowerCase();
 
@@ -4034,6 +4316,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpContentType: contentType,
           responsePreview: textSample.slice(0, 300),
           responseJsonValid: false,
+          renderAttemptId: downloadAttemptId,
         };
         setDiagnosticInfo(diag);
         throw new Error(diag.error);
@@ -4062,11 +4345,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpContentType: contentType,
           responsePreview: header32Ascii,
           responseJsonValid: false,
+          renderAttemptId: downloadAttemptId,
         };
         setDiagnosticInfo(diag);
         throw new Error(diag.error);
       }
 
+      if (isStaleDownload()) return;
       // Create Object URL and trigger programmatic download
       const blobUrl = URL.createObjectURL(blob);
       const ext = exportedFormat?.extension || 'mp4';
@@ -4084,14 +4369,19 @@ echo "Render Selesai: output_alco_24fps.mp4"
       }, 30000);
 
       setDownloadSuccess(true);
-      setTimeout(() => setDownloadSuccess(false), 4000);
+      setTimeout(() => {
+        if (!isStaleDownload()) setDownloadSuccess(false);
+      }, 4000);
     } catch (err: any) {
+      if (isStaleDownload()) return;
       console.error('[Verified Download Error]:', err);
       const errMsg = err?.message || 'Gagal mengunduh file video yang terverifikasi.';
       setDownloadError(errMsg);
       setRenderError(errMsg);
     } finally {
-      setIsDownloading(false);
+      if (!isStaleDownload()) {
+        setIsDownloading(false);
+      }
     }
   };
 
@@ -4126,7 +4416,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
     {
       hasSourceVideo: sourceVideoValid,
       renderAttemptId,
-      hasVerifiedOutputFile: Boolean(videoDownloadUrl || videoStreamUrl || renderedBlobUrl),
+      ...(Boolean(videoDownloadUrl || videoStreamUrl || renderedBlobUrl) ? {} : { hasVerifiedOutputFile: false }),
     }
   );
 

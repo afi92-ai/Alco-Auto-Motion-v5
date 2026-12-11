@@ -145,21 +145,27 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
         </div>
       </div>
 
-      {/* Separated Proof-Layer Verification Strip (Contract vs Execution vs Pixel OCR) */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[10px]">
-        <div className="alco-panel p-2 flex items-center justify-between">
+      {/* Separated Proof-Layer Verification Strip (Contract vs Preparation vs Execution vs Pixel OCR) */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px]">
+        <div className="alco-panel p-2 flex items-center justify-between gap-1">
           <span className="text-[var(--muted-foreground)] font-semibold">Contract Decision</span>
           <span className={`font-bold font-mono ${(finalReadiness.contractDecisionStatus ?? diagnosticInfo?.renderParity?.contractDecisionStatus) === 'PASS' ? 'text-[var(--success)]' : (finalReadiness.contractDecisionStatus ?? diagnosticInfo?.renderParity?.contractDecisionStatus) === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
             {finalReadiness.contractDecisionStatus ?? diagnosticInfo?.renderParity?.contractDecisionStatus ?? 'NOT_VERIFIED'}
           </span>
         </div>
-        <div className="alco-panel p-2 flex items-center justify-between">
+        <div className="alco-panel p-2 flex items-center justify-between gap-1">
+          <span className="text-[var(--muted-foreground)] font-semibold">Layer Preparation</span>
+          <span className={`font-bold font-mono ${(finalReadiness.layerPreparationStatus ?? diagnosticInfo?.renderParity?.layerPreparationStatus) === 'PASS' ? 'text-[var(--success)]' : (finalReadiness.layerPreparationStatus ?? diagnosticInfo?.renderParity?.layerPreparationStatus) === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.layerPreparationStatus ?? diagnosticInfo?.renderParity?.layerPreparationStatus ?? 'NOT_VERIFIED'}
+          </span>
+        </div>
+        <div className="alco-panel p-2 flex items-center justify-between gap-1">
           <span className="text-[var(--muted-foreground)] font-semibold">Renderer Execution</span>
           <span className={`font-bold font-mono ${(finalReadiness.rendererExecutionStatus ?? diagnosticInfo?.renderParity?.rendererExecutionStatus) === 'PASS' ? 'text-[var(--success)]' : (finalReadiness.rendererExecutionStatus ?? diagnosticInfo?.renderParity?.rendererExecutionStatus) === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
             {finalReadiness.rendererExecutionStatus ?? diagnosticInfo?.renderParity?.rendererExecutionStatus ?? 'NOT_VERIFIED'}
           </span>
         </div>
-        <div className="alco-panel p-2 flex items-center justify-between">
+        <div className="alco-panel p-2 flex items-center justify-between gap-1">
           <span className="text-[var(--muted-foreground)] font-semibold">Pixel Visual (No OCR)</span>
           <span className={`font-bold font-mono ${(finalReadiness.pixelVisualStatus ?? diagnosticInfo?.renderParity?.pixelVisualStatus ?? finalReadiness.actualVisualParityStatus) === 'PASS' ? 'text-[var(--success)]' : (finalReadiness.pixelVisualStatus ?? diagnosticInfo?.renderParity?.pixelVisualStatus ?? finalReadiness.actualVisualParityStatus) === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
             {finalReadiness.pixelVisualStatus ?? diagnosticInfo?.renderParity?.pixelVisualStatus ?? finalReadiness.actualVisualParityStatus}
@@ -517,6 +523,11 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                             <span className="font-bold text-[var(--fg-app)]">S{rec.sceneId}</span>{' '}
                             <span className="text-[var(--muted-foreground)]">[{rec.layerType}]</span>{' '}
                             <span className="text-[var(--fg-app)]">{rec.layerIdentity}</span>
+                            {(rec.preparationStatus || rec.executionStatus) && (
+                              <span className="text-[var(--muted-foreground)] ml-1">
+                                ({rec.preparationStatus || '?'} → {rec.executionStatus || '?'})
+                              </span>
+                            )}
                             {rec.failureReason && (
                               <span className="text-[var(--error)] ml-1">— {rec.failureReason}</span>
                             )}
