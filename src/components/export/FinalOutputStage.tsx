@@ -11,15 +11,11 @@ import {
   FileText,
   FileJson,
 } from 'lucide-react';
-import { ExportTier, BackendMode, VideoFormatConfig } from './types';
+import { ExportTier, BackendMode, VideoFormatConfig, FinalExportReadinessResult } from './types';
 
 interface FinalOutputStageProps {
   renderedBlobUrl: string | null;
-  finalReadiness: {
-    passed: boolean;
-    failureReasons: string[];
-    mainMessage: string;
-  };
+  finalReadiness: FinalExportReadinessResult;
   exportedFormat: VideoFormatConfig | null;
   selectedTier: ExportTier;
   audioMuxPending: boolean;
@@ -119,10 +115,17 @@ export const FinalOutputStage: React.FC<FinalOutputStageProps> = ({
                       <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                       <span>Video final siap diunduh</span>
                     </div>
+                  ) : finalReadiness.status === 'NOT_VERIFIED' ? (
+                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full alco-status-warning text-xs font-bold shadow-xs">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Final Export Approval: NOT_VERIFIED</span>
+                    </div>
                   ) : (
                     <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full alco-status-error text-xs font-bold shadow-xs">
                       <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span>Final Export Readiness Belum Memenuhi Syarat</span>
+                      <span>
+                        Final Export Approval: BLOCKED (Encoding: {finalReadiness.encodingExecutionStatus}, Output: {finalReadiness.outputValidationStatus})
+                      </span>
                     </div>
                   )}
                 </div>

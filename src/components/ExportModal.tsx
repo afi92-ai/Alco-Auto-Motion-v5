@@ -52,8 +52,8 @@ import { ffmpegWasmExportService, EnvironmentDiagnostics } from '../engine/ffmpe
 import { renderFrameToCanvas } from '../engine/renderFrame';
 import { SFX_EDITING_CONFIG } from '../config/sfxEditingConfig';
 import {
-  canProceedToRenderExport,
-  canProceedToRendererExport,
+  canStartPreRenderCertification,
+  RenderCertificationRuntimeOptions,
   runRenderCertification,
 } from '../engine/renderCertification';
 import { validateSceneCaptionTiming } from '../engine/captionEngine';
@@ -75,6 +75,12 @@ import type {
   VideoFormatConfig,
   ChecklistItem,
   EndpointCheckDetail,
+  PreRenderReadinessStatus,
+  EncodingExecutionStatus,
+  OutputValidationStatus,
+  ActualVisualParityStatus,
+  FinalExportApprovalStatus,
+  StructuredQaFailureItem,
   FinalExportReadinessResult,
 } from './export/types';
 
@@ -155,7 +161,20 @@ function computeInitialReviewStates(proj: AlcoEditingProject, diagInfo?: RenderD
   if (parity?.brollVisibleInSampledFrames === false || parity?.brollRelevanceAuditPassed === false) {
     broll = 'generik';
   } else {
-    const brollCount = scenes.filter((s) => (s.brollFormat && s.brollFormat !== 'none') || (s as any).broll_type).length;
+    const brollCount = scenes.filter((s) => {
+      if (s.finalRenderContract) {
+        const ivlActive = Boolean(
+          s.finalRenderContract.internalVisualLayer?.render &&
+          s.finalRenderContract.internalVisualLayer?.spatialPlacement !== 'suppressed'
+        );
+        const vtActive = Boolean(
+          s.finalRenderContract.visualTreatment?.render &&
+          s.finalRenderContract.visualTreatment?.spatialPlacement !== 'suppressed'
+        );
+        return ivlActive || vtActive || Boolean(s.broll?.sourceUrl);
+      }
+      return (s.brollFormat && s.brollFormat !== 'none') || (s as any).broll_type;
+    }).length;
     if (brollCount > 3 && !proj.user_proof_assets?.length) {
       broll = 'generik';
     }
@@ -187,9 +206,15 @@ export function evaluateFinalExportReadiness(
   auditResult: OutputQualityAuditResult | null,
   parity: RenderParityDiagnostics | undefined,
   project: AlcoEditingProject,
-  diagInfo: RenderDiagnosticInfo | null
+  diagInfo: RenderDiagnosticInfo | null,
+  options?: {
+    hasSourceVideo?: boolean;
+    renderAttemptId?: string | null;
+  }
 ): FinalExportReadinessResult {
   const serverDiag = diagInfo?.diagnostics;
+  const parityDiag = parity || diagInfo?.renderParity || serverDiag?.renderParity;
+  const activeAttemptId = options?.renderAttemptId || diagInfo?.renderAttemptId || parityDiag?.renderAttemptId || undefined;
   const hasRenderOutput = !!(
     serverDiag?.outputDuration ||
     serverDiag?.outputFrameCount ||
@@ -198,10 +223,61 @@ export function evaluateFinalExportReadiness(
     (diagInfo as any)?.renderedBlobUrl
   );
 
-  if (!auditResult) {
-    const parityDiag = diagInfo?.renderParity || parity || diagInfo?.diagnostics?.renderParity;
-    const serverDiag = diagInfo?.diagnostics;
+  // Separated Pre-Render Readiness (never fails simply because post-render output is absent)
+  const hasSourceVideo = options?.hasSourceVideo !== undefined ? options.hasSourceVideo : true;
+  const creativeBlocking = Boolean(
+    project?.creative_quality_report &&
+    (project.creative_quality_report.status === 'FAIL' || (project.creative_quality_report.blockingIssueCount ?? 0) > 0)
+  );
+  const contractCertBlocked = !canStartPreRenderCertification(project?.render_certification);
+  const hasPreRenderWarnings = Boolean(
+    project?.creative_quality_report?.status === 'PASS_WITH_WARNINGS' ||
+    project?.render_certification?.contractCertification?.status === 'CERTIFIED_WITH_WARNINGS' ||
+    (!project?.render_certification?.contractCertification && project?.render_certification?.status === 'CERTIFIED_WITH_WARNINGS')
+  );
+  const preRenderReadinessStatus: PreRenderReadinessStatus = (!hasSourceVideo || creativeBlocking || contractCertBlocked)
+    ? 'BLOCKED'
+    : hasPreRenderWarnings
+    ? 'READY_WITH_WARNINGS'
+    : 'READY';
 
+  // Contract-aware helper predicates (approved visual layers only; intentionally suppressed never fail)
+  const sceneHasApprovedHeadline = (scene: SceneEditPlan): boolean => {
+    if (scene.finalRenderContract?.headline) {
+      return Boolean(
+        scene.finalRenderContract.headline.render &&
+        scene.finalRenderContract.headline.spatialPlacement !== 'suppressed' &&
+        scene.finalRenderContract.headline.text
+      );
+    }
+    return Boolean((scene as any).hookText || scene.headline || scene.key_phrase);
+  };
+
+  const sceneHasApprovedVisualLayer = (scene: SceneEditPlan): boolean => {
+    if (scene.broll && scene.broll.sourceUrl) return true;
+    if (scene.finalRenderContract) {
+      const ivlApproved = Boolean(
+        scene.finalRenderContract.internalVisualLayer?.render &&
+        scene.finalRenderContract.internalVisualLayer?.spatialPlacement !== 'suppressed'
+      );
+      const vtApproved = Boolean(
+        scene.finalRenderContract.visualTreatment?.render &&
+        scene.finalRenderContract.visualTreatment?.spatialPlacement !== 'suppressed'
+      );
+      return ivlApproved || vtApproved;
+    }
+    return (
+      scene.brollFormat === 'typography' ||
+      scene.brollFormat === 'motion_graphic' ||
+      scene.brollFormat === 'data_card'
+    );
+  };
+
+  const qaFailureDetails: StructuredQaFailureItem[] = Array.isArray(parityDiag?.qaFailureDetails)
+    ? parityDiag!.qaFailureDetails!
+    : [];
+
+  if (!auditResult) {
     if (parityDiag) {
       const fallbackFailures: string[] = [];
 
@@ -289,7 +365,24 @@ export function evaluateFinalExportReadiness(
         fallbackFailures.push('Output audio missing or silent (Source audio detected but output audio is silent)');
       }
 
-      // Add any explicit parity failure reasons or server failure reasons if present
+      // 15. Contract-approved hook & internal visual layer parity
+      const firstScene = project.scenes[0];
+      const hookRequired = firstScene ? sceneHasApprovedHeadline(firstScene) : false;
+      if (hookRequired && parityDiag.hookVisibilityStatus !== 'NOT_APPLICABLE' && (parityDiag.hookVisibleInSampledFrames === false || parityDiag.hookTypographyRendered === false)) {
+        fallbackFailures.push('Approved hook headline not rendered or missing in initial frames');
+      }
+
+      const approvedVisualRequired = project.scenes.some(sceneHasApprovedVisualLayer);
+      if (approvedVisualRequired && parityDiag.internalLayerStatus !== 'NOT_APPLICABLE' && (parityDiag.internalLayerParityPassed === false || parityDiag.externalBrollParityPassed === false)) {
+        fallbackFailures.push(`Approved visual overlay missing in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'Approved layer missing'})`);
+      }
+
+      qaFailureDetails.forEach((item) => {
+        if (item.failureReason && !fallbackFailures.includes(item.failureReason)) {
+          fallbackFailures.push(item.failureReason);
+        }
+      });
+
       if (parityDiag.parityFailureReasons && parityDiag.parityFailureReasons.length > 0) {
         parityDiag.parityFailureReasons.forEach((r) => {
           if (!fallbackFailures.includes(r)) fallbackFailures.push(r);
@@ -302,14 +395,41 @@ export function evaluateFinalExportReadiness(
       }
 
       const isPass = fallbackFailures.length === 0;
+      const encodingExecutionStatus: EncodingExecutionStatus =
+        parityDiag.encodingStatus ||
+        (serverDiag?.encodingSucceeded === false || parityDiag.encodingSucceeded === false
+          ? 'FAILED'
+          : (serverDiag?.encodingSucceeded === true || parityDiag.encodingSucceeded === true || hasRenderOutput ? 'SUCCESS' : 'FAILED'));
+      const outputValidationStatus: OutputValidationStatus =
+        encodingExecutionStatus === 'FAILED'
+          ? 'FAIL'
+          : (parityDiag.outputValidationStatus ||
+              (parityDiag.technicalValidationPassed === true
+                ? 'PASS'
+                : parityDiag.technicalValidationPassed === false
+                ? 'FAIL'
+                : (parityDiag.sourceMatched === true && !isSynthetic && !outputAudioIsSilent ? 'PASS' : 'FAIL')));
+      const actualVisualParityStatus: ActualVisualParityStatus =
+        parityDiag.actualVisualParityStatus ||
+        (parityDiag.actualVisualVerificationStatus === 'FAIL'
+          ? 'FAIL'
+          : (parityDiag.previewFinalParityStatus === 'passed' && parityDiag.finalFrameAuditPassed !== false && isPass ? 'PASS' : 'FAIL'));
+
       return {
         passed: isPass,
         status: isPass ? 'PASS' : 'FAILED',
+        preRenderReadinessStatus,
+        encodingExecutionStatus,
+        outputValidationStatus,
+        actualVisualParityStatus,
+        finalExportApprovalStatus: isPass ? 'APPROVED' : 'BLOCKED',
+        renderAttemptId: activeAttemptId,
+        qaFailureDetails,
         mainMessage: isPass
           ? 'Final Export Readiness PASSED (Render server dan audit paritas lolos).'
-          : `Final Export Readiness GAGAL: ${fallbackFailures.join('; ')}`,
+          : `Final Export Readiness BLOCKED: ${fallbackFailures.join('; ')}`,
         failureReasons: fallbackFailures,
-        playbackQualityPass: isPass || !fallbackFailures.some((f) => f.toLowerCase().includes('frame') || f.toLowerCase().includes('playback')),
+        playbackQualityPass: isPass || (outputValidationStatus === 'PASS' && !fallbackFailures.some((f) => f.toLowerCase().includes('frame') || f.toLowerCase().includes('playback'))),
         sourceMatchedPass: parityDiag.sourceMatched === true && !isSynthetic,
         audioMatchedPass: !outputAudioIsSilent,
         motionPass: parityDiag.motion !== 'failed',
@@ -320,14 +440,46 @@ export function evaluateFinalExportReadiness(
       };
     }
 
-    const notReadyMsg = hasRenderOutput
-      ? 'Render selesai, tetapi belum lolos Final Export Readiness.'
-      : 'Belum ada hasil render.';
+    // Pre-render idle state vs failed encoding attempt before parity output
+    if (!hasRenderOutput && !diagInfo?.failedStage) {
+      return {
+        passed: false,
+        status: 'NOT_VERIFIED',
+        preRenderReadinessStatus,
+        encodingExecutionStatus: 'NOT_VERIFIED',
+        outputValidationStatus: 'NOT_VERIFIED',
+        actualVisualParityStatus: 'NOT_VERIFIED',
+        finalExportApprovalStatus: 'NOT_APPROVED',
+        renderAttemptId: activeAttemptId,
+        qaFailureDetails: [],
+        mainMessage: preRenderReadinessStatus === 'BLOCKED'
+          ? 'Pre-render diblokir: perbaiki masalah kontrak atau input sebelum render.'
+          : 'Pre-render siap (belum ada hasil render untuk disetujui).',
+        failureReasons: [],
+        playbackQualityPass: false,
+        sourceMatchedPass: false,
+        audioMatchedPass: false,
+        motionPass: false,
+        sfxPass: false,
+        captionsPass: false,
+        talkingHeadPass: false,
+        parityPass: false,
+      };
+    }
+
+    const failMsg = diagInfo?.error || 'Render gagal sebelum menghasilkan output terverifikasi.';
     return {
       passed: false,
       status: 'FAILED',
-      mainMessage: notReadyMsg,
-      failureReasons: [notReadyMsg],
+      preRenderReadinessStatus,
+      encodingExecutionStatus: 'FAILED',
+      outputValidationStatus: 'FAIL',
+      actualVisualParityStatus: 'NOT_VERIFIED',
+      finalExportApprovalStatus: 'BLOCKED',
+      renderAttemptId: activeAttemptId,
+      qaFailureDetails: [],
+      mainMessage: failMsg,
+      failureReasons: [failMsg],
       playbackQualityPass: false,
       sourceMatchedPass: false,
       audioMatchedPass: false,
@@ -341,15 +493,17 @@ export function evaluateFinalExportReadiness(
 
   const failureReasons: string[] = [];
 
-  // 1. Playback Quality PASS (FPS, frame count, duration, gap)
-  const playbackQualityPass = !!auditResult.passed;
+  // 1. Technical Playback & Stream Output Validation (FPS, frame count, duration, gap)
+  const playbackQualityPass = serverDiag?.technicalValidationPassed !== undefined
+    ? Boolean(serverDiag.technicalValidationPassed)
+    : !!auditResult.passed;
   if (!playbackQualityPass) {
     failureReasons.push('Playback Quality check failed (frame rate, frame count, duration, or frame gap issue)');
   }
 
   // 2. Source Matched true
-  const isSynthetic = !!auditResult.metrics.usedSyntheticFallback || !!diagInfo?.diagnostics?.usedSyntheticFallback;
-  const sourceMatchedPass = parity ? parity.sourceMatched !== false && !isSynthetic : !isSynthetic;
+  const isSynthetic = !!auditResult.metrics.usedSyntheticFallback || !!serverDiag?.usedSyntheticFallback;
+  const sourceMatchedPass = parityDiag ? parityDiag.sourceMatched !== false && !isSynthetic : !isSynthetic;
   if (!sourceMatchedPass) {
     failureReasons.push('Source video not matched (used synthetic fallback background)');
   }
@@ -363,20 +517,20 @@ export function evaluateFinalExportReadiness(
       audioMatchedPass = false;
       failureReasons.push('Output audio missing (Source audio detected but output audio is missing or silent)');
     }
-    const parityTimelineMatched = parity?.audioVideoTimelineMatched;
+    const parityTimelineMatched = parityDiag?.audioVideoTimelineMatched;
     const diagTimelineMatched = serverDiag?.audioVideoTimelineMatched;
     if (parityTimelineMatched === false || diagTimelineMatched === false) {
       audioMatchedPass = false;
-      const audioDur = parity?.audioTimelineDuration ?? serverDiag?.audioTimelineDuration ?? 0;
-      const videoDur = parity?.videoTimelineDuration ?? serverDiag?.videoTimelineDuration ?? 0;
+      const audioDur = parityDiag?.audioTimelineDuration ?? serverDiag?.audioTimelineDuration ?? 0;
+      const videoDur = parityDiag?.videoTimelineDuration ?? serverDiag?.videoTimelineDuration ?? 0;
       const diffMs = Math.round(Math.abs(audioDur - videoDur) * 1000);
       failureReasons.push(`Lip-sync timeline mismatch: audio concat (${audioDur.toFixed(2)}s) and video concat (${videoDur.toFixed(2)}s) differ by ${diffMs}ms (> 80ms limit)`);
     }
-    const streamDeltaMs = parity?.audioVideoDurationDeltaMs ?? serverDiag?.audioVideoDurationDeltaMs ?? 0;
+    const streamDeltaMs = parityDiag?.audioVideoDurationDeltaMs ?? serverDiag?.audioVideoDurationDeltaMs ?? 0;
     if (streamDeltaMs > 80) {
       audioMatchedPass = false;
-      const audioDur = parity?.audioDuration ?? serverDiag?.audioDuration ?? 0;
-      const videoDur = parity?.videoDuration ?? serverDiag?.videoDuration ?? 0;
+      const audioDur = parityDiag?.audioDuration ?? serverDiag?.audioDuration ?? 0;
+      const videoDur = parityDiag?.videoDuration ?? serverDiag?.videoDuration ?? 0;
       if (videoDur > audioDur + 0.08) {
         failureReasons.push(`Audio final lebih pendek dari video final. Timeline scene/audio tidak menutup full duration. (Video: ${videoDur.toFixed(2)}s, Audio: ${audioDur.toFixed(2)}s, delta: ${streamDeltaMs}ms > 80ms)`);
       } else {
@@ -386,41 +540,39 @@ export function evaluateFinalExportReadiness(
   }
 
   // 4. Motion bukan failed
-  const motionStatus = parity?.motion;
-  const motionPass = motionStatus !== 'failed' && parity?.motionApplied !== false;
+  const motionStatus = parityDiag?.motion;
+  const motionPass = motionStatus !== 'failed' && parityDiag?.motionApplied !== false;
   if (!motionPass) {
-    failureReasons.push(`Motion dynamics failed (${parity?.motionFallbackReason || parity?.motionDetails || 'fallback simple filter graph used'})`);
+    failureReasons.push(`Motion dynamics failed (${parityDiag?.motionFallbackReason || parityDiag?.motionDetails || 'fallback simple filter graph used'})`);
   }
 
-  // 5. SFX bukan failed jika SFX direncanakan (Batch 3/4/5 3-Stage Pipeline)
-  const sfxStatus = parity?.sfx;
-  const candidateSfxCount = parity?.candidateSfxCount ?? parity?.sfxCandidateCount ?? (parity?.candidateSfxTimeline ? parity.candidateSfxTimeline.length : 0);
-  const approvedSfxCount = parity?.approvedSfxCount ?? parity?.sfxApprovedCount ?? (parity?.approvedSfxTimeline ? parity.approvedSfxTimeline.length : 0);
+  // 5. SFX bukan failed jika SFX direncanakan
+  const sfxStatus = parityDiag?.sfx;
+  const approvedSfxCount = parityDiag?.approvedSfxCount ?? parityDiag?.sfxApprovedCount ?? (parityDiag?.approvedSfxTimeline ? parityDiag.approvedSfxTimeline.length : 0);
   const hasApprovedSfx = approvedSfxCount > 0;
   let sfxPass = true;
   if (hasApprovedSfx) {
-    // Final Export harus gagal jika approved SFX direncanakan tetapi graph tidak applied, status failed, atau preview-final SFX mismatched
-    if ((sfxStatus as string) === 'failed' || parity?.sfxApplied === false || parity?.sfxMixGraphApplied === false || parity?.previewFinalSfxMatched === false || parity?.audibleSfxStatus === 'silent') {
+    if ((sfxStatus as string) === 'failed' || parityDiag?.sfxApplied === false || parityDiag?.sfxMixGraphApplied === false || parityDiag?.previewFinalSfxMatched === false || parityDiag?.audibleSfxStatus === 'silent') {
       sfxPass = false;
-      failureReasons.push(`SFX audio failed (${parity?.sfxFailureReason || parity?.previewFinalSfxMatchReason || 'approved SFX not mixed into filter graph or audio output silent'})`);
+      failureReasons.push(`SFX audio failed (${parityDiag?.sfxFailureReason || parityDiag?.previewFinalSfxMatchReason || 'approved SFX not mixed into filter graph or audio output silent'})`);
     }
 
-    if (parity) {
-      if (parity.sfxPeakWithinTarget === false) {
+    if (parityDiag) {
+      if (parityDiag.sfxPeakWithinTarget === false) {
         sfxPass = false;
-        const peakStr = typeof parity.sfxBusPeakDb === 'number' ? `${parity.sfxBusPeakDb.toFixed(1)} dB` : 'N/A';
+        const peakStr = typeof parityDiag.sfxBusPeakDb === 'number' ? `${parityDiag.sfxBusPeakDb.toFixed(1)} dB` : 'N/A';
         failureReasons.push(`SFX terlalu keras: peak ${peakStr}, target ${SFX_EDITING_CONFIG.targetSfxPeakDbMin} dB sampai ${SFX_EDITING_CONFIG.targetSfxPeakDbMax} dB`);
       }
-      if (parity.sfxClippingRisk === true) {
+      if (parityDiag.sfxClippingRisk === true) {
         sfxPass = false;
-        const peakStr = typeof parity.finalMixPeakDb === 'number' ? `${parity.finalMixPeakDb.toFixed(1)} dB` : 'N/A';
+        const peakStr = typeof parityDiag.finalMixPeakDb === 'number' ? `${parityDiag.finalMixPeakDb.toFixed(1)} dB` : 'N/A';
         failureReasons.push(`SFX clipping risk terdeteksi: peak audio ${peakStr} mendekati 0 dB (mencegah clipping)`);
       }
     }
   }
 
-  // 6. Captions visible/applied & timing validated
-  const captionStatus = parity?.captions;
+  // 6. Captions applied & timing validated
+  const captionStatus = parityDiag?.captions;
   const hasCaptionsInProject = project.scenes.some((s) => s.caption && s.caption.trim().length > 0);
   let captionsPass = true;
   if (captionStatus === 'failed') {
@@ -428,15 +580,15 @@ export function evaluateFinalExportReadiness(
     failureReasons.push('Captions rendering failed');
   } else if (hasCaptionsInProject && captionStatus && captionStatus !== 'visible' && captionStatus !== 'applied') {
     captionsPass = false;
-    failureReasons.push(`Captions not fully applied/visible (status: ${captionStatus})`);
+    failureReasons.push(`Captions not fully applied (status: ${captionStatus})`);
   }
-  if (parity?.captionTimingValidationPassed === false) {
+  if (parityDiag?.captionTimingValidationPassed === false) {
     captionsPass = false;
-    failureReasons.push(`Caption timing validation failed (dur=${parity.captionDurationViolations ?? 0}, words=${parity.captionWordCountViolations ?? 0}, lines=${parity.captionLineCountViolations ?? 0}, interval=${parity.captionIntervalViolations ?? 0})`);
+    failureReasons.push(`Caption timing validation failed (dur=${parityDiag.captionDurationViolations ?? 0}, words=${parityDiag.captionWordCountViolations ?? 0}, lines=${parityDiag.captionLineCountViolations ?? 0}, interval=${parityDiag.captionIntervalViolations ?? 0})`);
   }
 
   // 7. Talking Head safe/applied & Subject Safe Zone (Heuristic)
-  const talkingHeadStatus = parity?.talkingHead;
+  const talkingHeadStatus = parityDiag?.talkingHead;
   const hasTalkingHeadInProject = project.scenes.some((s) => s.talking_head_framing?.is_talking_head);
   let talkingHeadPass = true;
   if (talkingHeadStatus === 'failed') {
@@ -446,83 +598,101 @@ export function evaluateFinalExportReadiness(
     talkingHeadPass = false;
     failureReasons.push(`Talking-head framing not secured (status: ${talkingHeadStatus})`);
   }
-  if (parity?.subjectSafeZonePassed === false) {
+  if (parityDiag?.subjectSafeZonePassed === false) {
     talkingHeadPass = false;
-    failureReasons.push(`Subject Safe Zone (Heuristic) failed: ${parity.subjectProtectionReason || 'Overlay intersects protected subject/head region'}`);
+    failureReasons.push(`Subject Safe Zone (Heuristic) failed: ${parityDiag.subjectProtectionReason || 'Overlay intersects protected subject/head region'}`);
   }
 
   // 8. Preview-Final Parity Audit
-  const parityStatus = parity?.previewFinalParityStatus;
+  const parityStatus = parityDiag?.previewFinalParityStatus;
   let parityPass = true;
   if (parityStatus === 'failed') {
     parityPass = false;
-    if (parity?.parityFailureReasons && parity.parityFailureReasons.length > 0) {
-      parity.parityFailureReasons.forEach((r) => failureReasons.push(`Render Parity failure: ${r}`));
+    if (parityDiag?.parityFailureReasons && parityDiag.parityFailureReasons.length > 0) {
+      parityDiag.parityFailureReasons.forEach((r) => failureReasons.push(`Render Parity failure: ${r}`));
     } else {
       failureReasons.push('Preview-Final render parity audit failed');
     }
   }
 
-  // 9. Hook Text Headline Visibility Check (respecting intentional suppression)
-  const hookSceneForParity = project.scenes.find((s, idx) => idx === 0);
-  const hookSuppressedIntentionally = hookSceneForParity?.finalRenderContract?.headline?.render === false;
-  const hasHookInProject = !hookSuppressedIntentionally && project.scenes.some((s, idx) => idx === 0 && ((s as any).hookText || s.headline || s.key_phrase));
+  // 9. Hook Text Headline Visibility Check (strictly contract-aware; suppressed -> NOT_APPLICABLE / pass)
+  const hookSceneForParity = project.scenes[0];
+  const hookSuppressedIntentionally = Boolean(
+    parityDiag?.hookVisibilityStatus === 'NOT_APPLICABLE' ||
+    (hookSceneForParity?.finalRenderContract?.headline &&
+      !(hookSceneForParity.finalRenderContract.headline.render &&
+        hookSceneForParity.finalRenderContract.headline.spatialPlacement !== 'suppressed'))
+  );
+  const hasHookInProject = !hookSuppressedIntentionally && Boolean(hookSceneForParity && sceneHasApprovedHeadline(hookSceneForParity));
   let hookPass = true;
-  if (hasHookInProject && parity) {
-    if (parity.hookVisibleInSampledFrames === false || parity.hookTypographyRendered === false) {
+  if (hasHookInProject && parityDiag) {
+    if (parityDiag.hookVisibleInSampledFrames === false || parityDiag.hookTypographyRendered === false) {
       hookPass = false;
-      failureReasons.push('Hook headline text not visible in initial frame samples or ASS typography layer (Grade S disqualified)');
+      failureReasons.push('Approved hook headline not rendered in initial frame samples or ASS typography layer');
     }
   }
 
   // 10. Caption Length Limit Check
   let captionLengthPass = true;
-  if (parity?.captionLooksTooLong === true || (parity?.longCaptionChunks && parity.longCaptionChunks.length > 0)) {
+  if (parityDiag?.captionLooksTooLong === true || (parityDiag?.longCaptionChunks && parityDiag.longCaptionChunks.length > 0)) {
     captionLengthPass = false;
-    failureReasons.push(`Caption text too long or contains overlong chunks (${parity.longCaptionChunks?.join('; ') || '>5 words/chunk or >2 lines'}) (Grade S disqualified)`);
+    failureReasons.push(`Caption text too long or contains overlong chunks (${parityDiag.longCaptionChunks?.join('; ') || '>5 words/chunk or >2 lines'})`);
   }
 
-  // 11. Planned B-roll Visibility Check (Batch 3 Grade S Requirement)
-  const hasPlannedBroll = project.scenes.some((s) => (s.broll && s.broll.sourceUrl) || s.brollFormat === 'typography' || s.brollFormat === 'motion_graphic' || s.brollFormat === 'data_card');
+  // 11. Contract-Approved Visual Overlay / B-Roll Check (suppressed internal layers NEVER fail)
+  const hasExternalBroll = project.scenes.some((s) => Boolean(s.broll && s.broll.sourceUrl));
+  const hasApprovedInternalVisual = project.scenes.some((s) => {
+    if (s.finalRenderContract) {
+      return (
+        Boolean(s.finalRenderContract.internalVisualLayer?.render && s.finalRenderContract.internalVisualLayer?.spatialPlacement !== 'suppressed') ||
+        Boolean(s.finalRenderContract.visualTreatment?.render && s.finalRenderContract.visualTreatment?.spatialPlacement !== 'suppressed')
+      );
+    }
+    return s.brollFormat === 'typography' || s.brollFormat === 'motion_graphic' || s.brollFormat === 'data_card';
+  });
   let brollPass = true;
-  if (hasPlannedBroll && parity) {
-    if (parity.broll === 'failed' || parity.brollVisibleInSampledFrames === false || parity.externalBrollParityPassed === false || parity.internalLayerParityPassed === false) {
+  if (parityDiag) {
+    if (hasExternalBroll && (parityDiag.broll === 'failed' || parityDiag.brollVisibleInSampledFrames === false || parityDiag.externalBrollParityPassed === false)) {
       brollPass = false;
-      failureReasons.push(`Planned B-roll / visual overlay missing or failed in rendered MP4 (${parity.brollBlockedReason || parity.brollReason || 'B-roll overlay missing'}) (Grade S disqualified)`);
+      failureReasons.push(`Approved external B-roll missing or failed in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'External asset missing'})`);
+    }
+    if (hasApprovedInternalVisual && parityDiag.internalLayerStatus !== 'NOT_APPLICABLE' && parityDiag.internalLayerParityPassed === false) {
+      brollPass = false;
+      failureReasons.push(`Approved internal visual layer missing in rendered MP4 (${parityDiag.brollBlockedReason || parityDiag.brollReason || 'Contract visual layer missing'})`);
     }
   }
 
-  // 12. Final Frame Sampling Audit, Pixel-Difference & Talking Head Parity (Batch 3 Grade S Requirement)
+  // 12. Final Frame Sampling Audit, Pixel-Difference & Talking Head Parity
   let frameQASectionPass = true;
-  if (parity) {
-    if (parity.frameSamplingFailed === true) {
+  if (parityDiag) {
+    if (parityDiag.frameSamplingFailed === true) {
       frameQASectionPass = false;
-      failureReasons.push(`Frame sampling audit failed: ${parity.frameSamplingFailureReason || 'Less than 2 raw frame buffers extracted'} (Grade S disqualified)`);
-    } else if (parity.previewFinalTalkingHeadMatched === false) {
+      failureReasons.push(`Frame sampling audit failed: ${parityDiag.frameSamplingFailureReason || 'Less than 2 raw frame buffers extracted'}`);
+    } else if (parityDiag.previewFinalTalkingHeadMatched === false) {
       frameQASectionPass = false;
-      failureReasons.push(`Talking-head preview/final parity mismatch: ${parity.talkingHeadParityReason || 'Scale or eyeline parameters differ'} (Grade S disqualified)`);
-    } else if (parity.finalFrameAuditPassed === false) {
+      failureReasons.push(`Talking-head preview/final parity mismatch: ${parityDiag.talkingHeadParityReason || 'Scale or eyeline parameters differ'}`);
+    } else if (parityDiag.finalFrameAuditPassed === false) {
       frameQASectionPass = false;
-      failureReasons.push(`Final frame sampling audit failed: ${parity.finalVisualQAReason || 'Visual flaw detected in sampled frames'} (Grade S disqualified)`);
-    } else if (parity.visualChangeDetected === false || parity.visualChangeDetectedByPixelDiff === false || parity.staticFrameRisk === true) {
+      failureReasons.push(`Final frame sampling audit failed: ${parityDiag.finalVisualQAReason || 'Visual flaw detected in sampled frames'}`);
+    } else if (parityDiag.visualChangeDetected === false || parityDiag.visualChangeDetectedByPixelDiff === false || parityDiag.staticFrameRisk === true) {
       frameQASectionPass = false;
-      failureReasons.push('Static video stream detected (insufficient pixel delta across sampled frames) (Grade S disqualified)');
-    } else if (parity.overlayRiskDetected === true) {
+      failureReasons.push('Static video stream detected (insufficient pixel delta across sampled frames)');
+    } else if (parityDiag.overlayRiskDetected === true) {
       frameQASectionPass = false;
-      failureReasons.push(`Overlay risk detected in final render (${parity.hookCaptionCollision ? 'Hook-caption spatial collision. ' : ''}${parity.captionBoxTooHeavy ? 'Heavy subtitle box. ' : ''}) (Grade S disqualified)`);
+      failureReasons.push(`Overlay risk detected in final render (${parityDiag.hookCaptionCollision ? 'Hook-caption spatial collision. ' : ''}${parityDiag.captionBoxTooHeavy ? 'Heavy subtitle box. ' : ''})`);
     }
   }
 
-  // 13. SFX Timeline Parity & Cooldown Audit (Batch 5 Requirement)
+  // 13. SFX Timeline Parity Audit
   let sfxParityPass = true;
-  if (hasApprovedSfx && parity) {
-    if (parity.sfxTimelineMatched === false || parity.sfxDroppedByRenderer === true) {
+  if (hasApprovedSfx && parityDiag) {
+    if (parityDiag.sfxTimelineMatched === false || parityDiag.sfxDroppedByRenderer === true) {
       sfxParityPass = false;
-      failureReasons.push(`SFX timeline parity mismatch: ${parity.sfxDropReason || parity.previewFinalSfxMatchReason || 'Approved SFX dropped or timing mismatched in final render'}`);
+      failureReasons.push(`SFX timeline parity mismatch: ${parityDiag.sfxDropReason || parityDiag.previewFinalSfxMatchReason || 'Approved SFX dropped or timing mismatched in final render'}`);
     }
   }
 
-  // 14. Creative Editing Quality Gate (Batch 5 Requirement)
+  // 14. Creative Editing Quality Gate
   let creativeGatePass = true;
   if (project?.creative_quality_report) {
     if (project.creative_quality_report.status === 'FAIL' || (project.creative_quality_report.blockingIssueCount ?? 0) > 0) {
@@ -530,36 +700,77 @@ export function evaluateFinalExportReadiness(
       failureReasons.push(`Creative Quality Gate failed (${project.creative_quality_report.blockingIssueCount || 'blocking'} unresolved issue(s))`);
     }
   }
-  if (parity) {
-    if (parity.creativeGatePassed === false || (parity.creativeAuditScore !== undefined && parity.creativeAuditScore < 50)) {
+  if (parityDiag) {
+    if (parityDiag.creativeGatePassed === false || (parityDiag.creativeAuditScore !== undefined && parityDiag.creativeAuditScore < 50)) {
       creativeGatePass = false;
-      failureReasons.push(`Creative Editing Quality Gate failed (Score: ${parity.creativeAuditScore ?? 0}/100, Grade: ${parity.creativeGrade || 'N/A'})`);
+      failureReasons.push(`Creative Editing Quality Gate failed (Score: ${parityDiag.creativeAuditScore ?? 0}/100, Grade: ${parityDiag.creativeGrade || 'N/A'})`);
     }
   }
 
   // 15. Single Upper-Text Layer & Platform/Meta Ads Safe Zone Audit
   let upperTextSinglePass = true;
-  if (parity) {
-    if (parity.duplicateUpperText === false || parity.duplicateUpperTextStatus === 'FAIL') {
+  if (parityDiag) {
+    if (parityDiag.duplicateUpperText === false || parityDiag.duplicateUpperTextStatus === 'FAIL') {
       upperTextSinglePass = false;
-      failureReasons.push(`Duplicate upper text layer detected: ${parity.duplicateUpperTextReason || 'Multiple text layers in upper zone'}`);
+      failureReasons.push(`Duplicate upper text layer detected: ${parityDiag.duplicateUpperTextReason || 'Multiple text layers in upper zone'}`);
     }
-    if (parity.platformSafeZonePassed === false || parity.metaAdsSafeZonePassed === false || parity.metaAdsSafeZoneStatus === 'FAIL') {
+    if (parityDiag.platformSafeZonePassed === false || parityDiag.metaAdsSafeZonePassed === false || parityDiag.metaAdsSafeZoneStatus === 'FAIL') {
       upperTextSinglePass = false;
-      failureReasons.push(`Platform/Meta Ads safe zone audit failed: ${parity.metaAdsSafeZoneReason || 'Overlay placed outside platform safe zones'}`);
+      failureReasons.push(`Platform/Meta Ads safe zone audit failed: ${parityDiag.metaAdsSafeZoneReason || 'Overlay placed outside platform safe zones'}`);
     }
   }
 
-  // 16. Step 9.7 Render Certification & Multi-Renderer Parity
+  // 16. Project Contract Certification check (isolated from stale prior-attempt runtime errors)
   let renderCertPass = true;
-  if (project?.render_certification) {
+  const contractCert = project?.render_certification?.contractCertification;
+  if (contractCert) {
+    if (contractCert.status === 'NOT_CERTIFIED' || (contractCert.blockingIssueCount ?? 0) > 0) {
+      renderCertPass = false;
+      failureReasons.push(`Contract Certification failed (${contractCert.blockingIssueCount || 'blocking'} issue(s) detected)`);
+    }
+  } else if (project?.render_certification) {
     if (project.render_certification.status === 'NOT_CERTIFIED' || (project.render_certification.blockingIssueCount ?? 0) > 0) {
       renderCertPass = false;
       failureReasons.push(`Render Certification failed (${project.render_certification.blockingIssueCount || 'blocking'} issue(s) detected)`);
     }
   }
 
+  // 17. Include specific structured QA failures if present
+  qaFailureDetails.forEach((item) => {
+    if (item.failureReason && !failureReasons.includes(item.failureReason)) {
+      failureReasons.push(item.failureReason);
+    }
+  });
+
+  const uniqueFailureReasons = Array.from(new Set(failureReasons));
+
+  const encodingExecutionStatus: EncodingExecutionStatus =
+    parityDiag?.encodingStatus ||
+    (serverDiag?.encodingSucceeded === false || parityDiag?.encodingSucceeded === false
+      ? 'FAILED'
+      : 'SUCCESS');
+  const outputValidationStatus: OutputValidationStatus =
+    encodingExecutionStatus === 'FAILED'
+      ? 'FAIL'
+      : (parityDiag?.outputValidationStatus ||
+          (playbackQualityPass && sourceMatchedPass && audioMatchedPass ? 'PASS' : 'FAIL'));
+  const actualVisualParityStatus: ActualVisualParityStatus =
+    parityDiag?.actualVisualParityStatus ||
+    (parityDiag?.actualVisualVerificationStatus === 'FAIL'
+      ? 'FAIL'
+      : parityDiag
+      ? (parityPass && frameQASectionPass && hookPass && brollPass && upperTextSinglePass && talkingHeadPass ? 'PASS' : 'FAIL')
+      : 'NOT_VERIFIED');
+
+  const creativeApprovalOk =
+    serverDiag?.creativeApprovalPassed !== undefined
+      ? Boolean(serverDiag.creativeApprovalPassed)
+      : Boolean(auditResult.passed);
+
   const passed =
+    encodingExecutionStatus === 'SUCCESS' &&
+    outputValidationStatus === 'PASS' &&
+    creativeApprovalOk &&
     playbackQualityPass &&
     sourceMatchedPass &&
     audioMatchedPass &&
@@ -575,26 +786,34 @@ export function evaluateFinalExportReadiness(
     sfxParityPass &&
     creativeGatePass &&
     upperTextSinglePass &&
-    renderCertPass;
+    renderCertPass &&
+    uniqueFailureReasons.length === 0;
 
   let mainMessage = '';
   if (passed) {
-    mainMessage = 'Final Export Readiness PASSED (Semua audit editing, SFX parity & playback lolos 100%).';
-  } else if (hasRenderOutput || playbackQualityPass) {
-    if (failureReasons.length > 0) {
-      mainMessage = `Final Export Readiness GAGAL: ${failureReasons.join('; ')}`;
+    mainMessage = 'Final Export Readiness PASSED (Semua audit editing, SFX parity & output terverifikasi).';
+  } else if (hasRenderOutput || playbackQualityPass || encodingExecutionStatus === 'SUCCESS') {
+    if (uniqueFailureReasons.length > 0) {
+      mainMessage = `Final Export Approval BLOCKED: ${uniqueFailureReasons.join('; ')}`;
     } else {
-      mainMessage = 'Render selesai, tetapi belum lolos Final Export Readiness.';
+      mainMessage = 'Render selesai, tetapi Final Export Approval diblokir oleh Quality Gate.';
     }
   } else {
-    mainMessage = 'Belum ada hasil render.';
+    mainMessage = 'Render gagal sebelum menghasilkan output valid.';
   }
 
   return {
     passed,
     status: passed ? 'PASS' : 'FAILED',
+    preRenderReadinessStatus,
+    encodingExecutionStatus,
+    outputValidationStatus,
+    actualVisualParityStatus,
+    finalExportApprovalStatus: passed ? 'APPROVED' : 'BLOCKED',
+    renderAttemptId: activeAttemptId,
+    qaFailureDetails,
     mainMessage,
-    failureReasons,
+    failureReasons: uniqueFailureReasons,
     playbackQualityPass,
     sourceMatchedPass,
     audioMatchedPass,
@@ -674,23 +893,21 @@ export function buildRenderDiagnosticReport(
     context.auditResult || null,
     parity,
     context.project,
-    diag
-  );
-
-  const hasRenderOutput = !!(
-    serverDiag?.outputDuration ||
-    serverDiag?.outputFrameCount ||
-    serverDiag?.renderId ||
-    (diag as any)?.downloadUrl ||
-    (diag as any)?.renderedBlobUrl
+    diag,
+    {
+      hasSourceVideo: Boolean(context.videoFile || context.videoUrl),
+      renderAttemptId: diag?.renderAttemptId || parity?.renderAttemptId,
+    }
   );
 
   let errorMessage = 'None (All checks passed)';
-  if (!finalReadiness.passed) {
+  if (finalReadiness.status === 'NOT_VERIFIED') {
+    errorMessage = 'None (Pre-render: no render attempt executed yet)';
+  } else if (!finalReadiness.passed) {
     if (diag?.error && !diag.error.includes('Belum ada hasil render')) {
       errorMessage = diag.error;
     } else if (finalReadiness.failureReasons.length > 0) {
-      errorMessage = `Final Export Readiness GAGAL: ${finalReadiness.failureReasons.join('; ')}`;
+      errorMessage = `Final Export Approval BLOCKED: ${finalReadiness.failureReasons.join('; ')}`;
     } else {
       errorMessage = finalReadiness.mainMessage || 'Final Export Readiness check failed';
     }
@@ -700,13 +917,19 @@ export function buildRenderDiagnosticReport(
     '==================================================',
     'ALCO VIDEO STUDIO - RENDER DIAGNOSTIC REPORT',
     `Timestamp: ${now}`,
+    `Render Attempt ID: ${diag?.renderAttemptId || parity?.renderAttemptId || finalReadiness.renderAttemptId || 'PRE_RENDER'}`,
     '==================================================',
     '',
     '1. FAILURE SUMMARY:',
-    `- Failed Stage: ${finalReadiness.passed ? 'none' : (diag?.failedStage || 'final_export_readiness_audit')}`,
+    `- Pre-Render Readiness: ${finalReadiness.preRenderReadinessStatus}`,
+    `- Encoding Execution: ${finalReadiness.encodingExecutionStatus}`,
+    `- Output Validation: ${finalReadiness.outputValidationStatus}`,
+    `- Actual Visual Parity: ${finalReadiness.actualVisualParityStatus}`,
+    `- Final Export Approval: ${finalReadiness.finalExportApprovalStatus}`,
+    `- Failed Stage: ${finalReadiness.passed || finalReadiness.status === 'NOT_VERIFIED' ? 'none' : (diag?.failedStage || 'final_export_readiness_audit')}`,
     `- Error Message: ${errorMessage}`,
-    `- Technical Detail: ${finalReadiness.passed ? 'All validation and parity checks passed.' : (diag?.technicalDetail || (finalReadiness.failureReasons.length > 0 ? finalReadiness.failureReasons.join('; ') : 'Validation and parity checks failed.'))}`,
-    `- Recommended Fix: ${finalReadiness.passed ? 'Ready for production export.' : (diag?.recommendedFix || (finalReadiness.failureReasons.length > 0 ? `Perbaiki: ${finalReadiness.failureReasons[0]}` : 'Ready for production export.'))}`,
+    `- Technical Detail: ${finalReadiness.passed ? 'All validation and parity checks passed.' : finalReadiness.status === 'NOT_VERIFIED' ? 'Pre-render contract checked; awaiting render execution.' : (diag?.technicalDetail || (finalReadiness.failureReasons.length > 0 ? finalReadiness.failureReasons.join('; ') : 'Validation and parity checks failed.'))}`,
+    `- Recommended Fix: ${finalReadiness.passed ? 'Ready for production export.' : finalReadiness.status === 'NOT_VERIFIED' ? 'Klik Mulai Render untuk mengeksekusi encoding dan verifikasi output.' : (diag?.recommendedFix || (finalReadiness.failureReasons.length > 0 ? `Perbaiki: ${finalReadiness.failureReasons[0]}` : 'Periksa QA Failure Details.'))}`,
     '',
     '2. CLIENT & ENVIRONMENT CONTEXT:',
     `- User-Agent: ${typeof navigator !== 'undefined' ? navigator.userAgent : 'N/A'}`,
@@ -820,18 +1043,28 @@ export function buildRenderDiagnosticReport(
     `- Scene Visual Decision: ${parity?.sceneVisualDecision || context.project.scenes.map((s, idx) => `Scene ${idx + 1}: ${s.visualDecision || 'KEEP_AROLL'}`).join(', ')}`,
     `- B-roll Format Per Scene: ${parity?.brollFormatPerScene || context.project.scenes.map((s, idx) => `Scene ${idx + 1}: ${s.brollFormat || 'none'}`).join(', ')}`,
     `- External Asset Used: ${parity?.externalAssetUsed || ((context.project.user_proof_assets && context.project.user_proof_assets.length > 0) ? 'yes' : 'no')}`,
-    `- Internal Visual Layer Used: ${parity?.internalVisualLayerUsed || (context.project.scenes.some(s => s.brollFormat === 'motion_graphic') ? 'motion_graphic' : context.project.scenes.some(s => s.brollFormat === 'typography') ? 'typography' : 'none')}`,
-    `- Preview Internal Layer Count: ${parity?.previewInternalLayerCount !== undefined ? parity.previewInternalLayerCount : context.project.scenes.filter(s => s.brollFormat === 'typography' || s.brollFormat === 'motion_graphic' || s.brollFormat === 'data_card').length}`,
+    `- Internal Visual Layer Used: ${parity?.internalVisualLayerUsed || (context.project.scenes.some(s => s.finalRenderContract ? (s.finalRenderContract.internalVisualLayer?.render && s.finalRenderContract.internalVisualLayer?.spatialPlacement !== 'suppressed' && s.finalRenderContract.internalVisualLayer?.layerType === 'motion_graphic') : s.brollFormat === 'motion_graphic') ? 'motion_graphic' : context.project.scenes.some(s => s.finalRenderContract ? (s.finalRenderContract.internalVisualLayer?.render && s.finalRenderContract.internalVisualLayer?.spatialPlacement !== 'suppressed' && s.finalRenderContract.internalVisualLayer?.layerType === 'typography') : s.brollFormat === 'typography') ? 'typography' : 'none')}`,
+    `- Preview Internal Layer Count: ${parity?.previewInternalLayerCount !== undefined ? parity.previewInternalLayerCount : context.project.scenes.filter(s => s.finalRenderContract ? (Boolean(s.finalRenderContract.internalVisualLayer?.render && s.finalRenderContract.internalVisualLayer?.spatialPlacement !== 'suppressed') || Boolean(s.finalRenderContract.visualTreatment?.render && s.finalRenderContract.visualTreatment?.spatialPlacement !== 'suppressed')) : (s.brollFormat === 'typography' || s.brollFormat === 'motion_graphic' || s.brollFormat === 'data_card')).length}`,
     `- Final Internal Layer Count: ${parity?.finalInternalLayerCount !== undefined ? parity.finalInternalLayerCount : 'NOT_VERIFIED'}`,
+    `- Internal Layer Status: ${parity?.internalLayerStatus || 'NOT_VERIFIED'}`,
     `- Typography Rendered In Final: ${parity?.typographyRenderedInFinal ? parity.typographyRenderedInFinal.toUpperCase() : 'NOT_VERIFIED'}`,
     `- Motion Graphic Rendered In Final: ${parity?.motionGraphicRenderedInFinal ? parity.motionGraphicRenderedInFinal.toUpperCase() : 'NOT_VERIFIED'}`,
     `- Data Card Rendered In Final: ${parity?.dataCardRenderedInFinal ? parity.dataCardRenderedInFinal.toUpperCase() : 'NOT_VERIFIED'}`,
+    `- Visual Treatment (Required / Rendered): ${parity?.visualTreatmentRequiredCount ?? 'N/A'} / ${parity?.visualTreatmentRenderedCount ?? 'NOT_VERIFIED'}`,
     `- Data Card Sanitization Mode: ${parity?.dataCardSanitizationMode || 'NOT_VERIFIED'}`,
     `- Data Card Preserved Count: ${parity?.dataCardPreservedCount !== undefined ? parity.dataCardPreservedCount : 'NOT_VERIFIED'}`,
     `- Data Card Downgraded Count: ${parity?.dataCardDowngradedCount !== undefined ? parity.dataCardDowngradedCount : 'NOT_VERIFIED'}`,
     `- Data Card Downgrade Reasons: ${parity?.dataCardDowngradeReasons && parity.dataCardDowngradeReasons.length > 0 ? parity.dataCardDowngradeReasons.join('; ') : (parity ? 'None' : 'NOT_VERIFIED')}`,
-    `- Required Data Card Count: ${parity?.requiredDataCardCount !== undefined ? parity.requiredDataCardCount : context.project.scenes.filter(s => s.brollFormat === 'data_card').length}`,
+    `- Required Data Card Count: ${parity?.requiredDataCardCount !== undefined ? parity.requiredDataCardCount : context.project.scenes.filter(s => s.finalRenderContract ? (s.finalRenderContract.internalVisualLayer?.render && s.finalRenderContract.internalVisualLayer?.spatialPlacement !== 'suppressed' && s.finalRenderContract.internalVisualLayer?.layerType === 'data_card') : s.brollFormat === 'data_card').length}`,
     `- Rendered Data Card Count: ${parity?.renderedDataCardCount !== undefined ? parity.renderedDataCardCount : 'NOT_VERIFIED'}`,
+    `- Hook Visibility Status: ${parity?.hookVisibilityStatus || 'NOT_VERIFIED'}`,
+    `- Hook Size Status: ${parity?.hookSizeStatus || 'NOT_VERIFIED'}`,
+    `- Hook Scale Parity Status: ${parity?.hookScaleParityStatus || 'NOT_VERIFIED'}`,
+    `- Hook Spacing Status: ${parity?.hookSpacingStatus || 'NOT_VERIFIED'}`,
+    `- Caption ASS Rendered: ${parity?.captionAssRendered !== undefined ? (parity.captionAssRendered ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Caption Actual Visual (Pixel Check): ${parity?.captionActualVisualStatus || 'NOT_VERIFIED'}`,
+    `- Contract Decision Verified: ${parity?.contractDecisionVerified !== undefined ? (parity.contractDecisionVerified ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Renderer Execution Verified: ${parity?.rendererExecutionVerified !== undefined ? (parity.rendererExecutionVerified ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
     `- Shared Mapping Version: ${parity?.sharedMappingVersion || 'N/A'}`,
     `- Preview-Final SFX Config Matched: ${parity?.previewFinalSfxConfigMatched !== undefined ? (parity.previewFinalSfxConfigMatched ? 'MATCHED' : 'MISMATCHED') : 'NOT_VERIFIED'}`,
     `- Preview-Final SFX Matched: ${parity?.previewFinalSfxMatched !== undefined ? (parity.previewFinalSfxMatched ? 'MATCHED' : 'MISMATCHED') : 'NOT_VERIFIED'}`,
@@ -1006,17 +1239,28 @@ export function buildRenderDiagnosticReport(
       : [context.project.render_certification ? '- Certification Issues Detail: None' : '- Certification Issues Detail: NOT_VERIFIED']),
     '',
     '6. FINAL EXPORT READINESS AUDIT:',
-    `- Final Export Readiness Status: ${finalReadiness.passed ? 'PASS (Certified Ready for Final Export)' : 'FAILED (Unqualified for Final Export)'}`,
+    `- Pre-Render Readiness Status: ${finalReadiness.preRenderReadinessStatus}`,
+    `- Encoding Execution Status: ${finalReadiness.encodingExecutionStatus}`,
+    `- Output Validation Status: ${finalReadiness.outputValidationStatus}`,
+    `- Actual Visual Parity Status: ${finalReadiness.actualVisualParityStatus}`,
+    `- Final Export Approval Status: ${finalReadiness.finalExportApprovalStatus}`,
+    `- Final Export Readiness Status: ${finalReadiness.passed ? 'PASS (Certified Ready for Final Export)' : finalReadiness.status === 'NOT_VERIFIED' ? 'NOT_VERIFIED (Pre-render: awaiting render output)' : 'FAILED (Blocked for Final Export)'}`,
     `- Final Readiness Passed: ${finalReadiness.passed ? 'YES' : 'NO'}`,
     `- Stream URL Present: ${Boolean(context.videoStreamUrl || (diag as any)?.streamUrl || serverDiag?.streamUrl) ? 'YES' : 'NO'}`,
     `- Download URL Present: ${Boolean(context.videoDownloadUrl || (diag as any)?.downloadUrl || serverDiag?.downloadUrl) ? 'YES' : 'NO'}`,
     `- Rendered Preview URL Present: ${Boolean(context.renderedBlobUrl || (diag as any)?.renderedBlobUrl || serverDiag?.streamUrl) ? 'YES' : 'NO'}`,
     `- Download Button Enabled: ${finalReadiness.passed && Boolean(context.videoDownloadUrl || context.renderedBlobUrl || (diag as any)?.downloadUrl || (diag as any)?.renderedBlobUrl) ? 'YES' : 'NO'}`,
     `- Primary Readiness Message: ${finalReadiness.mainMessage}`,
+    `- QA Failure Details:`,
+    ...(finalReadiness.qaFailureDetails && finalReadiness.qaFailureDetails.length > 0
+      ? finalReadiness.qaFailureDetails.map(
+          (q) => `  * [Scene ${q.sceneId ?? 'ALL'}] [${q.layer}] Expected: ${q.expectedCondition} | Actual: ${q.actualCondition} | Reason: ${q.failureReason}`
+        )
+      : ['  * None']),
     `- Failure Reasons:`,
     ...(finalReadiness.failureReasons.length > 0
       ? finalReadiness.failureReasons.map((r) => `  * ${r}`)
-      : ['  * None (All final audit checks passed)']),
+      : [finalReadiness.status === 'NOT_VERIFIED' ? '  * None (No render attempt executed yet)' : '  * None (All final audit checks passed)']),
     '==================================================',
   ].join('\n');
 }
@@ -1063,8 +1307,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [downloadSuccess, setDownloadSuccess] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  // Diagnostic Report State (Batches 1-5)
+  // Diagnostic & Attempt Snapshot Isolation State (Batches 1-5 / R0.1)
   const [diagnosticInfo, setDiagnosticInfo] = useState<RenderDiagnosticInfo | null>(null);
+  const [renderAttemptId, setRenderAttemptId] = useState<string | null>(null);
+  const [attemptProjectSnapshot, setAttemptProjectSnapshot] = useState<AlcoEditingProject | null>(null);
   const [copiedDiagnostic, setCopiedDiagnostic] = useState(false);
   const [showDiagnosticDetails, setShowDiagnosticDetails] = useState(false);
 
@@ -1094,6 +1340,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const isCancelledRef = useRef<boolean>(false);
   const prevProjectRef = useRef<AlcoEditingProject | null>(null);
   const currentProjectRef = useRef<AlcoEditingProject>(currentProject);
+  const attemptProjectRef = useRef<AlcoEditingProject | null>(null);
+  const renderAttemptIdRef = useRef<string | null>(null);
   currentProjectRef.current = currentProject;
 
   const buildFailedOutputAudit = useCallback((reason: string): OutputQualityAuditResult => ({
@@ -1118,18 +1366,53 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     },
   }), []);
 
+  const createFreshAttempt = useCallback((projOverride?: AlcoEditingProject) => {
+    const newAttemptId = `render_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const base = projOverride || currentProjectRef.current;
+    const cleanBase: AlcoEditingProject = {
+      ...base,
+      output_audit: undefined,
+    };
+    const cleanCert = runRenderCertification(cleanBase, {
+      mp4RuntimeVerification: 'NOT_VERIFIED',
+    });
+    const attemptProject: AlcoEditingProject = {
+      ...cleanBase,
+      render_certification: cleanCert,
+    };
+    renderAttemptIdRef.current = newAttemptId;
+    attemptProjectRef.current = attemptProject;
+    setRenderAttemptId(newAttemptId);
+    setAttemptProjectSnapshot(attemptProject);
+    setDiagnosticInfo(null);
+    setAuditResult(null);
+    setRenderedBlobUrl(null);
+    setVideoStreamUrl(null);
+    setVideoDownloadUrl(null);
+    setExportedFormat(null);
+    setIsValidatedSuccess(null);
+    setIsDownloading(false);
+    setDownloadSuccess(false);
+    setDownloadError(null);
+    setRenderError(null);
+    setAudioMuxPending(false);
+    return { attemptId: newAttemptId, attemptProject };
+  }, []);
+
   const syncRenderCertificationAfterAttempt = useCallback((
     mp4Verification: Mp4RuntimeVerification,
     auditForCert?: OutputQualityAuditResult | null,
-    baseProject?: AlcoEditingProject
+    baseProject?: AlcoEditingProject,
+    runtimeResult?: RenderCertificationRuntimeOptions
   ) => {
-    const sourceProj = baseProject || currentProjectRef.current;
+    const sourceProj = baseProject || attemptProjectRef.current || currentProjectRef.current;
     const nextProj: AlcoEditingProject = {
       ...sourceProj,
       ...(auditForCert !== undefined ? { output_audit: auditForCert || undefined } : {}),
     };
     const updatedCert = runRenderCertification(nextProj, {
       mp4RuntimeVerification: mp4Verification,
+      runtimeResult,
     });
     const certifiedProject: AlcoEditingProject = {
       ...nextProj,
@@ -1277,6 +1560,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       healthData?.ffprobePlaceholder === true;
 
     let verificationStatus: Mp4RuntimeVerification = 'NOT_VERIFIED';
+    let backendAvailable = false;
 
     if (isPlaceholder) {
       verificationStatus = 'PLACEHOLDER';
@@ -1286,9 +1570,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       setBackendStatusReason(placeholderReason);
       setBackendHealthDetails(healthData);
     } else if (healthSuccess && pingSuccess) {
-      verificationStatus = 'VERIFIED';
+      // Backend health ping confirms endpoint/FFmpeg availability ONLY;
+      // actual MP4 runtime certification requires a real render + output validation pass.
+      backendAvailable = true;
+      verificationStatus = 'NOT_VERIFIED';
       setBackendMode('available');
-      setBackendStatusReason('Backend Express & FFmpeg aktif. Kedua endpoint (/api/render-health dan /api/render-mp4/ping) merespon dengan JSON valid.');
+      setBackendStatusReason('Backend Express & FFmpeg aktif. Endpoint siap menjalankan render MP4 untuk verifikasi output.');
       setBackendHealthDetails(healthData);
     } else if (healthData && healthData.success === true && (healthData.ffmpegAvailable === false || healthData.ffprobeAvailable === false)) {
       verificationStatus = 'UNAVAILABLE';
@@ -1303,7 +1590,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       setBackendHealthDetails({ error: DEFAULT_MISSING_MSG });
     }
 
-    // Re-certify current project with true MP4 runtime verification status
+    // Sync project certification without promoting health ping alone to runtime VERIFIED
     setCurrentProject((prev) => {
       const updatedCert = runRenderCertification(prev, {
         mp4RuntimeVerification: verificationStatus,
@@ -1314,7 +1601,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       };
     });
 
-    if (verificationStatus === 'VERIFIED') {
+    if (backendAvailable) {
       return {
         mode: 'available',
         ffmpegAvailable: true,
@@ -1355,6 +1642,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       setHealthEndpointDiag(null);
       setPingEndpointDiag(null);
       setDiagnosticInfo(null);
+      setRenderAttemptId(null);
+      setAttemptProjectSnapshot(null);
+      attemptProjectRef.current = null;
+      renderAttemptIdRef.current = null;
       setRenderError(null);
       const diag = ffmpegWasmExportService.getDiagnostics();
       setEnvDiag(diag);
@@ -1373,6 +1664,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       setRenderedBlobUrl(null);
       setVideoStreamUrl(null);
       setVideoDownloadUrl(null);
+      setRenderAttemptId(null);
+      setAttemptProjectSnapshot(null);
+      attemptProjectRef.current = null;
+      renderAttemptIdRef.current = null;
       setDownloadSuccess(false);
       setDownloadError(null);
     }
@@ -1733,13 +2028,9 @@ echo "Render Selesai: output_alco_24fps.mp4"
       setRenderStatusText("Render dibatalkan: Ada item FAIL pada checklist.");
       return;
     }
+    const { attemptId, attemptProject } = createFreshAttempt();
     setIsRendering(true);
     setRenderProgress(0);
-    setRenderError(null);
-    setRenderedBlobUrl(null);
-    setAuditResult(null);
-    setIsValidatedSuccess(null);
-    setAudioMuxPending(false);
 
     const isSafe = tier === 'safe_20fps';
     const targetFps = isSafe ? 20 : 24;
@@ -2113,18 +2404,54 @@ echo "Render Selesai: output_alco_24fps.mp4"
       }
 
       setRenderProgress(100);
+      if (!passed) {
+        setVideoDownloadUrl(null);
+      }
+      setDiagnosticInfo({
+        ...(passed ? {} : {
+          failedStage: !isAudioOk ? 'server_audio_validate' : 'server_probe_output',
+          error: failureReasons[0] || 'Validasi kualitas output gagal.',
+        }),
+        renderAttemptId: attemptId,
+      });
       syncRenderCertificationAfterAttempt(
-        backendMode === 'available' ? 'VERIFIED' : backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
-        audit
+        backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+        audit,
+        attemptProject,
+        {
+          encodingSucceeded: true,
+          outputFileValid: true,
+          outputValidationPassed: passed,
+          mandatoryQualityPassed: passed,
+          finalApprovalGranted: passed,
+          actualVisualParityStatus: passed ? 'NOT_VERIFIED' : 'FAIL',
+          verifiedAt: new Date().toISOString(),
+          failureReason: passed ? undefined : failureReasons[0],
+        }
       );
     } catch (err: any) {
       const errMsg = err?.message || 'Render WebM gagal.';
       setRenderError(errMsg);
       setRenderStatusText('Render WebM gagal.');
       setIsValidatedSuccess(false);
+      setDiagnosticInfo({
+        failedStage: 'client_send_upload',
+        error: errMsg,
+        renderAttemptId: attemptId,
+      });
       syncRenderCertificationAfterAttempt(
-        backendMode === 'available' ? 'VERIFIED' : backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
-        buildFailedOutputAudit(errMsg)
+        backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+        buildFailedOutputAudit(errMsg),
+        attemptProject,
+        {
+          encodingSucceeded: false,
+          outputFileValid: false,
+          outputValidationPassed: false,
+          mandatoryQualityPassed: false,
+          finalApprovalGranted: false,
+          actualVisualParityStatus: 'NOT_VERIFIED',
+          failureReason: errMsg,
+        }
       );
     } finally {
       if (audioCtx && audioCtx.state !== 'closed') {
@@ -2145,14 +2472,10 @@ echo "Render Selesai: output_alco_24fps.mp4"
       setRenderStatusText("Render dibatalkan: Ada item FAIL pada checklist.");
       return;
     }
+    const { attemptId, attemptProject } = createFreshAttempt();
     setIsRendering(true);
     setRenderProgress(0);
-    setRenderError(null);
-    setRenderedBlobUrl(null);
-    setAuditResult(null);
-    setIsValidatedSuccess(null);
     setRenderStatusText('Memulai inisialisasi render FFmpeg...');
-    setAudioMuxPending(false);
 
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
@@ -2316,11 +2639,26 @@ echo "Render Selesai: output_alco_24fps.mp4"
           error: err,
           technicalDetail: `FPS: ${pr.effectiveEncodedFps.toFixed(1)}, Duration: ${pr.duration.toFixed(1)}s, Frames: ${pr.encodedFrameCount}, AudioMuxed: ${result.audioMuxed}`,
           recommendedFix: 'Gunakan mode Server MP4 Render jika browser mengalami batasan memori atau dropped frame.',
+          renderAttemptId: attemptId,
         });
+        setVideoDownloadUrl(null);
+      } else {
+        setDiagnosticInfo({ renderAttemptId: attemptId });
       }
       syncRenderCertificationAfterAttempt(
-        backendMode === 'available' ? 'VERIFIED' : backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
-        audit
+        backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+        audit,
+        attemptProject,
+        {
+          encodingSucceeded: true,
+          outputFileValid: true,
+          outputValidationPassed: passed,
+          mandatoryQualityPassed: passed,
+          finalApprovalGranted: passed,
+          actualVisualParityStatus: passed ? 'NOT_VERIFIED' : 'FAIL',
+          verifiedAt: new Date().toISOString(),
+          failureReason: passed ? undefined : failureReasons[0],
+        }
       );
     } catch (e: any) {
       const errMsg = e.message || 'Inisialisasi WebM render terhenti. Gunakan Safe WebM 20 FPS atau Server MP4 Render.';
@@ -2332,10 +2670,21 @@ echo "Render Selesai: output_alco_24fps.mp4"
         error: errMsg,
         technicalDetail: `Exception in WebM encoder: ${e?.stack || e}`,
         recommendedFix: 'Coba mode Safe 20 FPS (540p) atau Server MP4 Render.',
+        renderAttemptId: attemptId,
       });
       syncRenderCertificationAfterAttempt(
-        backendMode === 'available' ? 'VERIFIED' : backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
-        buildFailedOutputAudit(errMsg)
+        backendMode === 'ffmpeg_missing' ? 'UNAVAILABLE' : 'NOT_VERIFIED',
+        buildFailedOutputAudit(errMsg),
+        attemptProject,
+        {
+          encodingSucceeded: false,
+          outputFileValid: false,
+          outputValidationPassed: false,
+          mandatoryQualityPassed: false,
+          finalApprovalGranted: false,
+          actualVisualParityStatus: 'NOT_VERIFIED',
+          failureReason: errMsg,
+        }
       );
     } finally {
       setIsRendering(false);
@@ -2352,22 +2701,16 @@ echo "Render Selesai: output_alco_24fps.mp4"
       setRenderStatusText("Render dibatalkan: Ada item FAIL pada checklist.");
       return;
     }
+    const { attemptId, attemptProject } = createFreshAttempt();
     setIsRendering(true);
     setRenderProgress(10);
-    setRenderError(null);
-    setRenderedBlobUrl(null);
-    setVideoStreamUrl(null);
-    setVideoDownloadUrl(null);
-    setIsDownloading(false);
-    setDownloadSuccess(false);
-    setDownloadError(null);
-    setAuditResult(null);
-    setIsValidatedSuccess(null);
-    setAudioMuxPending(false);
-    setDiagnosticInfo(null);
 
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
+
+    // Track diagnostics strictly within this attempt scope (NEVER read/spread prior attempts)
+    let attemptErrorDiag: RenderDiagnosticInfo | null = null;
+    let projectToRender: AlcoEditingProject = attemptProject;
 
     try {
       // Batch 1 & 2: Pre-flight Backend Health Check (/api/render-health)
@@ -2388,13 +2731,24 @@ echo "Render Selesai: output_alco_24fps.mp4"
           recommendedFix: isFfmpegMissing
             ? 'Pastikan ffmpeg terinstall di environment server, atau beralih ke Safe 20 FPS (WebM).'
             : 'Jalankan server backend Express (npm run dev) atau tentukan VITE_RENDER_API_BASE_URL jika server di-host terpisah.',
+          renderAttemptId: attemptId,
         };
         setDiagnosticInfo(diag);
         setRenderError(diag.error);
         setRenderStatusText('Render server tidak dapat dimulai.');
         syncRenderCertificationAfterAttempt(
           isFfmpegMissing ? 'UNAVAILABLE' : 'NOT_VERIFIED',
-          buildFailedOutputAudit(diag.error)
+          buildFailedOutputAudit(diag.error),
+          projectToRender,
+          {
+            encodingSucceeded: false,
+            outputFileValid: false,
+            outputValidationPassed: false,
+            mandatoryQualityPassed: false,
+            finalApprovalGranted: false,
+            actualVisualParityStatus: 'NOT_VERIFIED',
+            failureReason: diag.error,
+          }
         );
         setIsRendering(false);
         return;
@@ -2429,12 +2783,21 @@ echo "Render Selesai: output_alco_24fps.mp4"
             httpContentType: pingContentType,
             responsePreview: pingText.slice(0, 200),
             responseJsonValid: false,
+            renderAttemptId: attemptId,
           };
           setBackendMode('missing');
           setDiagnosticInfo(diag);
           setRenderError(diag.error);
           setRenderStatusText('Render dibatalkan: Endpoint backend tidak aktif.');
-          syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error));
+          syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error), projectToRender, {
+            encodingSucceeded: false,
+            outputFileValid: false,
+            outputValidationPassed: false,
+            mandatoryQualityPassed: false,
+            finalApprovalGranted: false,
+            actualVisualParityStatus: 'NOT_VERIFIED',
+            failureReason: diag.error,
+          });
           setIsRendering(false);
           return;
         }
@@ -2456,12 +2819,21 @@ echo "Render Selesai: output_alco_24fps.mp4"
             httpStatus: pingRes.status,
             httpContentType: pingContentType,
             responseJsonValid: !!pingData,
+            renderAttemptId: attemptId,
           };
           setBackendMode('missing');
           setDiagnosticInfo(diag);
           setRenderError(diag.error);
           setRenderStatusText('Render dibatalkan: Endpoint backend tidak aktif.');
-          syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error));
+          syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error), projectToRender, {
+            encodingSucceeded: false,
+            outputFileValid: false,
+            outputValidationPassed: false,
+            mandatoryQualityPassed: false,
+            finalApprovalGranted: false,
+            actualVisualParityStatus: 'NOT_VERIFIED',
+            failureReason: diag.error,
+          });
           setIsRendering(false);
           return;
         }
@@ -2477,12 +2849,21 @@ echo "Render Selesai: output_alco_24fps.mp4"
             'Backend Render MP4 belum aktif. Aplikasi saat ini berjalan sebagai frontend/static preview, sehingga /api/render-mp4 diarahkan ke HTML fallback.',
           technicalDetail: `Koneksi gagal ke ${pingUrl}: ${pingErr?.message || pingErr}`,
           recommendedFix: 'Periksa koneksi jaringan atau jalankan backend Express di port 3000.',
+          renderAttemptId: attemptId,
         };
         setBackendMode('missing');
         setDiagnosticInfo(diag);
         setRenderError(diag.error);
         setRenderStatusText('Render server tidak dapat dimulai.');
-        syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error));
+        syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error), projectToRender, {
+          encodingSucceeded: false,
+          outputFileValid: false,
+          outputValidationPassed: false,
+          mandatoryQualityPassed: false,
+          finalApprovalGranted: false,
+          actualVisualParityStatus: 'NOT_VERIFIED',
+          failureReason: diag.error,
+        });
         setIsRendering(false);
         return;
       }
@@ -2490,10 +2871,10 @@ echo "Render Selesai: output_alco_24fps.mp4"
       setRenderStatusText('Mempersiapkan video sumber...');
       setRenderProgress(25);
 
-      const sourceDur = detectedSourceDuration || currentProject.total_duration || 24;
-      let projectToRender: AlcoEditingProject = {
-        ...currentProject,
-        scenes: currentProject.scenes.map((scene, idx) => attachFinalSceneRenderContract(scene, idx)),
+      const sourceDur = detectedSourceDuration || attemptProject.total_duration || 24;
+      projectToRender = {
+        ...attemptProject,
+        scenes: attemptProject.scenes.map((scene, idx) => attachFinalSceneRenderContract(scene, idx)),
       };
       projectToRender.finalRenderContracts = projectToRender.scenes
         .map((scene) => scene.finalRenderContract)
@@ -2512,6 +2893,9 @@ echo "Render Selesai: output_alco_24fps.mp4"
           total_duration: reconciliation.finalTargetDuration,
         };
       }
+      // Lock snapshot of the exact project & contracts dispatched for this attempt
+      attemptProjectRef.current = projectToRender;
+      setAttemptProjectSnapshot(projectToRender);
 
       const formData = new FormData();
       formData.append('project', JSON.stringify(projectToRender));
@@ -2519,6 +2903,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
       formData.append('targetFps', '24');
       formData.append('width', '720');
       formData.append('height', '1280');
+      formData.append('renderAttemptId', attemptId);
 
       let sourceAttached = false;
 
@@ -2564,7 +2949,6 @@ echo "Render Selesai: output_alco_24fps.mp4"
           }
         } else {
           // 4. Remote HTTP/HTTPS URL or relative path
-          // Attempt client-side fetch first to leverage browser cache
           try {
             setRenderStatusText('Mempersiapkan file video sumber...');
             const resp = await fetch(videoUrl);
@@ -2592,9 +2976,9 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       // Attach all supporting user assets (images / screenshots / recordings)
       const assetMapping: Record<string, string> = {};
-      if (Array.isArray(currentProject.user_proof_assets) && currentProject.user_proof_assets.length > 0) {
+      if (Array.isArray(projectToRender.user_proof_assets) && projectToRender.user_proof_assets.length > 0) {
         setRenderStatusText('Mempersiapkan aset pendukung (gambar/screenshot)...');
-        for (const asset of currentProject.user_proof_assets) {
+        for (const asset of projectToRender.user_proof_assets) {
           try {
             if (asset.file && asset.file instanceof File) {
               const safeName = asset.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -2633,14 +3017,15 @@ echo "Render Selesai: output_alco_24fps.mp4"
         });
       } catch (fetchErr: any) {
         if (abortController.signal.aborted) throw fetchErr;
-        const diag: RenderDiagnosticInfo = {
+        attemptErrorDiag = {
           failedStage: 'client_send_upload',
           error: 'Gagal mengirim request upload ke server backend.',
           technicalDetail: `Fetch error ke ${renderMp4Url}: ${fetchErr?.message || fetchErr}`,
           recommendedFix: 'Periksa koneksi jaringan dan pastikan server backend berjalan pada port 3000.',
+          renderAttemptId: attemptId,
         };
-        setDiagnosticInfo(diag);
-        throw new Error(diag.error);
+        setDiagnosticInfo(attemptErrorDiag);
+        throw new Error(attemptErrorDiag.error);
       }
 
       setRenderProgress(85);
@@ -2657,7 +3042,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           resText.includes('<!doctype') ||
           resText.includes('<body') ||
           contentType.includes('text/html');
-        const diag: RenderDiagnosticInfo = {
+        attemptErrorDiag = {
           failedStage: 'server_response_parse',
           error: isHtml
             ? 'Backend Render MP4 belum aktif. Aplikasi saat ini berjalan sebagai frontend/static preview, sehingga /api/render-mp4 diarahkan ke HTML fallback.'
@@ -2670,13 +3055,15 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpContentType: contentType,
           responsePreview: resText.slice(0, 300),
           responseJsonValid: false,
+          renderAttemptId: attemptId,
         };
-        setDiagnosticInfo(diag);
-        throw new Error(`${diag.error} [HTTP ${res.status}]`);
+        setDiagnosticInfo(attemptErrorDiag);
+        throw new Error(`${attemptErrorDiag.error} [HTTP ${res.status}]`);
       }
 
-      if (!res.ok) {
-        const diag: RenderDiagnosticInfo = {
+      // If server returned error without structured diagnostics/probe metrics, treat as attempt transport/encode error
+      if ((!res.ok && !data?.diagnostics) || (!data?.success && !data?.diagnostics)) {
+        attemptErrorDiag = {
           failedStage: data?.failedStage || (res.status >= 500 ? 'server_ffmpeg_encode' : 'server_receive_upload'),
           error: data?.error || `Server HTTP ${res.status}: Gagal merender MP4.`,
           technicalDetail: data?.technicalDetail || `HTTP ${res.status} returned from /api/render-mp4`,
@@ -2684,44 +3071,45 @@ echo "Render Selesai: output_alco_24fps.mp4"
           httpStatus: res.status,
           httpContentType: contentType,
           responseJsonValid: true,
+          renderAttemptId: attemptId,
           diagnostics: data?.diagnostics,
           renderParity: data?.renderParity || data?.diagnostics?.renderParity,
         };
-        setDiagnosticInfo(diag);
-        throw new Error(diag.error);
+        setDiagnosticInfo(attemptErrorDiag);
+        throw new Error(attemptErrorDiag.error);
       }
 
       setRenderProgress(95);
 
-      if (!data.success || !data.diagnostics) {
-        const diag: RenderDiagnosticInfo = {
-          failedStage: data?.failedStage || 'server_probe_output',
-          error: data?.error || 'Server render tidak menghasilkan video valid.',
-          technicalDetail: data?.technicalDetail || 'Data success false or diagnostics missing in JSON response.',
-          recommendedFix: data?.recommendedFix || 'Periksa integritas file video sumber.',
-          httpStatus: res.status,
-          httpContentType: contentType,
-          responseJsonValid: true,
-          diagnostics: data?.diagnostics,
-          renderParity: data?.renderParity || data?.diagnostics?.renderParity,
-        };
-        setDiagnosticInfo(diag);
-        throw new Error(diag.error);
-      }
+      const diag = { ...data.diagnostics, renderAttemptId: attemptId };
+      const rawParityPayload: RenderParityDiagnostics | undefined = data.renderParity || diag.renderParity;
+      const parityPayload: RenderParityDiagnostics | undefined = rawParityPayload
+        ? { ...rawParityPayload, renderAttemptId: attemptId }
+        : undefined;
 
-      const diag = data.diagnostics;
       const isTimelineSynced = !diag.sourceHasAudio || diag.audioVideoTimelineMatched !== false;
       const isAudioValid = (!diag.sourceHasAudio || diag.sourceAudioIsSilent || (diag.outputHasAudio === true && diag.outputAudioIsSilent !== true)) && isTimelineSynced;
       const isVisualValid = !diag.usedSyntheticFallback && !diag.isSyntheticLooking && (diag.visualVarianceScore === undefined || diag.visualVarianceScore >= 25);
       const isFallbackFree = !diag.usedSyntheticFallback;
       const targetAuditDuration = renderDurationMode === 'full_duration'
         ? (diag.sourceDuration || detectedSourceDuration || 24)
-        : (diag.originalPlannedDuration || currentProject.total_duration || 15);
+        : (diag.originalPlannedDuration || projectToRender.total_duration || 15);
       const isDurationValid = diag.outputDuration >= targetAuditDuration * 0.95;
       const isFpsValid = Math.abs(diag.fps - 24) <= 1;
       const isSizeValid = (diag.fileSizeBytes || 0) >= 30000;
 
-      const passed = !!diag.validationPassed && isAudioValid && isVisualValid && isFallbackFree && isDurationValid && isFpsValid && isSizeValid;
+      const encodingOk = diag.encodingSucceeded !== undefined
+        ? Boolean(diag.encodingSucceeded)
+        : Boolean(diag.outputDuration > 0 && diag.frameCount > 0);
+      const outputValidationOk = encodingOk && (
+        diag.technicalValidationPassed !== undefined
+          ? Boolean(diag.technicalValidationPassed)
+          : (isAudioValid && isVisualValid && isFallbackFree && isDurationValid && isFpsValid && isSizeValid)
+      );
+      const creativeApprovalOk = diag.creativeApprovalPassed !== undefined
+        ? Boolean(diag.creativeApprovalPassed)
+        : Boolean(data.success && diag.validationPassed);
+      const passed = Boolean(res.ok && data.success && diag.validationPassed && encodingOk && outputValidationOk && creativeApprovalOk);
 
       const checks: OutputQualityCheckItem[] = [
         {
@@ -2736,7 +3124,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           id: 'frame_count',
           label: 'Frame Count Integrity (100% encoded)',
           passed: diag.frameCount >= Math.round(diag.outputDuration * 24 * 0.95),
-          score: 100,
+          score: diag.frameCount >= Math.round(diag.outputDuration * 24 * 0.95) ? 100 : 0,
           details: `${diag.frameCount} / ${Math.round(diag.outputDuration * 24)} frames`,
           impact: 'CRITICAL',
         },
@@ -2774,7 +3162,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           id: 'resolution_aspect',
           label: 'Vertical 9:16 Framing (720×1280)',
           passed: diag.videoWidth === 720 && diag.videoHeight === 1280,
-          score: 100,
+          score: diag.videoWidth === 720 && diag.videoHeight === 1280 ? 100 : 0,
           details: `${diag.videoWidth}×${diag.videoHeight} px (9:16 vertical)`,
           impact: 'CRITICAL',
         },
@@ -2782,8 +3170,15 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       const failureReasons: string[] = [];
       if (!passed) {
+        if (Array.isArray(parityPayload?.qaFailureDetails) && parityPayload.qaFailureDetails.length > 0) {
+          parityPayload.qaFailureDetails.forEach((item) => {
+            if (item.failureReason) failureReasons.push(item.failureReason);
+          });
+        }
         if (diag.failureReason) {
           failureReasons.push(diag.failureReason);
+        } else if (data?.error) {
+          failureReasons.push(data.error);
         }
         if (diag.usedSyntheticFallback) {
           failureReasons.push('Video sumber tidak berhasil diproses. Render dibatalkan agar tidak menghasilkan background kosong.');
@@ -2802,8 +3197,8 @@ echo "Render Selesai: output_alco_24fps.mp4"
       const audit: OutputQualityAuditResult = {
         passed,
         status: passed ? 'CERTIFIED_READY' : 'VALIDATION_FAILED',
-        qualityScore: passed ? 100 : 35,
-        isPlaybackCorrupt: !passed,
+        qualityScore: passed ? 100 : outputValidationOk ? 60 : 35,
+        isPlaybackCorrupt: !outputValidationOk,
         isPosterLike: !isVisualValid,
         isTooStatic: !isVisualValid,
         isMainVideoTooSmall: false,
@@ -2812,8 +3207,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         suggestedFixes: passed
           ? []
           : [
-              'Pastikan file video asli valid dan dapat diputar sebelum dirender.',
-              'Gunakan upload video lokal langsung atau pilih sampel video valid.',
+              data?.recommendedFix || 'Periksa QA Failure Details pada panel audit sebelum melakukan export ulang.',
             ],
         metrics: {
           mainVideoCoveragePercent: isVisualValid ? 100 : 0,
@@ -2825,7 +3219,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           encodedFrames: diag.frameCount,
           targetFrames: Math.round(diag.outputDuration * 24),
           maxFrameGapMs: 42,
-          playbackHealthScore: passed ? 100 : 35,
+          playbackHealthScore: outputValidationOk ? 100 : 35,
           sourceDuration: diag.sourceDuration,
           outputDuration: diag.outputDuration,
           sourceAudioStatus: diag.sourceHasAudio ? 'detected' : 'not detected',
@@ -2842,16 +3236,39 @@ echo "Render Selesai: output_alco_24fps.mp4"
         checks,
       };
 
-      setAuditResult(audit);
-      setIsValidatedSuccess(passed);
+      const diagInfoPayload: RenderDiagnosticInfo = {
+        ...(passed ? {} : {
+          failedStage: data.failedStage || (!encodingOk ? 'server_ffmpeg_encode' : !outputValidationOk ? (!isVisualValid ? 'server_visual_validate' : !isAudioValid ? 'server_audio_validate' : 'server_probe_output') : 'final_export_readiness_audit'),
+          error: failureReasons[0] || data.error || diag.failureReason || 'Final export diblokir oleh Quality Gate.',
+          technicalDetail: data.technicalDetail || (failureReasons.length > 0 ? failureReasons.join('; ') : undefined),
+          recommendedFix: data.recommendedFix || 'Periksa QA Failure Details atau sesuaikan scene sebelum render ulang.',
+        }),
+        httpStatus: res.status,
+        httpContentType: contentType,
+        responseJsonValid: true,
+        renderAttemptId: attemptId,
+        diagnostics: diag,
+        renderParity: parityPayload,
+      };
 
-      // Set video url for preview (streamUrl) & verified download (downloadUrl)
-      const rawStreamUrl = data.streamUrl || data.videoDataUrl || data.downloadUrl;
+      const readinessAfterRender = evaluateFinalExportReadiness(
+        audit,
+        parityPayload,
+        projectToRender,
+        diagInfoPayload,
+        { hasSourceVideo: true, renderAttemptId: attemptId }
+      );
+
+      // Set video url for preview (only if encoding succeeded) & verified download (only if Final Export approved)
+      const rawStreamUrl = encodingOk ? (data.streamUrl || data.videoDataUrl || data.downloadUrl) : null;
       const finalStreamUrl = rawStreamUrl && rawStreamUrl.startsWith('/api/') ? getApiUrl(rawStreamUrl) : rawStreamUrl;
-      
-      const rawDownloadUrl = data.downloadUrl || (rawStreamUrl ? (rawStreamUrl.includes('?') ? `${rawStreamUrl}&download=1` : `${rawStreamUrl}?download=1`) : null);
+      const rawDownloadUrl = readinessAfterRender.passed
+        ? (data.downloadUrl || (rawStreamUrl ? (rawStreamUrl.includes('?') ? `${rawStreamUrl}&download=1` : `${rawStreamUrl}?download=1`) : null))
+        : null;
       const finalDownloadUrl = rawDownloadUrl && rawDownloadUrl.startsWith('/api/') ? getApiUrl(rawDownloadUrl) : rawDownloadUrl;
 
+      setAuditResult(audit);
+      setIsValidatedSuccess(readinessAfterRender.passed);
       setVideoStreamUrl(finalStreamUrl);
       setVideoDownloadUrl(finalDownloadUrl);
       setRenderedBlobUrl(finalStreamUrl);
@@ -2867,50 +3284,32 @@ echo "Render Selesai: output_alco_24fps.mp4"
       });
 
       setRenderProgress(100);
-      const parityPayload: RenderParityDiagnostics | undefined = data.renderParity || diag.renderParity;
-      if (passed) {
+      setDiagnosticInfo(diagInfoPayload);
+
+      if (readinessAfterRender.passed) {
         setRenderStatusText(`Server MP4 Render Sukses! (${diag.outputDuration.toFixed(1)}s, ${diag.frameCount} frame, 24 FPS, Visual & Audio Asli Lolos)`);
         setRenderError(null);
-        if (parityPayload) {
-          setDiagnosticInfo({
-            renderParity: parityPayload,
-            diagnostics: diag,
-          });
-        } else {
-          setDiagnosticInfo(null);
-        }
-        const readinessAfterRender = evaluateFinalExportReadiness(
-          audit,
-          parityPayload,
-          projectToRender,
-          parityPayload ? { renderParity: parityPayload, diagnostics: diag } : null
-        );
-        syncRenderCertificationAfterAttempt(
-          readinessAfterRender.passed ? 'VERIFIED' : 'NOT_VERIFIED',
-          audit,
-          projectToRender
-        );
       } else {
-        const errTxt = failureReasons[0] || diag.failureReason || 'Video sumber tidak berhasil diproses. Render dibatalkan agar tidak menghasilkan background kosong.';
+        const errTxt = readinessAfterRender.failureReasons[0] || failureReasons[0] || diag.failureReason || 'Final export diblokir oleh Quality Gate.';
         setRenderError(errTxt);
-        setRenderStatusText('Validasi kualitas gagal.');
-        setDiagnosticInfo({
-          failedStage: data.failedStage || (!isVisualValid ? 'server_visual_validate' : (!isAudioValid ? 'server_audio_validate' : 'server_probe_output')),
-          error: errTxt,
-          technicalDetail: data.technicalDetail || `Validation failure details: ${failureReasons.join('; ')}`,
-          recommendedFix: data.recommendedFix || 'Pastikan file video asli valid dan dapat diputar sebelum dirender.',
-          httpStatus: res.status,
-          httpContentType: contentType,
-          responseJsonValid: true,
-          diagnostics: diag,
-          renderParity: parityPayload,
-        });
-        syncRenderCertificationAfterAttempt(
-          diag.ffmpegAvailable === false ? 'UNAVAILABLE' : 'NOT_VERIFIED',
-          audit,
-          projectToRender
-        );
+        setRenderStatusText(outputValidationOk ? 'Encoding berhasil, namun Final Export diblokir oleh Quality Gate.' : 'Validasi kualitas output gagal.');
       }
+
+      syncRenderCertificationAfterAttempt(
+        readinessAfterRender.passed ? 'VERIFIED' : (diag.ffmpegAvailable === false ? 'UNAVAILABLE' : 'NOT_VERIFIED'),
+        audit,
+        projectToRender,
+        {
+          encodingSucceeded: encodingOk,
+          outputFileValid: encodingOk,
+          outputValidationPassed: outputValidationOk,
+          mandatoryQualityPassed: readinessAfterRender.passed,
+          finalApprovalGranted: readinessAfterRender.passed,
+          actualVisualParityStatus: readinessAfterRender.actualVisualParityStatus,
+          verifiedAt: new Date().toISOString(),
+          failureReason: readinessAfterRender.passed ? undefined : (readinessAfterRender.failureReasons[0] || diagInfoPayload.error),
+        }
+      );
     } catch (err: any) {
       if (abortController.signal.aborted) {
         setRenderStatusText('Render dibatalkan.');
@@ -2926,32 +3325,40 @@ echo "Render Selesai: output_alco_24fps.mp4"
       setRenderStatusText('Render server gagal.');
       setIsValidatedSuccess(false);
 
-      setDiagnosticInfo((prev) => {
-        if (prev && prev.error === errMsg) return prev;
-        return {
-          failedStage: prev?.failedStage || 'client_send_upload',
-          error: errMsg,
-          technicalDetail: prev?.technicalDetail || `Client-side exception caught: ${err?.stack || err?.message || err}`,
-          recommendedFix:
-            prev?.recommendedFix ||
-            'Periksa status server Express (npm run dev) atau beralih ke opsi Safe 20 FPS (WebM).',
-          httpStatus: prev?.httpStatus,
-          httpContentType: prev?.httpContentType,
-          responsePreview: prev?.responsePreview,
-          responseJsonValid: prev?.responseJsonValid,
-          diagnostics: prev?.diagnostics,
-          renderParity: prev?.renderParity,
-        };
-      });
-      syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(errMsg));
+      // NEVER spread `prev` diagnostics — build fresh diagnostics strictly from this attempt
+      const freshErrorDiag: RenderDiagnosticInfo = attemptErrorDiag || {
+        failedStage: 'client_send_upload',
+        error: errMsg,
+        technicalDetail: `Client-side exception caught: ${err?.stack || err?.message || err}`,
+        recommendedFix: 'Periksa status server Express (npm run dev) atau beralih ke opsi Safe 20 FPS (WebM).',
+        renderAttemptId: attemptId,
+      };
+      setDiagnosticInfo(freshErrorDiag);
+      syncRenderCertificationAfterAttempt(
+        'NOT_VERIFIED',
+        buildFailedOutputAudit(errMsg),
+        projectToRender,
+        {
+          encodingSucceeded: false,
+          outputFileValid: false,
+          outputValidationPassed: false,
+          mandatoryQualityPassed: false,
+          finalApprovalGranted: false,
+          actualVisualParityStatus: 'NOT_VERIFIED',
+          failureReason: errMsg,
+        }
+      );
     } finally {
       setIsRendering(false);
     }
   };
 
   const handleCopyDiagnosticReport = () => {
+    const reportProject = (auditResult || diagnosticInfo) && attemptProjectSnapshot
+      ? attemptProjectSnapshot
+      : currentProject;
     const reportText = buildRenderDiagnosticReport(diagnosticInfo, {
-      project: currentProject,
+      project: reportProject,
       selectedTier,
       renderDurationMode,
       videoUrl,
@@ -3244,15 +3651,22 @@ echo "Render Selesai: output_alco_24fps.mp4"
     }
   };
 
-  const finalReadiness = evaluateFinalExportReadiness(
-    auditResult,
-    diagnosticInfo?.renderParity,
-    currentProject,
-    diagnosticInfo
-  );
-
   // --- Dynamic Pre-Render Safety Checklist Computation ---
   const sourceVideoValid = Boolean(videoFile || videoUrl);
+  const activeEvalProject = (auditResult || diagnosticInfo) && attemptProjectSnapshot
+    ? attemptProjectSnapshot
+    : currentProject;
+
+  const finalReadiness = evaluateFinalExportReadiness(
+    auditResult,
+    diagnosticInfo?.renderParity || diagnosticInfo?.diagnostics?.renderParity,
+    activeEvalProject,
+    diagnosticInfo,
+    {
+      hasSourceVideo: sourceVideoValid,
+      renderAttemptId,
+    }
+  );
 
   const sourceVideoCheck = {
     label: 'Source video valid',
@@ -3357,13 +3771,36 @@ echo "Render Selesai: output_alco_24fps.mp4"
     detail: captionDetail,
   };
 
-  const scenesWithBroll = currentProject.scenes.filter((s) => (s.broll && s.broll.sourceUrl) || s.brollFormat === 'typography' || s.brollFormat === 'motion_graphic' || s.brollFormat === 'data_card');
+  const scenesWithBroll = currentProject.scenes.filter((s) => {
+    if (s.broll && s.broll.sourceUrl) return true;
+    if (s.finalRenderContract) {
+      const ivlApproved = Boolean(
+        s.finalRenderContract.internalVisualLayer?.render &&
+        s.finalRenderContract.internalVisualLayer?.spatialPlacement !== 'suppressed'
+      );
+      const vtApproved = Boolean(
+        s.finalRenderContract.visualTreatment?.render &&
+        s.finalRenderContract.visualTreatment?.spatialPlacement !== 'suppressed'
+      );
+      return ivlApproved || vtApproved;
+    }
+    return s.brollFormat === 'typography' || s.brollFormat === 'motion_graphic' || s.brollFormat === 'data_card';
+  });
+  const scenesWithSuppressedVisual = currentProject.scenes.filter((s) =>
+    Boolean(
+      s.finalRenderContract &&
+      (s.finalRenderContract.internalVisualLayer?.spatialPlacement === 'suppressed' ||
+        s.finalRenderContract.visualTreatment?.spatialPlacement === 'suppressed')
+    )
+  );
   let brollCheckStatus: 'PASS' | 'WARNING' | 'FAIL' | 'BELUM DICEK' = 'PASS';
   let brollDetail = scenesWithBroll.length > 0 ? `Terpasang di ${scenesWithBroll.length} scene` : 'Tanpa B-roll overlay';
 
   if (scenesWithBroll.length === 0) {
-    brollCheckStatus = 'BELUM DICEK';
-    brollDetail = 'Hanya A-roll video utama';
+    brollCheckStatus = scenesWithSuppressedVisual.length > 0 ? 'PASS' : 'BELUM DICEK';
+    brollDetail = scenesWithSuppressedVisual.length > 0
+      ? `A-roll bersih (${scenesWithSuppressedVisual.length} overlay di-suppress sesuai contract)`
+      : 'Hanya A-roll video utama';
   }
 
   const brollCheck = {
@@ -3432,9 +3869,21 @@ echo "Render Selesai: output_alco_24fps.mp4"
   };
 
   let renderCertificationStatus: 'PASS' | 'WARNING' | 'FAIL' | 'BELUM DICEK' = 'PASS';
-  let renderCertificationDetail = 'Lolos Multi-Renderer Parity';
+  let renderCertificationDetail = 'Contract siap render';
 
-  if (currentProject.render_certification) {
+  const contractCert = currentProject.render_certification?.contractCertification;
+  if (contractCert) {
+    if (contractCert.status === 'NOT_CERTIFIED' || (contractCert.blockingIssueCount ?? 0) > 0) {
+      renderCertificationStatus = 'FAIL';
+      renderCertificationDetail = `${contractCert.blockingIssueCount} blocking contract issue`;
+    } else if (contractCert.status === 'CERTIFIED_WITH_WARNINGS') {
+      renderCertificationStatus = 'WARNING';
+      renderCertificationDetail = `${contractCert.warningCount ?? 0} warning kontrak`;
+    } else {
+      renderCertificationStatus = 'PASS';
+      renderCertificationDetail = `Contract ${contractCert.score}/100 (Runtime: ${currentProject.render_certification?.runtimeCertification?.status || 'NOT_VERIFIED'})`;
+    }
+  } else if (currentProject.render_certification) {
     if (currentProject.render_certification.status === 'NOT_CERTIFIED' || (currentProject.render_certification.blockingIssueCount ?? 0) > 0) {
       renderCertificationStatus = 'FAIL';
       renderCertificationDetail = `${currentProject.render_certification.blockingIssueCount} blocking issue render`;
@@ -3451,17 +3900,17 @@ echo "Render Selesai: output_alco_24fps.mp4"
   }
 
   const renderCertificationCheck = {
-    label: 'Render Certification',
+    label: 'Contract Certification',
     status: renderCertificationStatus,
     detail: renderCertificationDetail,
   };
 
   let exportReadyStatus: 'PASS' | 'WARNING' | 'FAIL' | 'BELUM DICEK' = 'PASS';
-  let exportReadyDetail = 'Siap render MP4/WebM';
+  let exportReadyDetail = selectedTier === 'server_mp4'
+    ? 'Pre-render siap (output diverifikasi setelah render)'
+    : 'Siap render WebM/MP4';
 
-  const isCurrentTierMp4 = selectedTier === 'server_mp4';
-  const targetRenderer = isCurrentTierMp4 ? 'MP4' : 'WEBM';
-  const canProceedCurrentRenderer = canProceedToRendererExport(currentProject.render_certification, targetRenderer);
+  const canStartPreRender = canStartPreRenderCertification(currentProject.render_certification);
 
   if (!sourceVideoValid) {
     exportReadyStatus = 'FAIL';
@@ -3469,21 +3918,16 @@ echo "Render Selesai: output_alco_24fps.mp4"
   } else if (creativeQualityStatus === 'FAIL') {
     exportReadyStatus = 'FAIL';
     exportReadyDetail = 'Ada blocking issue pada Quality Gate';
-  } else if (currentProject.render_certification?.status === 'NOT_CERTIFIED') {
+  } else if (!canStartPreRender) {
     exportReadyStatus = 'FAIL';
-    exportReadyDetail = 'Render Certification NOT_CERTIFIED';
-  } else if (!canProceedCurrentRenderer) {
-    exportReadyStatus = 'FAIL';
-    exportReadyDetail = isCurrentTierMp4
-      ? (currentProject.render_certification?.mp4CertificationReason || 'MP4 runtime belum terverifikasi')
-      : 'Blocking issue pada WebM renderer';
-  } else if (selectedTier === 'server_mp4' && backendMode !== 'available') {
+    exportReadyDetail = 'Contract Certification memiliki blocking issue';
+  } else if (selectedTier === 'server_mp4' && backendMode !== 'available' && backendMode !== 'checking') {
     exportReadyStatus = 'FAIL';
     exportReadyDetail = backendMode === 'missing' ? 'Backend Server Off' : 'FFmpeg Server Missing';
   }
 
   const exportReadyCheck = {
-    label: 'Export ready',
+    label: 'Pre-render readiness',
     status: exportReadyStatus,
     detail: exportReadyDetail,
   };
@@ -3650,7 +4094,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         {/* 6. Advanced Diagnostics & Quick Fix Accordion */}
         <AdvancedDiagnosticsAccordion
           diagnosticInfo={diagnosticInfo}
-          currentProject={currentProject}
+          currentProject={activeEvalProject}
           selectedTier={selectedTier}
           renderDurationMode={renderDurationMode}
           videoUrl={videoUrl}

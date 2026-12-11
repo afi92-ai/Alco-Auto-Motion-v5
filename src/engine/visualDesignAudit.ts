@@ -1,4 +1,4 @@
-import { AlcoEditingProject, HookTextStyle, NormalizedRect } from '../types';
+import { AlcoEditingProject, AuditCheckStatus, HookTextStyle, NormalizedRect } from '../types';
 import { HOOK_TEXT_STYLE_CONFIG } from '../config/hookTextStyleConfig';
 import { validateSceneCaptionTiming } from './captionEngine';
 import { expandRectByScale, isWithinPlatformSafeZone } from './sceneCompositionEngine';
@@ -56,6 +56,11 @@ export interface VisualDesignAuditResult {
   metaAdsSafeZoneReason: string;
   hookYPosition: string;
   captionYPosition: string;
+  hookVisibilityStatus: AuditCheckStatus;
+  hookSizeStatus: AuditCheckStatus;
+  hookScaleParityStatus: AuditCheckStatus;
+  hookSpacingStatus: AuditCheckStatus;
+  internalLayerStatus: AuditCheckStatus;
 }
 
 /**
@@ -394,7 +399,7 @@ export function runVisualDesignAudit(
       }
     }
 
-    if (assResult.hookBlockedByFace) {
+    if (assResult.hookBlockedByFace && headlineActive) {
       subjectSafeZonePassed = false;
       hookCaptionCollision = true;
       collisionReasons.push(`Scene ${sIdx + 1}: Renderer reported hookBlockedByFace.`);
@@ -405,35 +410,55 @@ export function runVisualDesignAudit(
     parityFailureReasons.push(`Spatial audit failed: ${collisionReasons.join(' ')}`);
   }
 
-  // 6. Audit Hook Size Scale Parity between Preview and ASS Final
-  const finalHookScaleRatio = Number((finalFontPt / 720).toFixed(4));
+  // Determine whether first scene actually approves rendering a headline BEFORE sections 6-9
+  const firstContractHeadline = firstScene?.finalRenderContract?.headline;
+  const headlineRenderedInFirstScene = firstContractHeadline
+    ? Boolean(firstContractHeadline.render && firstContractHeadline.spatialPlacement !== 'suppressed')
+    : Boolean(firstScene && shouldRenderUpperHeadline(firstScene));
 
+  // 6. Audit Hook Size Scale Parity between Preview and ASS Final (Contract-aware)
+  const finalHookScaleRatio = Number((finalFontPt / 720).toFixed(4));
   const minPreviewPx = actualHookStyleUsed === 'fast_tiktok' ? 32 : (actualHookStyleUsed === 'clean_creator' || actualHookStyleUsed === 'premium_authority') ? 30 : 28;
   const previewFontPx = Math.max(minPreviewPx, Math.round(finalFontPt * (previewFrameWidth / 720)));
   const previewHookScaleRatio = Number((previewFontPx / previewFrameWidth).toFixed(4));
+  const hookSizeDeltaPercent = headlineRenderedInFirstScene
+    ? Number((Math.abs(previewHookScaleRatio - finalHookScaleRatio) / finalHookScaleRatio * 100).toFixed(1))
+    : 0;
 
-  const hookSizeDeltaPercent = Number((Math.abs(previewHookScaleRatio - finalHookScaleRatio) / finalHookScaleRatio * 100).toFixed(1));
-  const previewFinalHookSizeMatched = hookSizeDeltaPercent <= 15.0;
-
-  if (!previewFinalHookSizeMatched) {
-    parityFailureReasons.push(`Hook scale mismatch: Preview ratio (${(previewHookScaleRatio * 100).toFixed(1)}%) differs from Final ratio (${(finalHookScaleRatio * 100).toFixed(1)}%) by ${hookSizeDeltaPercent}% (max 15%).`);
+  let previewFinalHookSizeMatched = true;
+  let hookScaleParityStatus: AuditCheckStatus = 'NOT_APPLICABLE';
+  if (headlineRenderedInFirstScene) {
+    previewFinalHookSizeMatched = hookSizeDeltaPercent <= 15.0;
+    hookScaleParityStatus = previewFinalHookSizeMatched ? 'PASS' : 'FAIL';
+    if (!previewFinalHookSizeMatched) {
+      parityFailureReasons.push(`Hook scale mismatch: Preview ratio (${(previewHookScaleRatio * 100).toFixed(1)}%) differs from Final ratio (${(finalHookScaleRatio * 100).toFixed(1)}%) by ${hookSizeDeltaPercent}% (max 15%).`);
+    }
   }
 
-  // 7. Hook Looks Too Small Check
-  const hookLooksTooSmall = finalFontPt < 64 || previewFontPx < 28;
-  if (hookLooksTooSmall) {
-    parityFailureReasons.push(`Hook font size too small (${finalFontPt}pt final / ${previewFontPx}px preview). Must be >= 64pt.`);
+  // 7. Hook Looks Too Small Check (Contract-aware)
+  let hookLooksTooSmall = false;
+  let hookSizeStatus: AuditCheckStatus = 'NOT_APPLICABLE';
+  if (headlineRenderedInFirstScene) {
+    hookLooksTooSmall = finalFontPt < 64 || previewFontPx < 28;
+    hookSizeStatus = hookLooksTooSmall ? 'FAIL' : 'PASS';
+    if (hookLooksTooSmall) {
+      parityFailureReasons.push(`Hook font size too small (${finalFontPt}pt final / ${previewFontPx}px preview). Must be >= 64pt.`);
+    }
   }
 
-  // 8. Premium Spacing Check
-  const premiumSpacingApplied = styleConfig.letterSpacing === '-1px';
-  if (!premiumSpacingApplied) {
-    parityFailureReasons.push('Premium -1px letter-spacing not applied to hook typography.');
+  // 8. Premium Spacing Check (Contract-aware)
+  let premiumSpacingApplied = true;
+  let hookSpacingStatus: AuditCheckStatus = 'NOT_APPLICABLE';
+  if (headlineRenderedInFirstScene) {
+    premiumSpacingApplied = styleConfig.letterSpacing === '-1px';
+    hookSpacingStatus = premiumSpacingApplied ? 'PASS' : 'FAIL';
+    if (!premiumSpacingApplied) {
+      parityFailureReasons.push('Premium -1px letter-spacing not applied to hook typography.');
+    }
   }
 
   // 9. Task 5 Audit Calculations: Hook Sanitization, Hook Parity, Layout Parity, Face Overlay Collision
-  const previewHeadline = firstScene ? getPublicHeadline(firstScene) : '';
-  const finalHeadline = assResult.hookText || assResult.hookHeadlineText || previewHeadline;
+  const previewHeadline = headlineRenderedInFirstScene && firstScene ? getPublicHeadline(firstScene) : '';
 
   const rawCandidateText = [
     firstScene?.headline,
@@ -442,29 +467,27 @@ export function runVisualDesignAudit(
     firstScene?.caption,
   ].filter(t => typeof t === 'string' && t.trim()).join(' ');
 
-  // 1) Contains internal label
-  const containsInternalLabel =
+  // 1) Contains internal label (only evaluated when headline is approved to render)
+  const containsInternalLabel = headlineRenderedInFirstScene && (
     /\b(hook|problem|solution|proof|cta|demo|b-?roll|ad-?role|adrole|role|marketing-?role|pain\s*point|verified\s*proof|0-3s|hoofff|hoooff)\b/i.test(previewHeadline) ||
-    (/\b(hook|problem|solution|proof|cta|demo|b-?roll|ad-?role|adrole|role|marketing-?role|pain\s*point|verified\s*proof|0-3s)\s*:\s*/i.test(rawCandidateText) && (previewHeadline.includes(':') || /\b(hook|problem|cta|proof|b-?roll)\b/i.test(previewHeadline)));
+    (/\b(hook|problem|solution|proof|cta|demo|b-?roll|ad-?role|adrole|role|marketing-?role|pain\s*point|verified\s*proof|0-3s)\s*:\s*/i.test(rawCandidateText) && (previewHeadline.includes(':') || /\b(hook|problem|cta|proof|b-?roll)\b/i.test(previewHeadline)))
+  );
 
   if (containsInternalLabel) {
     parityFailureReasons.push('Hook masih mengandung label internal');
   }
 
-  // 2) Contains scene number
-  const containsSceneNumber =
+  // 2) Contains scene number (only evaluated when headline is approved to render)
+  const containsSceneNumber = headlineRenderedInFirstScene && (
     /\bscene\s*\d+\b/i.test(previewHeadline) ||
     /\bscene\b/i.test(previewHeadline) ||
-    (/^\d+\s+/i.test(previewHeadline) && !/^\d+\s*(%|x|roas|omset|trik|cara|alasan|langkah|hal|bukti)/i.test(previewHeadline));
+    (/^\d+\s+/i.test(previewHeadline) && !/^\d+\s*(%|x|roas|omset|trik|cara|alasan|langkah|hal|bukti)/i.test(previewHeadline))
+  );
 
   if (containsSceneNumber) {
     parityFailureReasons.push('Hook masih mengandung angka scene');
   }
 
-  const firstContractHeadline = firstScene?.finalRenderContract?.headline;
-  const headlineRenderedInFirstScene = firstContractHeadline
-    ? Boolean(firstContractHeadline.render && firstContractHeadline.spatialPlacement !== 'suppressed')
-    : true;
   const firstTypoMode = firstContractHeadline?.mode || firstScene?.typographyMode;
   const allowsConciseKeyword =
     firstTypoMode === 'KEYWORD_EMPHASIS' ||
@@ -500,7 +523,7 @@ export function runVisualDesignAudit(
     parityFailureReasons.push('Hook fallback terlalu generik');
   }
 
-  const hookTextSanitized = !containsInternalLabel && !containsSceneNumber && !isTooLong && !isTooShort && !isGenericFallback;
+  const hookTextSanitized = !headlineRenderedInFirstScene || (!containsInternalLabel && !containsSceneNumber && !isTooLong && !isTooShort && !isGenericFallback);
 
   const expectedFinalHeadline = headlineRenderedInFirstScene ? previewHeadline : '';
   const actualFinalHeadline = assResult.hookHeadlineVisible === false ? '' : (assResult.hookText || assResult.hookHeadlineText || '');
@@ -511,37 +534,49 @@ export function runVisualDesignAudit(
     parityFailureReasons.push(`Preview hook text ("${expectedFinalHeadline}") differs from final rendered hook ("${actualFinalHeadline}")`);
   }
 
+  const hookVisibilityStatus: AuditCheckStatus = !headlineRenderedInFirstScene
+    ? (previewFinalHookMatched ? 'NOT_APPLICABLE' : 'FAIL')
+    : (previewFinalHookMatched && assResult.hookHeadlineVisible !== false ? 'PASS' : 'FAIL');
+
   const previewLayout = firstScene ? resolveHookLayout(firstScene) : 'center_top_impact';
   const finalLayout = assResult.hookLayout || previewLayout;
-  const previewFinalHookLayoutMatched = previewLayout === finalLayout;
-  if (!previewFinalHookLayoutMatched) {
+  const previewFinalHookLayoutMatched = !headlineRenderedInFirstScene || previewLayout === finalLayout;
+  if (headlineRenderedInFirstScene && !previewFinalHookLayoutMatched) {
     parityFailureReasons.push(`Preview hook layout ("${previewLayout}") differs from final layout ("${finalLayout}")`);
   }
 
-  const faceOverlayCollisionDetected = !subjectSafeZonePassed || Boolean(assResult.hookBlockedByFace);
+  const faceOverlayCollisionDetected = !subjectSafeZonePassed || Boolean(assResult.hookBlockedByFace && headlineRenderedInFirstScene);
   const talkingHeadParityVerified = scenes.some(
     (s) => Boolean(s.finalRenderContract?.spatialAnalysis || s.spatial_analysis)
   ) && assResult.hookBlockedByFace !== undefined;
   const talkingHeadParityMatched = talkingHeadParityVerified ? !faceOverlayCollisionDetected : false;
 
-  // 10. Audit Single Upper-Text Layer & Duplicate Check (Requirement 1 & 5)
+  // 10. Audit Single Upper-Text Layer & Duplicate Check (Contract-aware)
   let duplicateUpperText = true;
   let duplicateUpperTextReason = 'None. Each scene contains at most 1 upper text layer.';
   const upperTextSceneCounts: string[] = [];
+  let hasApprovedInternalOrTreatmentLayer = false;
 
   scenes.forEach((sc, idx) => {
     const scHeadline = sc.finalRenderContract?.headline;
     const hasUpperHeadline = scHeadline
       ? Boolean(scHeadline.render && scHeadline.spatialPlacement !== 'suppressed')
       : shouldRenderUpperHeadline(sc);
-    const formatName = sc.brollFormat || '';
+    const scInternal = sc.finalRenderContract?.internalVisualLayer;
+    const scVt = sc.finalRenderContract?.visualTreatment;
+    const formatName = scInternal?.brollFormat || sc.brollFormat || '';
     const isUpperLayerFormat = ['typography', 'motion_graphic', 'data_card'].includes(formatName);
-    const canRenderInternal = shouldRenderInternalLayer(formatName, hasUpperHeadline, sc);
+    const canRenderInternal = scInternal
+      ? Boolean(scInternal.render && scInternal.spatialPlacement !== 'suppressed')
+      : shouldRenderInternalLayer(formatName, hasUpperHeadline, sc);
     const actuallyRendersInternalLayer = isUpperLayerFormat && canRenderInternal;
+    const actuallyRendersVisualTreatment = Boolean(scVt?.render && scVt.spatialPlacement !== 'suppressed');
+    if (actuallyRendersInternalLayer || actuallyRendersVisualTreatment) {
+      hasApprovedInternalOrTreatmentLayer = true;
+    }
 
     // Double rendering happens ONLY if BOTH upper headline and internal layer actually render in overlapping space & active interval
     const scDur = Math.max(0.1, (Number(sc.end || 0) - Number(sc.start || 0)) || 3.0);
-    const scInternal = sc.finalRenderContract?.internalVisualLayer;
     const scIntStart = Math.max(0, scInternal?.startAfterSec || 0);
     const scIntEnd = scInternal?.durationSec && scInternal.durationSec > 0 ? Math.min(scDur, scIntStart + scInternal.durationSec) : scDur;
     const scHeadEnd = Math.min(scDur, 2.8);
@@ -562,13 +597,15 @@ export function runVisualDesignAudit(
     if (isDuplicate) {
       label = `2 (DUPLICATE: UpperHeadline + ${formatName})`;
     } else if (hasUpperHeadline) {
-      if (isUpperLayerFormat) {
-        label = `1 (UpperHeadline) [Internal layer suppressed because UpperHeadline is active]`;
+      if (isUpperLayerFormat && !actuallyRendersInternalLayer) {
+        label = `1 (UpperHeadline) [Internal layer suppressed per contract]`;
       } else {
         label = '1 (UpperHeadline)';
       }
     } else if (actuallyRendersInternalLayer) {
       label = `1 (${formatName})`;
+    } else if (actuallyRendersVisualTreatment) {
+      label = `1 (${scVt?.plan?.template || scVt?.plan?.family || 'visual_treatment'})`;
     }
 
     upperTextSceneCounts.push(`Scene ${idx + 1}: ${label}`);
@@ -580,8 +617,12 @@ export function runVisualDesignAudit(
     }
   });
 
+  const internalLayerStatus: AuditCheckStatus = !hasApprovedInternalOrTreatmentLayer
+    ? 'NOT_APPLICABLE'
+    : (duplicateUpperText && !hookCaptionCollision && platformSafeZonePassed && subjectSafeZonePassed ? 'PASS' : 'FAIL');
+
   const duplicateUpperTextStatus: 'PASS' | 'FAIL' = duplicateUpperText ? 'PASS' : 'FAIL';
-  const upperTextCountPerScene = upperTextSceneCounts.join(', ') || 'Scene 1: 1 (UpperHeadline)';
+  const upperTextCountPerScene = upperTextSceneCounts.join(', ') || 'Scene 1: 0 (No upper text)';
 
   // 11. Platform Safe Zone & Subject Safe Zone Audit using actual approved spatial coordinates
   const firstAnchor = firstContractHeadline?.spatialAnchor;
@@ -615,12 +656,12 @@ export function runVisualDesignAudit(
   if (hookCaptionCollision || !platformSafeZonePassed || !subjectSafeZonePassed) score -= 25;
   if (!duplicateUpperText) score -= 25;
   if (!metaAdsSafeZonePassed) score -= 15;
-  if (!hookTextSanitized) score -= 20;
+  if (!hookTextSanitized && headlineRenderedInFirstScene) score -= 20;
   if (captionLooksTooLong) score -= 20;
   if (captionBoxTooHeavy) score -= 15;
   if (hookLooksTooSmall && headlineRenderedInFirstScene) score -= 15;
   if (!previewFinalHookSizeMatched && headlineRenderedInFirstScene) score -= 15;
-  if (!premiumSpacingApplied) score -= 10;
+  if (!premiumSpacingApplied && headlineRenderedInFirstScene) score -= 10;
   if (!browserConfigHasNoServerImports) score -= 10;
 
   const finalVisualPolishScore = Math.max(0, Math.min(100, score));
@@ -630,7 +671,7 @@ export function runVisualDesignAudit(
     recommendedDesignFix = `Single Upper-Text Fix: ${duplicateUpperTextReason} Enforce single text layer per overlapping zone.`;
   } else if (collisionReasons.length > 0) {
     recommendedDesignFix = `Spatial Fix: ${collisionReasons[0]}`;
-  } else if (!hookTextSanitized || isGenericFallback) {
+  } else if ((!hookTextSanitized || isGenericFallback) && headlineRenderedInFirstScene) {
     const hookIssues = [
       containsInternalLabel && 'Hook masih mengandung label internal',
       containsSceneNumber && 'Hook masih mengandung angka scene',
@@ -699,6 +740,11 @@ export function runVisualDesignAudit(
     metaAdsSafeZoneReason,
     hookYPosition,
     captionYPosition,
+    hookVisibilityStatus,
+    hookSizeStatus,
+    hookScaleParityStatus,
+    hookSpacingStatus,
+    internalLayerStatus,
   };
 }
 

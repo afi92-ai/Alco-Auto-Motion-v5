@@ -10,17 +10,12 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { OutputQualityAuditResult, RenderDiagnosticInfo } from '../../types';
-import { RenderDurationMode } from './types';
+import { RenderDurationMode, FinalExportReadinessResult } from './types';
 
 interface QualityAuditStageProps {
   auditResult: OutputQualityAuditResult;
   diagnosticInfo: RenderDiagnosticInfo | null;
-  finalReadiness: {
-    passed: boolean;
-    failureReasons: string[];
-    mainMessage: string;
-    playbackQualityPass: boolean;
-  };
+  finalReadiness: FinalExportReadinessResult;
   detectedSourceDuration: number;
   renderDurationMode: RenderDurationMode;
   audioDetectedInSource: boolean;
@@ -34,11 +29,20 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
   renderDurationMode,
   audioDetectedInSource,
 }) => {
+  const qaFailureDetails =
+    finalReadiness.qaFailureDetails && finalReadiness.qaFailureDetails.length > 0
+      ? finalReadiness.qaFailureDetails
+      : diagnosticInfo?.renderParity?.qaFailureDetails || [];
+
+  const isNotVerified = finalReadiness.status === 'NOT_VERIFIED';
+
   return (
     <div
       className={`alco-card p-4 space-y-3 transition-all ${
         finalReadiness.passed
           ? 'border-emerald-500/40 bg-emerald-500/5'
+          : isNotVerified
+          ? 'border-amber-500/40 bg-amber-500/5'
           : 'border-rose-500/40 bg-rose-500/5'
       }`}
     >
@@ -49,6 +53,8 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
             className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
               finalReadiness.passed
                 ? 'bg-emerald-500 text-slate-950 font-bold'
+                : isNotVerified
+                ? 'bg-amber-500 text-slate-950 font-bold'
                 : 'bg-rose-600 text-white font-bold animate-pulse'
             }`}
           >
@@ -57,11 +63,25 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h4 className="text-sm font-extrabold tracking-tight text-[var(--fg-app)]">
-                {finalReadiness.passed ? 'Video Final Siap Diunduh' : '⚠️ Final Export Readiness: AUDIT UNQUALIFIED'}
+                {finalReadiness.passed
+                  ? 'Video Final Siap Diunduh'
+                  : isNotVerified
+                  ? 'Final Export Approval: NOT_VERIFIED'
+                  : '⛔ Final Export Approval: BLOCKED'}
               </h4>
               {finalReadiness.passed && (
                 <span className="alco-status-success text-[10px] py-0.5 px-2">
-                  Kualitas 100%
+                  APPROVED
+                </span>
+              )}
+              {!finalReadiness.passed && finalReadiness.encodingExecutionStatus === 'SUCCESS' && finalReadiness.outputValidationStatus === 'PASS' && (
+                <span className="alco-status-warning text-[10px] py-0.5 px-2">
+                  Encoding & Output Valid — Diblokir Quality Gate
+                </span>
+              )}
+              {finalReadiness.renderAttemptId && (
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)] border border-[var(--border)]">
+                  Attempt: {finalReadiness.renderAttemptId}
                 </span>
               )}
             </div>
@@ -77,7 +97,57 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                 ))}
               </ul>
             )}
+            {!finalReadiness.passed && qaFailureDetails.length > 0 && (
+              <div className="mt-2 p-2.5 rounded-lg bg-black/30 border border-rose-500/30 space-y-1 text-[10px] font-mono">
+                <div className="font-bold text-rose-300 flex items-center gap-1">
+                  <AlertCircle className="w-3 h-3" />
+                  <span>Structured QA Failure Details ({qaFailureDetails.length})</span>
+                </div>
+                {qaFailureDetails.map((item, idx) => (
+                  <div key={idx} className="text-slate-200 leading-snug border-t border-rose-500/20 pt-1">
+                    <span className="font-bold text-rose-300">[Scene {item.sceneId ?? 'ALL'}] [{item.layer}]</span>{' '}
+                    Expected: <span className="text-slate-300">{item.expectedCondition}</span> |{' '}
+                    Actual: <span className="text-amber-300">{item.actualCondition}</span> —{' '}
+                    <span className="text-rose-200">{item.failureReason}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
+        </div>
+      </div>
+
+      {/* Separated Verification Status Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[10px]">
+        <div className="alco-panel p-2 flex flex-col justify-between">
+          <span className="text-[var(--muted-foreground)] font-semibold">Pre-Render</span>
+          <span className={`font-bold font-mono ${finalReadiness.preRenderReadinessStatus === 'BLOCKED' ? 'text-[var(--error)]' : finalReadiness.preRenderReadinessStatus === 'READY' ? 'text-[var(--success)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.preRenderReadinessStatus}
+          </span>
+        </div>
+        <div className="alco-panel p-2 flex flex-col justify-between">
+          <span className="text-[var(--muted-foreground)] font-semibold">Encoding</span>
+          <span className={`font-bold font-mono ${finalReadiness.encodingExecutionStatus === 'SUCCESS' ? 'text-[var(--success)]' : finalReadiness.encodingExecutionStatus === 'FAILED' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.encodingExecutionStatus}
+          </span>
+        </div>
+        <div className="alco-panel p-2 flex flex-col justify-between">
+          <span className="text-[var(--muted-foreground)] font-semibold">Output Valid</span>
+          <span className={`font-bold font-mono ${finalReadiness.outputValidationStatus === 'PASS' ? 'text-[var(--success)]' : finalReadiness.outputValidationStatus === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.outputValidationStatus}
+          </span>
+        </div>
+        <div className="alco-panel p-2 flex flex-col justify-between">
+          <span className="text-[var(--muted-foreground)] font-semibold">Visual Parity</span>
+          <span className={`font-bold font-mono ${finalReadiness.actualVisualParityStatus === 'PASS' ? 'text-[var(--success)]' : finalReadiness.actualVisualParityStatus === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.actualVisualParityStatus}
+          </span>
+        </div>
+        <div className="alco-panel p-2 flex flex-col justify-between">
+          <span className="text-[var(--muted-foreground)] font-semibold">Final Export</span>
+          <span className={`font-bold font-mono ${finalReadiness.finalExportApprovalStatus === 'APPROVED' ? 'text-[var(--success)]' : finalReadiness.finalExportApprovalStatus === 'BLOCKED' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.finalExportApprovalStatus}
+          </span>
         </div>
       </div>
 
@@ -321,14 +391,16 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                   </span>
                   <span
                     className={`px-2 py-0.5 rounded text-[9px] font-mono font-bold border ${
-                      diagnosticInfo.renderParity.internalLayerParityPassed === undefined
+                      diagnosticInfo.renderParity.internalLayerStatus === 'NOT_APPLICABLE'
+                        ? 'alco-status-success'
+                        : diagnosticInfo.renderParity.internalLayerParityPassed === undefined
                         ? 'alco-status-warning'
                         : diagnosticInfo.renderParity.internalLayerParityPassed
                         ? 'alco-status-success'
                         : 'alco-status-error'
                     }`}
                   >
-                    Parity: {diagnosticInfo.renderParity.internalLayerParityPassed === undefined ? 'NOT_VERIFIED' : diagnosticInfo.renderParity.internalLayerParityPassed ? 'PASSED' : 'FAILED'}
+                    Parity: {diagnosticInfo.renderParity.internalLayerStatus === 'NOT_APPLICABLE' ? 'NOT_APPLICABLE' : diagnosticInfo.renderParity.internalLayerParityPassed === undefined ? 'NOT_VERIFIED' : diagnosticInfo.renderParity.internalLayerParityPassed ? 'PASSED' : 'FAILED'}
                   </span>
                 </div>
 
@@ -349,7 +421,7 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                           : 'text-[var(--error)]'
                       }`}
                     >
-                      Status: {diagnosticInfo.renderParity.typographyRenderedInFinal || 'N/A'}
+                      Status: {diagnosticInfo.renderParity.typographyRenderedInFinal === 'not_required' ? 'NOT_APPLICABLE (Suppressed)' : (diagnosticInfo.renderParity.typographyRenderedInFinal || 'NOT_VERIFIED')}
                     </span>
                   </div>
 
@@ -369,7 +441,7 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                           : 'text-[var(--error)]'
                       }`}
                     >
-                      Status: {diagnosticInfo.renderParity.motionGraphicRenderedInFinal || 'N/A'}
+                      Status: {diagnosticInfo.renderParity.motionGraphicRenderedInFinal === 'not_required' ? 'NOT_APPLICABLE (Suppressed)' : (diagnosticInfo.renderParity.motionGraphicRenderedInFinal || 'NOT_VERIFIED')}
                     </span>
                   </div>
 
@@ -389,7 +461,22 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                           : 'text-[var(--error)]'
                       }`}
                     >
-                      Status: {diagnosticInfo.renderParity.dataCardRenderedInFinal || 'N/A'}
+                      Status: {diagnosticInfo.renderParity.dataCardRenderedInFinal === 'not_required' ? 'NOT_APPLICABLE (Suppressed)' : (diagnosticInfo.renderParity.dataCardRenderedInFinal || 'NOT_VERIFIED')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                  <div className="bg-[var(--card)] p-2 rounded-lg border border-[var(--border)] flex items-center justify-between">
+                    <span className="text-[var(--muted-foreground)] font-medium">Hook Visibility</span>
+                    <span className={`font-bold font-mono ${diagnosticInfo.renderParity.hookVisibilityStatus === 'PASS' ? 'text-[var(--success)]' : diagnosticInfo.renderParity.hookVisibilityStatus === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--muted-foreground)]'}`}>
+                      {diagnosticInfo.renderParity.hookVisibilityStatus || 'NOT_VERIFIED'}
+                    </span>
+                  </div>
+                  <div className="bg-[var(--card)] p-2 rounded-lg border border-[var(--border)] flex items-center justify-between">
+                    <span className="text-[var(--muted-foreground)] font-medium">Caption Pixel Check</span>
+                    <span className={`font-bold font-mono ${diagnosticInfo.renderParity.captionActualVisualStatus === 'PASS' ? 'text-[var(--success)]' : diagnosticInfo.renderParity.captionActualVisualStatus === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+                      {diagnosticInfo.renderParity.captionActualVisualStatus || 'NOT_VERIFIED'}
                     </span>
                   </div>
                 </div>

@@ -21,6 +21,7 @@ import {
   ExportTier,
   RenderDurationMode,
   BackendMode,
+  FinalExportReadinessResult,
 } from './types';
 import { AlcoEditingProject, RenderDiagnosticInfo, OutputQualityAuditResult } from '../../types';
 import { EnvironmentDiagnostics } from '../../engine/ffmpegWasmExportService';
@@ -41,7 +42,7 @@ interface AdvancedDiagnosticsAccordionProps {
   videoStreamUrl: string | null;
   videoDownloadUrl: string | null;
   renderedBlobUrl: string | null;
-  finalReadiness: { passed: boolean; failureReasons: string[]; mainMessage: string };
+  finalReadiness: FinalExportReadinessResult;
   hookReviewState: HookReviewState;
   setHookReviewState: (val: HookReviewState) => void;
   captionReviewState: CaptionReviewState;
@@ -124,8 +125,12 @@ export const AdvancedDiagnosticsAccordion: React.FC<AdvancedDiagnosticsAccordion
               Evaluasi kualitas editing hasil render sebelum dipublikasikan.
             </p>
           </div>
-          <span className={finalReadiness.passed ? 'alco-status-success text-[10px] py-0.5 px-2' : 'alco-status-warning text-[10px] py-0.5 px-2'}>
-            {finalReadiness.passed ? 'Audit Lolos (Disarankan Cek Visual Manual)' : 'Belum Terverifikasi / Ada Audit Gagal'}
+          <span className={finalReadiness.passed ? 'alco-status-success text-[10px] py-0.5 px-2' : finalReadiness.status === 'NOT_VERIFIED' ? 'alco-status-warning text-[10px] py-0.5 px-2' : 'alco-status-error text-[10px] py-0.5 px-2'}>
+            {finalReadiness.passed
+              ? 'Final Export Disetujui (Disarankan Cek Visual Manual)'
+              : finalReadiness.status === 'NOT_VERIFIED'
+              ? 'Pre-Render / Belum Dirender'
+              : 'Final Export Diblokir (Ada Audit Gagal)'}
           </span>
         </div>
 
@@ -387,7 +392,13 @@ export const AdvancedDiagnosticsAccordion: React.FC<AdvancedDiagnosticsAccordion
             <div className="p-3 bg-black/90 text-slate-200 rounded-lg border border-slate-800 space-y-2 text-[11px] font-mono overflow-x-auto max-h-64 overflow-y-auto animate-fade-in">
               <div className="flex items-center justify-between text-slate-400 pb-1 border-b border-slate-800 text-[10px]">
                 <span>RENDER DIAGNOSTIC LOG</span>
-                <span>{finalReadiness.passed ? 'certified_ready' : (diagnosticInfo?.failedStage || 'audit_unqualified')}</span>
+                <span>
+                  {finalReadiness.passed
+                    ? 'certified_ready'
+                    : finalReadiness.status === 'NOT_VERIFIED'
+                    ? 'pre_render_not_verified'
+                    : (diagnosticInfo?.failedStage || 'final_export_blocked')}
+                </span>
               </div>
               <pre className="whitespace-pre-wrap leading-relaxed text-slate-300">
                 {buildRenderDiagnosticReport(diagnosticInfo, {

@@ -3,7 +3,7 @@ import path from 'path';
 import os from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { AlcoEditingProject, SceneEditPlan, RenderFailedStage, RenderParityDiagnostics, SoundEffectType } from '../types';
+import { AlcoEditingProject, AuditCheckStatus, SceneEditPlan, RenderFailedStage, RenderParityDiagnostics, SoundEffectType, StructuredQaFailureItem } from '../types';
 import type { VisualTreatmentPlan } from '../visualTreatments/types';
 import { enrichSceneWithDecisionEngine, selectSfxPurposeForScene, selectSfxNameForPurpose, getSfxDensityLimit, selectSfxForScene, selectBestSfxLayerForScene } from '../engine/decisionEngine';
 import { SFX_CONFIGS, INTERNAL_LAYER_CONFIGS, getLayerTiming, SHARED_MAPPING_VERSION } from '../utils/sharedMediaMapping';
@@ -74,6 +74,12 @@ export interface ServerRenderDiagnostics {
   isSyntheticLooking?: boolean;
   sampledFrameCount?: number;
   validationPassed?: boolean;
+  encodingSucceeded?: boolean;
+  technicalValidationPassed?: boolean;
+  outputValidationPassed?: boolean;
+  creativeApprovalPassed?: boolean;
+  finalExportApproved?: boolean;
+  qaFailureDetails?: StructuredQaFailureItem[];
   sourceWidth?: number;
   sourceHeight?: number;
   sourceFps?: number;
@@ -724,6 +730,8 @@ export function generateAssSubtitles(
   typographyRenderedCount: number;
   motionGraphicRenderedCount: number;
   dataCardRenderedCount: number;
+  visualTreatmentRenderedCount: number;
+  captionEventsCount: number;
   hookTypographyRendered: boolean;
   hookText: string;
   hookSafeZone: 'top_safe' | 'mid_safe' | 'face_protected';
@@ -742,6 +750,8 @@ export function generateAssSubtitles(
   let typographyRenderedCount = 0;
   let motionGraphicRenderedCount = 0;
   let dataCardRenderedCount = 0;
+  let visualTreatmentRenderedCount = 0;
+  let captionEventsCount = 0;
   let hookTypographyRendered = false;
   let hookText = '';
   let hookSafeZone: 'top_safe' | 'mid_safe' | 'face_protected' = 'top_safe';
@@ -807,6 +817,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       typographyRenderedCount,
       motionGraphicRenderedCount,
       dataCardRenderedCount,
+      visualTreatmentRenderedCount,
+      captionEventsCount,
       hookTypographyRendered,
       hookText,
       hookSafeZone,
@@ -884,6 +896,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       : null;
     if (visualTreatmentEvent) {
       ass += visualTreatmentEvent.event;
+      visualTreatmentRenderedCount++;
       if (visualTreatmentEvent.bucket === 'data_card') {
         dataCardRenderedCount++;
       } else if (visualTreatmentEvent.bucket === 'motion_graphic') {
@@ -1059,6 +1072,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       }
 
       ass += `Dialogue: 0,${formatAssTime(absoluteChunkStart)},${formatAssTime(absoluteChunkEnd)},${styleName},,0,0,0,,${assPosPrefix}${assText}\n`;
+      captionEventsCount++;
     });
   });
 
@@ -1067,6 +1081,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     typographyRenderedCount,
     motionGraphicRenderedCount,
     dataCardRenderedCount,
+    visualTreatmentRenderedCount,
+    captionEventsCount,
     hookTypographyRendered,
     hookText,
     hookSafeZone,
@@ -3043,22 +3059,127 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       const firstSceneContractHeadline = req.project.scenes?.[0]?.finalRenderContract?.headline;
       const hasHookInProj = firstSceneContractHeadline
         ? Boolean(firstSceneContractHeadline.render && firstSceneContractHeadline.spatialPlacement !== 'suppressed')
-        : req.project.scenes?.some((s, idx) => idx === 0 && ((s as any).hookText || s.headline || s.key_phrase || s.caption));
-      hookVisibleInSampledFrames = hasHookInProj ? (assResult.hookHeadlineVisible || assResult.hookTypographyRendered) : true;
+        : Boolean(req.project.scenes?.[0] && shouldRenderUpperHeadline(req.project.scenes[0]));
+      hookVisibleInSampledFrames = hasHookInProj
+        ? Boolean(assResult.hookHeadlineVisible || assResult.hookTypographyRendered)
+        : true;
 
-      const hasCaptionsInProj = req.project.scenes?.some(s => s.caption && s.caption.trim().length > 0);
-      captionVisibleInSampledFrames = hasCaptionsInProj;
+      const hasCaptionsInProj = Boolean(
+        req.project.scenes?.some(
+          (s) =>
+            s.finalRenderContract?.captions?.render !== false &&
+            s.role !== 'continuation' &&
+            s.caption &&
+            s.caption.trim().length > 0
+        )
+      );
+      const captionAssRendered = hasCaptionsInProj ? (assResult.captionEventsCount || 0) > 0 : true;
+      // Only confirm ASS subtitle burn-in generation here; pixel-level text OCR on frames is reported honestly as NOT_VERIFIED.
+      captionVisibleInSampledFrames = captionAssRendered;
 
-      const hasBrollPlanned = req.project.scenes?.some(s => (s.broll && s.broll.sourceUrl) || (['typography', 'motion_graphic', 'data_card'].includes(s.brollFormat || '') && shouldRenderInternalLayer(s.brollFormat || '', shouldRenderUpperHeadline(s), s)));
-      brollVisibleInSampledFrames = hasBrollPlanned ? (brollOverlayApplied || typographyRenderedCount > 0 || motionGraphicRenderedCount > 0 || (assResult.dataCardRenderedCount || 0) > 0) : true;
+      const visualTreatmentRenderedCount = assResult.visualTreatmentRenderedCount || 0;
+      const contractRequiredCounts = (scenes || []).reduce(
+        (acc, s) => {
+          const hasContract = Boolean(s.finalRenderContract);
+          const contractHeadline = s.finalRenderContract?.headline;
+          const upperActive = contractHeadline
+            ? Boolean(contractHeadline.render && contractHeadline.spatialPlacement !== 'suppressed')
+            : shouldRenderUpperHeadline(s);
 
-      overlayRiskDetected = designAudit.hookCaptionCollision || !designAudit.platformSafeZonePassed || !designAudit.subjectSafeZonePassed || designAudit.captionBoxTooHeavy || designAudit.captionLooksTooLong || (Boolean(hasHookInProj) && designAudit.hookLooksTooSmall) || staticFrameRisk;
+          // 1. Approved internalVisualLayer (contract-first; intentionally suppressed layers are NOT required)
+          if (hasContract) {
+            const cInt = s.finalRenderContract?.internalVisualLayer;
+            if (cInt?.render && cInt.spatialPlacement !== 'suppressed') {
+              const cText = (cInt.content || getPublicHeadline(s) || '').trim();
+              if (cText) {
+                if (cInt.brollFormat === 'typography') acc.typography++;
+                else if (cInt.brollFormat === 'motion_graphic') acc.motion_graphic++;
+                else if (cInt.brollFormat === 'data_card') acc.data_card++;
+              }
+            }
+            const cVt = s.finalRenderContract?.visualTreatment;
+            if (cVt?.render && cVt.spatialPlacement !== 'suppressed' && cVt.plan) {
+              const vtDur = Math.max(0.8, Math.min(cVt.plan.duration || ((s.end || 0) - (s.start || 0)), (s.end || 0) - (s.start || 0)));
+              if ((cVt.startAfterSec || 0) + vtDur > (cVt.startAfterSec || 0) + 0.3) {
+                const bucket = getVisualTreatmentCounterBucket(cVt.plan);
+                if (bucket === 'data_card') acc.data_card++;
+                else if (bucket === 'motion_graphic') acc.motion_graphic++;
+                else acc.typography++;
+                acc.visualTreatment++;
+              }
+            }
+          } else {
+            const fmt = s.brollFormat || '';
+            if ((fmt === 'typography' || fmt === 'motion_graphic' || fmt === 'data_card') && shouldRenderInternalLayer(fmt, upperActive, s)) {
+              const fallbackText = getPublicHeadline(s).trim();
+              if (fallbackText) {
+                if (fmt === 'typography') acc.typography++;
+                else if (fmt === 'motion_graphic') acc.motion_graphic++;
+                else acc.data_card++;
+              }
+            }
+            if (s.visual_treatment) {
+              const bucket = getVisualTreatmentCounterBucket(s.visual_treatment);
+              if (bucket === 'data_card') acc.data_card++;
+              else if (bucket === 'motion_graphic') acc.motion_graphic++;
+              else acc.typography++;
+              acc.visualTreatment++;
+            }
+          }
 
-      finalFrameAuditPassed = !frameSamplingFailed && visualChangeDetectedByPixelDiff && !overlayRiskDetected && hookVisibleInSampledFrames && captionVisibleInSampledFrames && brollVisibleInSampledFrames && previewFinalTalkingHeadMatched;
+          if (s.broll && s.broll.sourceUrl) {
+            acc.externalBroll++;
+          }
+          return acc;
+        },
+        { typography: 0, motion_graphic: 0, data_card: 0, visualTreatment: 0, externalBroll: 0 }
+      );
+
+      const hasApprovedVisualLayers =
+        contractRequiredCounts.externalBroll > 0 ||
+        contractRequiredCounts.typography > 0 ||
+        contractRequiredCounts.motion_graphic > 0 ||
+        contractRequiredCounts.data_card > 0;
+      const totalRenderedInternalCount =
+        typographyRenderedCount + motionGraphicRenderedCount + (assResult.dataCardRenderedCount || 0);
+      const totalRequiredInternalCount =
+        contractRequiredCounts.typography + contractRequiredCounts.motion_graphic + contractRequiredCounts.data_card;
+      const externalBrollOk =
+        contractRequiredCounts.externalBroll === 0 ||
+        brollOverlayApplied ||
+        !req.project.user_proof_assets ||
+        req.project.user_proof_assets.length === 0;
+      const internalLayersOk = totalRenderedInternalCount >= totalRequiredInternalCount;
+      brollVisibleInSampledFrames = hasApprovedVisualLayers ? (externalBrollOk && internalLayersOk) : true;
+
+      overlayRiskDetected =
+        designAudit.hookCaptionCollision ||
+        !designAudit.platformSafeZonePassed ||
+        !designAudit.subjectSafeZonePassed ||
+        designAudit.captionBoxTooHeavy ||
+        designAudit.captionLooksTooLong ||
+        !designAudit.captionTimingValidationPassed ||
+        !designAudit.duplicateUpperText ||
+        (Boolean(hasHookInProj) && designAudit.hookLooksTooSmall) ||
+        staticFrameRisk;
+
+      finalFrameAuditPassed =
+        !frameSamplingFailed &&
+        visualChangeDetectedByPixelDiff &&
+        !overlayRiskDetected &&
+        hookVisibleInSampledFrames &&
+        captionVisibleInSampledFrames &&
+        brollVisibleInSampledFrames &&
+        previewFinalTalkingHeadMatched;
+
+      // Persist required counts on outer scope via closure mutation
+      (req as any).__contractRequiredCounts = contractRequiredCounts;
+      (req as any).__captionAssRendered = captionAssRendered;
+      (req as any).__hasHookInProj = hasHookInProj;
 
       const qaReasons: string[] = [];
       qaReasons.push(`Sampled ${extractedFramePaths.length}/${sampledFrameTimestamps.length} frames (${rawFrameBufferCount}/${expectedRawFrameBufferCount} raw buffers).`);
-      
+
       if (frameSamplingFailed) {
         qaReasons.push(frameSamplingFailureReason);
       } else {
@@ -3067,20 +3188,23 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
 
       if (staticFrameRisk) qaReasons.push('Static frame risk detected (insufficient pixel delta).');
       if (!previewFinalTalkingHeadMatched) qaReasons.push(`Talking-head parity mismatch: ${talkingHeadParityReason}.`);
-      if (hasHookInProj && !hookVisibleInSampledFrames) qaReasons.push('Hook headline not visible in sampled frames.');
-      if (hasCaptionsInProj && !captionVisibleInSampledFrames) qaReasons.push('Captions not visible in sampled frames.');
-      if (hasBrollPlanned && !brollVisibleInSampledFrames) qaReasons.push('Planned B-roll / overlay missing.');
-      if (designAudit.hookCaptionCollision) qaReasons.push('Hook-caption spatial collision.');
+      if (hasHookInProj && !hookVisibleInSampledFrames) qaReasons.push('Approved hook headline not generated in ASS layer.');
+      if (hasCaptionsInProj && !captionAssRendered) qaReasons.push('Approved captions missing from ASS subtitle events.');
+      if (hasApprovedVisualLayers && !brollVisibleInSampledFrames) qaReasons.push('Approved visual overlay layer missing in rendered output.');
+      if (designAudit.hookCaptionCollision) qaReasons.push('Spatial collision detected between active visual layers.');
+      if (!designAudit.platformSafeZonePassed) qaReasons.push('Platform safe zone violation detected.');
+      if (!designAudit.subjectSafeZonePassed) qaReasons.push('Subject/head safe zone violation detected.');
       if (designAudit.captionBoxTooHeavy) qaReasons.push('Heavy caption box detected.');
-      if (designAudit.captionLooksTooLong) qaReasons.push('Caption chunks exceed length limit.');
+      if (designAudit.captionLooksTooLong || !designAudit.captionTimingValidationPassed) qaReasons.push('Caption timing or readability violation detected.');
+      if (hasHookInProj && (designAudit.hookLooksTooSmall || !designAudit.previewFinalHookSizeMatched)) qaReasons.push('Hook typography size/scale check failed.');
 
       if (finalFrameAuditPassed) {
-        qaReasons.push('Dynamic motion, clean floating overlays, and 0 collisions verified.');
-        visualQAConfidenceReason = 'Full frame sampling + raw RGB pixel-difference calculations passed with motion parity.';
+        qaReasons.push('Dynamic motion, ASS contract overlays, and 0 collisions verified (pixel-level text OCR not run).');
+        visualQAConfidenceReason = 'Frame sampling + RGB pixel-diff motion audit + ASS contract checks passed (pixel-level OCR verification: NOT_VERIFIED).';
       } else {
         visualQAConfidenceReason = frameSamplingFailed
           ? 'Frame sampling failed to extract sufficient buffers for QA.'
-          : 'Frame QA flagged potential motion, parity, or overlay risks.';
+          : 'Frame QA flagged blocking contract, spatial, caption, or motion failure(s).';
       }
 
       finalVisualQAReason = qaReasons.join(' ');
@@ -3107,12 +3231,249 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       hookCaptionCollision: designAudit.hookCaptionCollision,
     });
 
-    if (validationPassed && (!finalFrameAuditPassed || frameSamplingFailed || !previewFinalTalkingHeadMatched || designAudit.hookCaptionCollision || designAudit.captionLooksTooLong || (!previewFinalSfxMatched && approvedSfx.length > 0) || !creativeAudit.passed)) {
+    const contractRequiredCounts = (req as any).__contractRequiredCounts || {
+      typography: 0,
+      motion_graphic: 0,
+      data_card: 0,
+      visualTreatment: 0,
+      externalBroll: 0,
+    };
+    const captionAssRendered: boolean = (req as any).__captionAssRendered !== false;
+    const hasHookInProj: boolean = Boolean((req as any).__hasHookInProj);
+    const visualTreatmentRenderedCount = assResult.visualTreatmentRenderedCount || 0;
+
+    const reqTypo = contractRequiredCounts.typography;
+    const reqMg = contractRequiredCounts.motion_graphic;
+    const reqDc = contractRequiredCounts.data_card;
+    const reqExternalBroll = contractRequiredCounts.externalBroll;
+    const dataCardActualCount = assResult.dataCardRenderedCount || 0;
+
+    const internalLayerParityPassed =
+      (reqTypo === 0 || typographyRenderedCount >= reqTypo) &&
+      (reqMg === 0 || motionGraphicRenderedCount >= reqMg) &&
+      (reqDc === 0 || dataCardActualCount >= reqDc);
+    const externalBrollParityPassed =
+      brollFailedReasons.length === 0 &&
+      (reqExternalBroll === 0 || brollOverlayApplied || !req.project.user_proof_assets || req.project.user_proof_assets.length === 0);
+
+    // Build structured blocking QA failure items covering all 13 required conditions
+    const qaFailureDetails: StructuredQaFailureItem[] = [];
+
+    // 1. Caption timing
+    if (!designAudit.captionTimingValidationPassed) {
+      scenes.forEach((sc) => {
+        const tv = validateSceneCaptionTiming(sc);
+        if (tv.intervalViolations.length > 0 || tv.durationViolations.length > 0) {
+          qaFailureDetails.push({
+            sceneId: sc.id,
+            layer: 'caption_timing',
+            expectedCondition: 'Valid speech timing offsets and <= 3.5s estimated single/multi-word chunk duration',
+            actualCondition: `durationViolations=${tv.durationViolations.length}, intervalViolations=${tv.intervalViolations.length}`,
+            failureReason: [
+              ...tv.intervalViolations.map((v) => v.reason),
+              ...tv.durationViolations.map((v) => `Estimated caption "${v.text}" spans ${v.durationSec.toFixed(1)}s (> 3.5s limit)`),
+            ].join('; '),
+          });
+        }
+      });
+    }
+
+    // 2. Caption readability
+    if (designAudit.captionLooksTooLong || designAudit.captionBoxTooHeavy || !captionAssRendered) {
+      qaFailureDetails.push({
+        layer: 'caption_readability',
+        expectedCondition: 'Captions ASS rendered cleanly, <= 5 words/chunk, <= 2 lines, no heavy opaque box',
+        actualCondition: `assRendered=${captionAssRendered}, tooLong=${designAudit.captionLooksTooLong}, heavyBox=${designAudit.captionBoxTooHeavy}`,
+        failureReason: !captionAssRendered
+          ? 'Approved project captions produced 0 ASS dialogue events.'
+          : designAudit.longCaptionChunks.length > 0
+          ? designAudit.longCaptionChunks[0]
+          : designAudit.captionBoxAuditReason,
+      });
+    }
+
+    // 3. Hook visibility (contract-aware: NOT_APPLICABLE when suppressed)
+    if (hasHookInProj && (!hookVisibleInSampledFrames || !designAudit.previewFinalHookMatched)) {
+      qaFailureDetails.push({
+        sceneId: scenes[0]?.id,
+        layer: 'headline_visibility',
+        expectedCondition: `Approved headline "${scenes[0]?.finalRenderContract?.headline?.text || getPublicHeadline(scenes[0])}" visible in ASS events`,
+        actualCondition: `assVisible=${hookVisibleInSampledFrames}, actualText="${assResult.hookText || ''}"`,
+        failureReason: 'Approved hook headline was not rendered or mismatched contract headline text.',
+      });
+    } else if (!hasHookInProj && designAudit.hookVisibilityStatus === 'FAIL') {
+      qaFailureDetails.push({
+        sceneId: scenes[0]?.id,
+        layer: 'headline_visibility',
+        expectedCondition: 'Suppressed headline must not render in ASS output',
+        actualCondition: `actualText="${assResult.hookText || ''}"`,
+        failureReason: 'Headline was intentionally suppressed in contract but rendered by ASS output.',
+      });
+    }
+
+    // 4. Hook size / scale (contract-aware: skipped when suppressed)
+    if (hasHookInProj && (designAudit.hookLooksTooSmall || !designAudit.previewFinalHookSizeMatched)) {
+      qaFailureDetails.push({
+        sceneId: scenes[0]?.id,
+        layer: 'headline_size',
+        expectedCondition: 'Hook font size >= 64pt ASS and preview/final scale delta <= 15%',
+        actualCondition: `fontPt=${assResult.hookFontSize}, delta=${designAudit.hookSizeDeltaPercent}%`,
+        failureReason: designAudit.hookLooksTooSmall
+          ? `Hook font size too small (${assResult.hookFontSize}pt < 64pt minimum).`
+          : `Hook scale parity delta ${designAudit.hookSizeDeltaPercent}% exceeds 15% limit.`,
+      });
+    }
+
+    // 5. Platform safe zone
+    if (!designAudit.platformSafeZonePassed) {
+      qaFailureDetails.push({
+        layer: 'platform_safe_zone',
+        expectedCondition: 'All approved overlays inside 9:16 Meta/TikTok/Reels platform safe zone',
+        actualCondition: 'platformSafeZonePassed=false',
+        failureReason: designAudit.metaAdsSafeZoneReason || 'Approved overlay exceeds platform safe zone boundaries.',
+      });
+    }
+
+    // 6. Subject safe zone
+    if (!designAudit.subjectSafeZonePassed || designAudit.faceOverlayCollisionDetected) {
+      qaFailureDetails.push({
+        layer: 'subject_safe_zone',
+        expectedCondition: '0 intersection between approved overlays and protected subject/head region',
+        actualCondition: `subjectSafeZonePassed=${designAudit.subjectSafeZonePassed}, hookBlockedByFace=${assResult.hookBlockedByFace}`,
+        failureReason: designAudit.metaAdsSafeZoneReason || 'Overlay intersects heuristic protected head/subject region.',
+      });
+    }
+
+    // 7. Spatial collision & single upper-text layer
+    if (designAudit.hookCaptionCollision || !designAudit.duplicateUpperText) {
+      qaFailureDetails.push({
+        layer: 'spatial_collision',
+        expectedCondition: '0 spatial overlap between active headline, visual treatment, internal layer, and reserved caption region',
+        actualCondition: `collision=${designAudit.hookCaptionCollision}, duplicateUpperText=${!designAudit.duplicateUpperText}`,
+        failureReason: !designAudit.duplicateUpperText
+          ? designAudit.duplicateUpperTextReason
+          : designAudit.parityFailureReasons.find((r) => r.toLowerCase().includes('spatial') || r.toLowerCase().includes('overlap')) || 'Active visual layers collide spatially.',
+      });
+    }
+
+    // 8. Approved visual layer missing (contract-aware: suppressed layers NEVER fail)
+    if (reqTypo > 0 && typographyRenderedCount < reqTypo) {
+      qaFailureDetails.push({
+        layer: 'typography_layer',
+        expectedCondition: `Render ${reqTypo} contract-approved typography layer(s)`,
+        actualCondition: `rendered=${typographyRenderedCount}`,
+        failureReason: `Contract-approved typography required in ${reqTypo} scene(s) but rendered ${typographyRenderedCount}.`,
+      });
+    }
+    if (reqMg > 0 && motionGraphicRenderedCount < reqMg) {
+      qaFailureDetails.push({
+        layer: 'motion_graphic_layer',
+        expectedCondition: `Render ${reqMg} contract-approved motion graphic layer(s)`,
+        actualCondition: `rendered=${motionGraphicRenderedCount}`,
+        failureReason: `Contract-approved motion graphic required in ${reqMg} scene(s) but rendered ${motionGraphicRenderedCount}.`,
+      });
+    }
+    if (reqDc > 0 && dataCardActualCount < reqDc) {
+      qaFailureDetails.push({
+        layer: 'data_card_layer',
+        expectedCondition: `Render ${reqDc} contract-approved data card layer(s)`,
+        actualCondition: `rendered=${dataCardActualCount}`,
+        failureReason: `Contract-approved data card required in ${reqDc} scene(s) but rendered ${dataCardActualCount}.`,
+      });
+    }
+    if (!externalBrollParityPassed) {
+      qaFailureDetails.push({
+        layer: 'external_broll',
+        expectedCondition: `Render ${reqExternalBroll} approved external B-roll overlay(s)`,
+        actualCondition: `brollOverlayApplied=${brollOverlayApplied}, failed=${brollFailedReasons.length}`,
+        failureReason: brollFailedReasons[0] || `Planned B-roll asset missing in final composite.`,
+      });
+    }
+
+    // 9. Talking-head parity
+    if (!previewFinalTalkingHeadMatched) {
+      qaFailureDetails.push({
+        layer: 'talking_head_parity',
+        expectedCondition: 'Preview and final talking-head motion/eyeline delta <= 0.001',
+        actualCondition: `delta=${talkingHeadParityDelta}, matched=false`,
+        failureReason: talkingHeadParityReason,
+      });
+    }
+
+    // 10. SFX parity
+    if (approvedSfx.length > 0 && !previewFinalSfxMatched) {
+      qaFailureDetails.push({
+        layer: 'sfx_parity',
+        expectedCondition: `${approvedSfx.length} approved SFX cue(s) matched and mixed into audio bus`,
+        actualCondition: `rendered=${renderedSfx.length}, matched=false`,
+        failureReason: previewFinalSfxMatchReason || 'Approved SFX cues dropped or timing mismatched.',
+      });
+    }
+
+    // 11. Frame sampling
+    if (frameSamplingFailed) {
+      qaFailureDetails.push({
+        layer: 'frame_sampling',
+        expectedCondition: '>= 2 raw RGB24 frame buffers extracted from encoded MP4',
+        actualCondition: `rawFrameBufferCount=${rawFrameBufferCount}`,
+        failureReason: frameSamplingFailureReason || 'Insufficient raw frame buffers extracted for verification.',
+      });
+    }
+
+    // 12. Static frame risk
+    if (!frameSamplingFailed && (staticFrameRisk || !visualChangeDetectedByPixelDiff)) {
+      qaFailureDetails.push({
+        layer: 'static_frame_risk',
+        expectedCondition: 'Pairwise RGB frame diff avg >= 0.8% and min >= 0.2%',
+        actualCondition: `avg=${averageFrameDifference}%, min=${minFrameDifference}%`,
+        failureReason: `Static frame risk detected across sampled timestamps (avg=${averageFrameDifference}%, min=${minFrameDifference}%).`,
+      });
+    }
+
+    // 13. Creative Quality Gate
+    if (!creativeAudit.passed) {
+      const highRec = creativeAudit.recommendations?.find((r) => r.severity === 'high');
+      qaFailureDetails.push({
+        sceneId: highRec?.sceneId,
+        layer: 'creative_quality_gate',
+        expectedCondition: 'Creative Quality Gate overall score >= threshold with 0 high-severity blockers',
+        actualCondition: `score=${creativeAudit.overallScore}/100, grade=${creativeAudit.grade}, passed=false`,
+        failureReason: highRec ? `${highRec.title}: ${highRec.description}` : `Creative Quality Gate blocked export (Score ${creativeAudit.overallScore}/100, Grade ${creativeAudit.grade}).`,
+      });
+    }
+
+    // Separate technical encoding/output validation from creative QA approval
+    const encodingSucceeded = Boolean(outputProbe.hasVideo && outputProbe.frameCount > 0);
+    const technicalValidationPassed = validationPassed;
+    const hasBlockingQaFailure =
+      qaFailureDetails.length > 0 ||
+      !finalFrameAuditPassed ||
+      frameSamplingFailed ||
+      !previewFinalTalkingHeadMatched ||
+      designAudit.hookCaptionCollision ||
+      designAudit.captionLooksTooLong ||
+      !designAudit.captionTimingValidationPassed ||
+      (!previewFinalSfxMatched && approvedSfx.length > 0) ||
+      !creativeAudit.passed ||
+      !internalLayerParityPassed ||
+      !externalBrollParityPassed;
+    const creativeApprovalPassed = !hasBlockingQaFailure;
+    const finalExportApproved = encodingSucceeded && technicalValidationPassed && creativeApprovalPassed;
+
+    if (technicalValidationPassed && !creativeApprovalPassed) {
       validationPassed = false;
-      failureReason = `Quality Gate Unqualified: ${finalVisualQAReason} (Creative Score: ${creativeAudit.overallScore}/100, SFX Parity: ${previewFinalSfxMatched ? 'PASS' : 'FAIL'}, Frame QA: ${finalFrameAuditPassed ? 'PASS' : 'FAIL'})`;
+      const summaryReasons = qaFailureDetails.length > 0
+        ? qaFailureDetails
+            .slice(0, 3)
+            .map((item) => `${item.sceneId !== undefined ? `Scene ${item.sceneId} ` : ''}[${item.layer}]: ${item.failureReason}`)
+            .join(' | ')
+        : finalVisualQAReason;
+      failureReason = summaryReasons;
       failedStage = 'final_export_readiness_audit';
-      technicalDetail = `Export audit failed. SamplingFailed: ${frameSamplingFailed}, THMatched: ${previewFinalTalkingHeadMatched}, Collision: ${designAudit.hookCaptionCollision}, CaptionTooLong: ${designAudit.captionLooksTooLong}, StaticRisk: ${staticFrameRisk}, SFXMatched: ${previewFinalSfxMatched}, CreativeGatePassed: ${creativeAudit.passed}, CreativeScore: ${creativeAudit.overallScore}.`;
-      recommendedFix = 'Perbaiki ukuran/posisi caption, headline hook, atau sinkronisasi SFX dan B-roll sebelum export final.';
+      technicalDetail = `Encoding=${encodingSucceeded}, TechnicalValidation=${technicalValidationPassed}, CreativeApproval=${creativeApprovalPassed}, Failures=${qaFailureDetails.map((d) => `${d.layer}:${d.actualCondition}`).join(', ')}`;
+      recommendedFix = qaFailureDetails[0]?.layer
+        ? `Perbaiki kegagalan pada ${qaFailureDetails[0].layer}: ${qaFailureDetails[0].failureReason}`
+        : 'Perbaiki kondisi blocking pada Frame QA / Creative Quality Gate sebelum export final.';
     }
 
     const contractSceneTrace = scenes.map((scene, idx) => {
@@ -3341,9 +3702,37 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         sceneTrace: contractSceneTrace,
       },
       ffmpegAvailable: true,
-      encodingSucceeded: Boolean(outputProbe.hasVideo && outputProbe.frameCount > 0),
-      outputValidationPassed: validationPassed,
-      finalExportApproved: validationPassed && creativeAudit.passed && finalFrameAuditPassed,
+      encodingSucceeded,
+      outputValidationPassed: technicalValidationPassed,
+      technicalValidationPassed,
+      creativeApprovalPassed,
+      finalExportApproved,
+      encodingStatus: encodingSucceeded ? 'SUCCESS' : 'FAILED',
+      outputValidationStatus: technicalValidationPassed ? 'PASS' : 'FAIL',
+      qaFailureDetails: qaFailureDetails.length > 0 ? qaFailureDetails : undefined,
+      hookVisibilityStatus: designAudit.hookVisibilityStatus,
+      hookSizeStatus: designAudit.hookSizeStatus,
+      hookScaleParityStatus: designAudit.hookScaleParityStatus,
+      hookSpacingStatus: designAudit.hookSpacingStatus,
+      internalLayerStatus: designAudit.internalLayerStatus,
+      visualTreatmentRequiredCount: contractRequiredCounts.visualTreatment,
+      visualTreatmentRenderedCount,
+      captionAssRendered,
+      captionActualVisualStatus: scenes.some((s) => s.caption && s.caption.trim().length > 0)
+        ? 'NOT_VERIFIED'
+        : 'PASS',
+      contractDecisionVerified:
+        legacyFallbackSceneIds.length === 0 &&
+        visualTreatmentContractMatch &&
+        motionContractMatch &&
+        sfxContractMatch &&
+        restraintContractMatch,
+      rendererExecutionVerified: encodingSucceeded && assResult.ass.includes('[Events]'),
+      actualVisualVerificationStatus: frameSamplingFailed
+        ? 'NOT_VERIFIED'
+        : (!visualChangeDetectedByPixelDiff || staticFrameRisk)
+        ? 'FAIL'
+        : 'NOT_VERIFIED',
       decisionParityStatus:
         legacyFallbackSceneIds.length === 0 &&
         visualTreatmentContractMatch &&
@@ -3357,7 +3746,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         : finalFrameAuditPassed && previewFinalTalkingHeadMatched && !designAudit.hookCaptionCollision && designAudit.platformSafeZonePassed && designAudit.subjectSafeZonePassed
         ? 'PASS'
         : 'FAIL',
-      finalExportReadinessStatus: validationPassed && creativeAudit.passed && finalFrameAuditPassed ? 'APPROVED' : 'BLOCKED',
+      finalExportReadinessStatus: finalExportApproved ? 'APPROVED' : 'BLOCKED',
       sfxSurvivalTrace: {
         aiSfxIntentCount: scenes.filter((scene) => scene.aiCreativeIntent?.sfxIntent && scene.aiCreativeIntent.sfxIntent !== 'none').length,
         approvedSfxContractCount: approvedSfxContractScenes.length,
@@ -3529,88 +3918,78 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       assetUsedPerScene: scenes.map((s, idx) => `Scene ${idx + 1}: ${s.broll?.title || s.visual_evidence?.title || 'None'}`).join(', '),
       brollFormatPerScene,
       externalAssetUsed: ((req.project.user_proof_assets?.length || 0) > 0 && brollOverlayApplied) ? 'yes' : 'no',
-      internalVisualLayerUsed: scenes.some(s => s.brollFormat === 'motion_graphic')
-        ? 'motion_graphic'
-        : scenes.some(s => s.brollFormat === 'typography')
-        ? 'typography'
-        : scenes.some(s => s.brollFormat === 'data_card')
-        ? 'data_card'
-        : 'none',
+      internalVisualLayerUsed: (() => {
+        const activeInt = scenes.find((s) =>
+          s.finalRenderContract
+            ? Boolean(s.finalRenderContract.internalVisualLayer?.render && s.finalRenderContract.internalVisualLayer.spatialPlacement !== 'suppressed')
+            : ['typography', 'motion_graphic', 'data_card'].includes(s.brollFormat || '')
+        );
+        if (activeInt?.finalRenderContract?.internalVisualLayer?.brollFormat) {
+          return activeInt.finalRenderContract.internalVisualLayer.brollFormat as 'typography' | 'motion_graphic' | 'data_card';
+        }
+        return (activeInt?.brollFormat as 'typography' | 'motion_graphic' | 'data_card') || 'none';
+      })(),
       blockedGenericBroll: 'yes',
       blockedReason: (!req.project.user_proof_assets || req.project.user_proof_assets.length === 0)
         ? 'Strict user-asset-only policy active (no stock footage allowed)'
         : 'Generic stock B-roll permanently disabled',
-      previewInternalLayerCount: (scenes || []).filter(
-        (s: any) => shouldRenderInternalLayer(s.brollFormat || '', shouldRenderUpperHeadline(s), s) && (s.brollFormat === 'typography' || s.brollFormat === 'motion_graphic' || s.brollFormat === 'data_card')
-      ).length,
-      finalInternalLayerCount: typographyRenderedCount + motionGraphicRenderedCount + (assResult.dataCardRenderedCount || 0),
-      requiredTypographyCount: (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length,
+      previewInternalLayerCount: reqTypo + reqMg + reqDc,
+      finalInternalLayerCount: typographyRenderedCount + motionGraphicRenderedCount + dataCardActualCount,
+      requiredTypographyCount: reqTypo,
       renderedTypographyCount: typographyRenderedCount,
-      requiredMotionGraphicCount: (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length,
+      requiredMotionGraphicCount: reqMg,
       renderedMotionGraphicCount: motionGraphicRenderedCount,
-      requiredDataCardCount: (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length,
-      renderedDataCardCount: assResult.dataCardRenderedCount || 0,
-      internalLayerParityPassed: (
-        ((scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length === 0 || typographyRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length) &&
-        ((scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length === 0 || motionGraphicRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length) &&
-        ((scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length === 0 || (assResult.dataCardRenderedCount || 0) >= (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length)
-      ),
-      externalBrollParityPassed: brollFailedReasons.length === 0 && (
-        (scenes || []).filter((s: any) => s.broll && s.broll.sourceUrl).length === 0 ||
-        brollOverlayApplied ||
-        (!req.project.user_proof_assets || req.project.user_proof_assets.length === 0)
-      ),
+      requiredDataCardCount: reqDc,
+      renderedDataCardCount: dataCardActualCount,
+      internalLayerParityPassed,
+      externalBrollParityPassed,
       usedFallbackGraph,
-      typographyRenderedInFinal: (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length === 0
+      typographyRenderedInFinal: reqTypo === 0
         ? 'not_required'
-        : typographyRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length
+        : typographyRenderedCount >= reqTypo
         ? 'rendered'
         : 'missing',
-      motionGraphicRenderedInFinal: (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length === 0
+      motionGraphicRenderedInFinal: reqMg === 0
         ? 'not_required'
-        : motionGraphicRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length
+        : motionGraphicRenderedCount >= reqMg
         ? 'rendered'
         : 'missing',
-      dataCardRenderedInFinal: (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length === 0
+      dataCardRenderedInFinal: reqDc === 0
         ? 'not_required'
-        : (assResult.dataCardRenderedCount || 0) >= (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length
+        : dataCardActualCount >= reqDc
         ? 'rendered'
         : 'missing',
       dataCardSanitizationMode: (req.project as any).dataCardSanitizationMode || 'render_safety_first',
-      dataCardPreservedCount: (scenes || []).filter((s: any) => s.brollFormat === 'data_card').length,
+      dataCardPreservedCount: reqDc,
       dataCardDowngradedCount: (req.project as any).dataCardDowngradedCount || 0,
       dataCardDowngradeReasons: (req.project as any).dataCardDowngradeReasons || [],
       sharedMappingVersion: SHARED_MAPPING_VERSION,
       previewFinalSfxConfigMatched: allConfigsExist,
       previewFinalLayerConfigMatched: true,
       previewFinalParityStatus: (
-        (
-          ((scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length === 0 || typographyRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length) &&
-          ((scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length === 0 || motionGraphicRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length) &&
-          ((scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length === 0 || (assResult.dataCardRenderedCount || 0) >= (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length)
-        ) &&
+        internalLayerParityPassed &&
         brollFailedReasons.length === 0 &&
         !usedFallbackGraph &&
-        (
-          (scenes || []).filter((s: any) => s.broll && s.broll.sourceUrl).length === 0 ||
-          brollOverlayApplied ||
-          (!req.project.user_proof_assets || req.project.user_proof_assets.length === 0)
-        ) &&
-        previewFinalSfxMatched
+        externalBrollParityPassed &&
+        previewFinalSfxMatched &&
+        designAudit.hookVisibilityStatus !== 'FAIL' &&
+        designAudit.hookSizeStatus !== 'FAIL' &&
+        designAudit.hookScaleParityStatus !== 'FAIL' &&
+        designAudit.hookSpacingStatus !== 'FAIL' &&
+        !designAudit.hookCaptionCollision &&
+        designAudit.platformSafeZonePassed &&
+        designAudit.subjectSafeZonePassed
       ) ? 'passed' : 'failed',
       parityFailureReasons: (() => {
         const reasons: string[] = [];
-        const reqTypo = (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length;
         if (reqTypo > 0 && typographyRenderedCount < reqTypo) {
           reasons.push(`Typography required in ${reqTypo} scene(s) but rendered only ${typographyRenderedCount}`);
         }
-        const reqMg = (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length;
         if (reqMg > 0 && motionGraphicRenderedCount < reqMg) {
           reasons.push(`Motion graphic required in ${reqMg} scene(s) but rendered only ${motionGraphicRenderedCount}`);
         }
-        const reqDc = (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length;
-        if (reqDc > 0 && (assResult.dataCardRenderedCount || 0) < reqDc) {
-          reasons.push(`Data card required in ${reqDc} scene(s) but rendered only ${assResult.dataCardRenderedCount || 0}`);
+        if (reqDc > 0 && dataCardActualCount < reqDc) {
+          reasons.push(`Data card required in ${reqDc} scene(s) but rendered only ${dataCardActualCount}`);
         }
         if (usedFallbackGraph) {
           reasons.push(`Fallback FFmpeg graph was used, parity cannot be guaranteed: ${motionFallbackReason || 'Filtergraph error'}`);
@@ -3618,9 +3997,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         if (brollFailedReasons.length > 0) {
           brollFailedReasons.forEach(r => reasons.push(r));
         }
-        const plannedBroll = (scenes || []).filter((s: any) => s.broll && s.broll.sourceUrl).length;
-        if (plannedBroll > 0 && !brollOverlayApplied && (req.project.user_proof_assets?.length || 0) > 0) {
-          reasons.push(`B-roll asset planned for ${plannedBroll} scene(s) but no final overlay applied`);
+        if (reqExternalBroll > 0 && !brollOverlayApplied && (req.project.user_proof_assets?.length || 0) > 0) {
+          reasons.push(`B-roll asset planned for ${reqExternalBroll} scene(s) but no final overlay applied`);
         }
         if (!previewFinalSfxMatched && approvedSfx.length > 0) {
           reasons.push(`SFX Parity failed: ${previewFinalSfxMatchReason}`);
@@ -3642,11 +4020,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       finalSfxNames,
       previewSfxTiming,
       finalSfxTiming,
-      previewFinalInternalLayerMatched: (
-        ((scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length === 0 || typographyRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'typography' && shouldRenderInternalLayer('typography', shouldRenderUpperHeadline(s), s)).length) &&
-        ((scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length === 0 || motionGraphicRenderedCount >= (scenes || []).filter((s: any) => s.brollFormat === 'motion_graphic' && shouldRenderInternalLayer('motion_graphic', shouldRenderUpperHeadline(s), s)).length) &&
-        ((scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length === 0 || (assResult.dataCardRenderedCount || 0) >= (scenes || []).filter((s: any) => s.brollFormat === 'data_card' && shouldRenderInternalLayer('data_card', shouldRenderUpperHeadline(s), s)).length)
-      ),
+      previewFinalInternalLayerMatched: internalLayerParityPassed,
     };
 
     console.log(`[Server MP4 Render] Validation Result: ${validationPassed ? 'PASSED (100% Certified)' : `FAILED: ${failureReason} (${failedStage})`}`);
@@ -3689,6 +4063,12 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       isSyntheticLooking,
       sampledFrameCount,
       validationPassed,
+      encodingSucceeded,
+      technicalValidationPassed,
+      outputValidationPassed: technicalValidationPassed,
+      creativeApprovalPassed,
+      finalExportApproved,
+      qaFailureDetails: qaFailureDetails.length > 0 ? qaFailureDetails : undefined,
       sourceWidth: sourceProbe.width,
       sourceHeight: sourceProbe.height,
       sourceFps: sourceProbe.fps,

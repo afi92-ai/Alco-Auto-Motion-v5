@@ -61,11 +61,23 @@ export interface RendererCapabilityOverrides {
   strictParityMode?: boolean;
 }
 
+export interface RenderCertificationRuntimeOptions {
+  encodingSucceeded?: boolean;
+  outputFileValid?: boolean;
+  outputValidationPassed?: boolean;
+  mandatoryQualityPassed?: boolean;
+  finalApprovalGranted?: boolean;
+  actualVisualParityStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  verifiedAt?: string;
+  failureReason?: string;
+}
+
 export interface RenderCertificationOptions {
   rendererOverrides?: RendererCapabilityOverrides;
   strictParityMode?: boolean;
   targetDuration?: number;
   mp4RuntimeVerification?: Mp4RuntimeVerification;
+  runtimeResult?: RenderCertificationRuntimeOptions;
   generatedAt?: string;
 }
 
@@ -674,6 +686,23 @@ export function runRenderCertification(
   const issues: RenderCertificationIssue[] = [];
   const overrides = options?.rendererOverrides;
 
+  // Separate Contract Certification (pure project contracts/timeline/speech timestamps)
+  const contractIssues: RenderCertificationIssue[] = [
+    ...validateRendererContracts(scenes, options),
+    ...validateTimelineCertification(scenes, totalDuration),
+    ...validateAudioCertification({ ...project, output_audit: undefined }),
+  ];
+  const contractScoreSummary = calculateCertificationScore(contractIssues);
+  const hasContractPreviewErr = contractIssues.some(
+    (i) => (i.renderer === 'PREVIEW' || i.renderer === 'ALL') && (i.severity === 'BLOCKING' || i.severity === 'ERROR')
+  );
+  const hasContractCanvasErr = contractIssues.some(
+    (i) => (i.renderer === 'CANVAS' || i.renderer === 'ALL') && (i.severity === 'BLOCKING' || i.severity === 'ERROR')
+  );
+  const hasContractMp4Err = contractIssues.some(
+    (i) => (i.renderer === 'MP4' || i.renderer === 'ALL') && (i.severity === 'BLOCKING' || i.severity === 'ERROR')
+  );
+
   // 1. Renderer Contract Validation across scenes
   issues.push(...validateRendererContracts(scenes, options));
 
@@ -686,7 +715,8 @@ export function runRenderCertification(
   // 4. Output Quality Audit Aggregation
   issues.push(...validateOutputQualityCertification(project));
 
-  // 5. Check Native FFmpeg Binary Environment Status & Runtime Verification Truth
+  // 5. Evaluate Strict Runtime Truth & Verification
+  const runtimeOpt = options?.runtimeResult;
   let mp4RuntimeVerification: Mp4RuntimeVerification = options?.mp4RuntimeVerification || 'NOT_VERIFIED';
 
   // Fallback map legacy overrides if mp4RuntimeVerification was not explicitly supplied
@@ -698,13 +728,72 @@ export function runRenderCertification(
     }
   }
 
+  let encodingSucceededState: boolean | 'NOT_VERIFIED' = 'NOT_VERIFIED';
+  let outputValidationPassedState: boolean | 'NOT_VERIFIED' = 'NOT_VERIFIED';
+  let actualVisualParityState: 'PASS' | 'FAIL' | 'NOT_VERIFIED' = 'NOT_VERIFIED';
+  let finalExportApprovedState = false;
+  let runtimeStatus: 'NOT_VERIFIED' | 'VERIFIED' | 'FAILED' = 'NOT_VERIFIED';
+  let runtimeReason = '';
+
+  if (runtimeOpt) {
+    const encOk = runtimeOpt.encodingSucceeded === true && runtimeOpt.outputFileValid !== false;
+    // Invariant: if encoding failed, output validation & final approval CANNOT pass
+    const outValOk = encOk && runtimeOpt.outputValidationPassed === true;
+    const mandatoryQaOk = outValOk && runtimeOpt.mandatoryQualityPassed === true;
+    const finalApproved = encOk && outValOk && mandatoryQaOk && runtimeOpt.finalApprovalGranted === true;
+
+    encodingSucceededState = encOk;
+    outputValidationPassedState = outValOk;
+    actualVisualParityState = runtimeOpt.actualVisualParityStatus || (finalApproved ? 'PASS' : 'FAIL');
+    finalExportApprovedState = finalApproved;
+
+    if (finalApproved) {
+      runtimeStatus = 'VERIFIED';
+      mp4RuntimeVerification = 'VERIFIED';
+      runtimeReason = 'Encoding, output validation, and mandatory Quality Gate all approved.';
+    } else {
+      runtimeStatus = 'FAILED';
+      mp4RuntimeVerification = mp4RuntimeVerification === 'UNAVAILABLE' || mp4RuntimeVerification === 'PLACEHOLDER'
+        ? mp4RuntimeVerification
+        : 'NOT_VERIFIED';
+      runtimeReason = runtimeOpt.failureReason || (
+        !encOk
+          ? 'Encoding execution failed or produced invalid output file.'
+          : !outValOk
+          ? 'Technical output validation failed.'
+          : 'Mandatory Quality Gate or final export approval blocked export.'
+      );
+      issues.push({
+        code: !encOk ? 'RUNTIME_ENCODING_FAILED' : !outValOk ? 'RUNTIME_OUTPUT_VALIDATION_FAILED' : 'RUNTIME_QUALITY_GATE_BLOCKED',
+        severity: 'ERROR',
+        renderer: 'MP4',
+        category: 'OUTPUT',
+        message: runtimeReason,
+      });
+    }
+  } else if (mp4RuntimeVerification === 'VERIFIED') {
+    encodingSucceededState = true;
+    outputValidationPassedState = true;
+    actualVisualParityState = 'NOT_VERIFIED';
+    finalExportApprovedState = true;
+    runtimeStatus = 'VERIFIED';
+    runtimeReason = 'MP4 runtime verified';
+  } else {
+    encodingSucceededState = 'NOT_VERIFIED';
+    outputValidationPassedState = 'NOT_VERIFIED';
+    actualVisualParityState = 'NOT_VERIFIED';
+    finalExportApprovedState = false;
+    runtimeStatus = 'NOT_VERIFIED';
+    runtimeReason = 'MP4 runtime has not been verified';
+  }
+
   let mp4CertificationReason: string;
   let mp4Verified = false;
 
   switch (mp4RuntimeVerification) {
     case 'VERIFIED':
-      mp4Verified = true;
-      mp4CertificationReason = 'MP4 runtime verified';
+      mp4Verified = runtimeOpt ? finalExportApprovedState : true;
+      mp4CertificationReason = runtimeOpt ? runtimeReason : 'MP4 runtime verified';
       break;
     case 'UNAVAILABLE':
       mp4Verified = false;
@@ -731,12 +820,12 @@ export function runRenderCertification(
     case 'NOT_VERIFIED':
     default:
       mp4Verified = false;
-      mp4CertificationReason = 'MP4 runtime has not been verified';
+      mp4CertificationReason = runtimeOpt ? runtimeReason : 'MP4 runtime has not been verified';
       break;
   }
 
   // 6. Score & Status Calculation
-  const { score, status, blockingCount, warningCount, errorCount } = calculateCertificationScore(issues);
+  const { score, status, blockingCount, warningCount } = calculateCertificationScore(issues);
 
   // 7. Individual Renderer Passes
   const hasPreviewBlockingOrError = issues.some(
@@ -752,7 +841,7 @@ export function runRenderCertification(
   const previewPass = !hasPreviewBlockingOrError && blockingCount === 0;
   const canvasPass = !hasCanvasBlockingOrError && blockingCount === 0;
   // mp4Pass requires verified runtime truth AND zero blocking/error issues
-  const mp4Pass = mp4Verified && !hasMp4BlockingOrError && blockingCount === 0;
+  const mp4Pass = mp4Verified && !hasMp4BlockingOrError && blockingCount === 0 && (runtimeOpt ? finalExportApprovedState : true);
 
   // Parity Pass: true when all verified renderers agree and no parity-breaking error issues
   const hasParityIssues = issues.some(
@@ -833,7 +922,42 @@ export function runRenderCertification(
     capabilityMatrix,
     rendererVerification,
     mp4CertificationReason,
+    contractCertification: {
+      status: contractScoreSummary.status,
+      score: contractScoreSummary.score,
+      previewPass: !hasContractPreviewErr && contractScoreSummary.blockingCount === 0,
+      canvasPass: !hasContractCanvasErr && contractScoreSummary.blockingCount === 0,
+      mp4Pass: !hasContractMp4Err && contractScoreSummary.blockingCount === 0,
+      blockingIssueCount: contractScoreSummary.blockingCount,
+      warningCount: contractScoreSummary.warningCount,
+    },
+    runtimeCertification: {
+      status: runtimeStatus,
+      encodingSucceeded: encodingSucceededState,
+      outputValidationPassed: outputValidationPassedState,
+      actualVisualParityStatus: actualVisualParityState,
+      finalExportApproved: finalExportApprovedState,
+      verifiedAt: runtimeOpt?.verifiedAt || options?.generatedAt,
+      reason: runtimeReason,
+    },
   };
+}
+
+/**
+ * Pure pre-render readiness check based ONLY on Project Contract Certification.
+ * Missing post-render MP4 execution proof NEVER blocks starting a render.
+ */
+export function canStartPreRenderCertification(
+  report?: RenderCertificationReport | null
+): boolean {
+  if (!report) return true;
+  if (report.contractCertification) {
+    return (
+      report.contractCertification.status !== 'NOT_CERTIFIED' &&
+      report.contractCertification.blockingIssueCount === 0
+    );
+  }
+  return report.status !== 'NOT_CERTIFIED' && report.blockingIssueCount === 0;
 }
 
 /**

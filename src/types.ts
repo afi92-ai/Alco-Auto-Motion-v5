@@ -1131,6 +1131,20 @@ export interface ExpectedRenderState {
   refreshStage: { stage: number; refreshActive: boolean; timeSinceRefresh: number };
 }
 
+export type AuditCheckStatus = 'PASS' | 'FAIL' | 'NOT_APPLICABLE';
+export type PreRenderReadinessStatus = 'READY' | 'READY_WITH_WARNINGS' | 'BLOCKED';
+export type EncodingExecutionStatus = 'NOT_VERIFIED' | 'SUCCESS' | 'FAILED';
+export type OutputValidationStatus = 'NOT_VERIFIED' | 'PASS' | 'FAIL';
+export type FinalExportApprovalStatus = 'NOT_APPROVED' | 'APPROVED' | 'BLOCKED';
+
+export interface StructuredQaFailureItem {
+  sceneId?: number | string;
+  layer: string;
+  expectedCondition: string;
+  actualCondition: string;
+  failureReason: string;
+}
+
 export interface RenderCertificationReport {
   status: RenderCertificationStatus;
   score: number;
@@ -1151,6 +1165,24 @@ export interface RenderCertificationReport {
     mp4: Mp4RuntimeVerification;
   };
   mp4CertificationReason?: string;
+  contractCertification?: {
+    status: RenderCertificationStatus;
+    score: number;
+    previewPass: boolean;
+    canvasPass: boolean;
+    mp4Pass: boolean;
+    blockingIssueCount: number;
+    warningCount: number;
+  };
+  runtimeCertification?: {
+    status: 'NOT_VERIFIED' | 'VERIFIED' | 'FAILED';
+    encodingSucceeded: boolean | 'NOT_VERIFIED';
+    outputValidationPassed: boolean | 'NOT_VERIFIED';
+    actualVisualParityStatus: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+    finalExportApproved: boolean;
+    verifiedAt?: string;
+    reason?: string;
+  };
 }
 
 export interface RenderFrameTelemetry {
@@ -1613,10 +1645,28 @@ export interface RenderParityDiagnostics {
   ffmpegAvailable?: boolean;
   encodingSucceeded?: boolean;
   outputValidationPassed?: boolean;
+  technicalValidationPassed?: boolean;
+  creativeApprovalPassed?: boolean;
   finalExportApproved?: boolean;
+  encodingStatus?: EncodingExecutionStatus;
+  outputValidationStatus?: OutputValidationStatus;
   decisionParityStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
   actualVisualParityStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  actualVisualVerificationStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
   finalExportReadinessStatus?: 'APPROVED' | 'BLOCKED' | 'NOT_VERIFIED';
+  renderAttemptId?: string;
+  qaFailureDetails?: StructuredQaFailureItem[];
+  hookVisibilityStatus?: AuditCheckStatus;
+  hookSizeStatus?: AuditCheckStatus;
+  hookScaleParityStatus?: AuditCheckStatus;
+  hookSpacingStatus?: AuditCheckStatus;
+  internalLayerStatus?: AuditCheckStatus;
+  visualTreatmentRequiredCount?: number;
+  visualTreatmentRenderedCount?: number;
+  captionAssRendered?: boolean;
+  captionActualVisualStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  contractDecisionVerified?: boolean;
+  rendererExecutionVerified?: boolean;
   sfxSurvivalTrace?: {
     aiSfxIntentCount: number;
     approvedSfxContractCount: number;
@@ -1673,6 +1723,7 @@ export interface RenderDiagnosticInfo {
   responseJsonValid?: boolean;
   success?: boolean;
   renderId?: string;
+  renderAttemptId?: string;
   downloadUrl?: string;
   fileSizeBytes?: number;
   diagnostics?: Record<string, any>;

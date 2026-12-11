@@ -36,9 +36,30 @@ export interface EndpointCheckDetail {
   error?: string;
 }
 
+export type PreRenderReadinessStatus = 'READY' | 'READY_WITH_WARNINGS' | 'BLOCKED';
+export type EncodingExecutionStatus = 'NOT_VERIFIED' | 'SUCCESS' | 'FAILED';
+export type OutputValidationStatus = 'NOT_VERIFIED' | 'PASS' | 'FAIL';
+export type ActualVisualParityStatus = 'NOT_VERIFIED' | 'PASS' | 'FAIL';
+export type FinalExportApprovalStatus = 'NOT_APPROVED' | 'APPROVED' | 'BLOCKED';
+
+export interface StructuredQaFailureItem {
+  sceneId?: number | string;
+  layer: string;
+  expectedCondition: string;
+  actualCondition: string;
+  failureReason: string;
+}
+
 export interface FinalExportReadinessResult {
   passed: boolean;
-  status: 'PASS' | 'FAILED';
+  status: 'PASS' | 'FAILED' | 'NOT_VERIFIED';
+  preRenderReadinessStatus: PreRenderReadinessStatus;
+  encodingExecutionStatus: EncodingExecutionStatus;
+  outputValidationStatus: OutputValidationStatus;
+  actualVisualParityStatus: ActualVisualParityStatus;
+  finalExportApprovalStatus: FinalExportApprovalStatus;
+  renderAttemptId?: string;
+  qaFailureDetails?: StructuredQaFailureItem[];
   mainMessage: string;
   failureReasons: string[];
   playbackQualityPass: boolean;
