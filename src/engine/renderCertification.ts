@@ -68,6 +68,7 @@ export interface RenderCertificationRuntimeOptions {
   mandatoryQualityPassed?: boolean;
   finalApprovalGranted?: boolean;
   actualVisualParityStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  renderAttemptId?: string;
   verifiedAt?: string;
   failureReason?: string;
 }
@@ -744,7 +745,7 @@ export function runRenderCertification(
 
     encodingSucceededState = encOk;
     outputValidationPassedState = outValOk;
-    actualVisualParityState = runtimeOpt.actualVisualParityStatus || (finalApproved ? 'PASS' : 'FAIL');
+    actualVisualParityState = runtimeOpt.actualVisualParityStatus || (finalApproved ? 'NOT_VERIFIED' : 'FAIL');
     finalExportApprovedState = finalApproved;
 
     if (finalApproved) {
@@ -937,6 +938,7 @@ export function runRenderCertification(
       outputValidationPassed: outputValidationPassedState,
       actualVisualParityStatus: actualVisualParityState,
       finalExportApproved: finalExportApprovedState,
+      renderAttemptId: runtimeOpt?.renderAttemptId,
       verifiedAt: runtimeOpt?.verifiedAt || options?.generatedAt,
       reason: runtimeReason,
     },

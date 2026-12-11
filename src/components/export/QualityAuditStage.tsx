@@ -118,7 +118,7 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
       </div>
 
       {/* Separated Verification Status Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[10px]">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px]">
         <div className="alco-panel p-2 flex flex-col justify-between">
           <span className="text-[var(--muted-foreground)] font-semibold">Pre-Render</span>
           <span className={`font-bold font-mono ${finalReadiness.preRenderReadinessStatus === 'BLOCKED' ? 'text-[var(--error)]' : finalReadiness.preRenderReadinessStatus === 'READY' ? 'text-[var(--success)]' : 'text-[var(--warning)]'}`}>
@@ -138,15 +138,31 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
           </span>
         </div>
         <div className="alco-panel p-2 flex flex-col justify-between">
-          <span className="text-[var(--muted-foreground)] font-semibold">Visual Parity</span>
-          <span className={`font-bold font-mono ${finalReadiness.actualVisualParityStatus === 'PASS' ? 'text-[var(--success)]' : finalReadiness.actualVisualParityStatus === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
-            {finalReadiness.actualVisualParityStatus}
-          </span>
-        </div>
-        <div className="alco-panel p-2 flex flex-col justify-between">
           <span className="text-[var(--muted-foreground)] font-semibold">Final Export</span>
           <span className={`font-bold font-mono ${finalReadiness.finalExportApprovalStatus === 'APPROVED' ? 'text-[var(--success)]' : finalReadiness.finalExportApprovalStatus === 'BLOCKED' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
             {finalReadiness.finalExportApprovalStatus}
+          </span>
+        </div>
+      </div>
+
+      {/* Separated Proof-Layer Verification Strip (Contract vs Execution vs Pixel OCR) */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[10px]">
+        <div className="alco-panel p-2 flex items-center justify-between">
+          <span className="text-[var(--muted-foreground)] font-semibold">Contract Decision</span>
+          <span className={`font-bold font-mono ${(finalReadiness.contractDecisionStatus ?? diagnosticInfo?.renderParity?.contractDecisionStatus) === 'PASS' ? 'text-[var(--success)]' : (finalReadiness.contractDecisionStatus ?? diagnosticInfo?.renderParity?.contractDecisionStatus) === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.contractDecisionStatus ?? diagnosticInfo?.renderParity?.contractDecisionStatus ?? 'NOT_VERIFIED'}
+          </span>
+        </div>
+        <div className="alco-panel p-2 flex items-center justify-between">
+          <span className="text-[var(--muted-foreground)] font-semibold">Renderer Execution</span>
+          <span className={`font-bold font-mono ${(finalReadiness.rendererExecutionStatus ?? diagnosticInfo?.renderParity?.rendererExecutionStatus) === 'PASS' ? 'text-[var(--success)]' : (finalReadiness.rendererExecutionStatus ?? diagnosticInfo?.renderParity?.rendererExecutionStatus) === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.rendererExecutionStatus ?? diagnosticInfo?.renderParity?.rendererExecutionStatus ?? 'NOT_VERIFIED'}
+          </span>
+        </div>
+        <div className="alco-panel p-2 flex items-center justify-between">
+          <span className="text-[var(--muted-foreground)] font-semibold">Pixel Visual (No OCR)</span>
+          <span className={`font-bold font-mono ${(finalReadiness.pixelVisualStatus ?? diagnosticInfo?.renderParity?.pixelVisualStatus ?? finalReadiness.actualVisualParityStatus) === 'PASS' ? 'text-[var(--success)]' : (finalReadiness.pixelVisualStatus ?? diagnosticInfo?.renderParity?.pixelVisualStatus ?? finalReadiness.actualVisualParityStatus) === 'FAIL' ? 'text-[var(--error)]' : 'text-[var(--warning)]'}`}>
+            {finalReadiness.pixelVisualStatus ?? diagnosticInfo?.renderParity?.pixelVisualStatus ?? finalReadiness.actualVisualParityStatus}
           </span>
         </div>
       </div>
@@ -480,6 +496,49 @@ export const QualityAuditStage: React.FC<QualityAuditStageProps> = ({
                     </span>
                   </div>
                 </div>
+
+                {diagnosticInfo.renderParity.sceneLayerValidations && diagnosticInfo.renderParity.sceneLayerValidations.length > 0 && (
+                  <div className="bg-[var(--card)] p-2 rounded-lg border border-[var(--border)] space-y-1.5 text-[10px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[var(--muted-foreground)] font-semibold">
+                        Per-Scene Layer Execution ({diagnosticInfo.renderParity.sceneLayerValidations.length})
+                      </span>
+                      <span className="font-mono text-[9px] text-[var(--muted-foreground)]">
+                        FAIL: {diagnosticInfo.renderParity.sceneLayerValidations.filter((r) => r.validationStatus === 'FAIL').length}
+                      </span>
+                    </div>
+                    <div className="max-h-36 overflow-y-auto space-y-1 pr-1 font-mono text-[9.5px]">
+                      {diagnosticInfo.renderParity.sceneLayerValidations.map((rec, idx) => (
+                        <div
+                          key={`${rec.sceneId}-${rec.layerType}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-1.5 py-1 rounded bg-[var(--secondary)]/60 border border-[var(--border)]"
+                        >
+                          <div className="truncate">
+                            <span className="font-bold text-[var(--fg-app)]">S{rec.sceneId}</span>{' '}
+                            <span className="text-[var(--muted-foreground)]">[{rec.layerType}]</span>{' '}
+                            <span className="text-[var(--fg-app)]">{rec.layerIdentity}</span>
+                            {rec.failureReason && (
+                              <span className="text-[var(--error)] ml-1">— {rec.failureReason}</span>
+                            )}
+                          </div>
+                          <span
+                            className={`shrink-0 font-bold ${
+                              rec.validationStatus === 'PASS'
+                                ? 'text-[var(--success)]'
+                                : rec.validationStatus === 'FAIL'
+                                ? 'text-[var(--error)]'
+                                : rec.validationStatus === 'NOT_APPLICABLE'
+                                ? 'text-[var(--muted-foreground)]'
+                                : 'text-[var(--warning)]'
+                            }`}
+                          >
+                            {rec.validationStatus === 'NOT_APPLICABLE' ? 'SUPPRESSED' : rec.validationStatus}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* AI Sound Director & Density Diagnostic */}

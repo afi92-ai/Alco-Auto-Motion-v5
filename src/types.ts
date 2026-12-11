@@ -1137,6 +1137,19 @@ export type EncodingExecutionStatus = 'NOT_VERIFIED' | 'SUCCESS' | 'FAILED';
 export type OutputValidationStatus = 'NOT_VERIFIED' | 'PASS' | 'FAIL';
 export type FinalExportApprovalStatus = 'NOT_APPROVED' | 'APPROVED' | 'BLOCKED';
 
+export type LayerValidationStatus = 'PASS' | 'FAIL' | 'NOT_APPLICABLE' | 'NOT_VERIFIED';
+
+export interface SceneLayerExecutionRecord {
+  sceneId: number | string;
+  sceneIndex: number;
+  layerType: 'headline' | 'internal_visual_layer' | 'visual_treatment' | 'external_broll';
+  layerIdentity: string;
+  expectedRenderStatus: 'REQUIRED' | 'SUPPRESSED' | 'NONE';
+  actualExecutionStatus: 'EXECUTED' | 'NOT_EXECUTED' | 'SKIPPED_SUPPRESSED' | 'NOT_VERIFIED';
+  validationStatus: LayerValidationStatus;
+  failureReason?: string;
+}
+
 export interface StructuredQaFailureItem {
   sceneId?: number | string;
   layer: string;
@@ -1180,6 +1193,7 @@ export interface RenderCertificationReport {
     outputValidationPassed: boolean | 'NOT_VERIFIED';
     actualVisualParityStatus: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
     finalExportApproved: boolean;
+    renderAttemptId?: string;
     verifiedAt?: string;
     reason?: string;
   };
@@ -1226,6 +1240,7 @@ export interface OutputQualityAuditResult {
   passed: boolean;
   status: 'CERTIFIED_READY' | 'VALIDATION_FAILED';
   qualityScore: number; // 0 - 100
+  renderAttemptId?: string;
   metrics: {
     mainVideoCoveragePercent: number; // e.g. 98%
     motionDynamicsScore: number;     // e.g. 94%
@@ -1667,6 +1682,10 @@ export interface RenderParityDiagnostics {
   captionActualVisualStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
   contractDecisionVerified?: boolean;
   rendererExecutionVerified?: boolean;
+  contractDecisionStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  rendererExecutionStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  pixelVisualStatus?: 'PASS' | 'FAIL' | 'NOT_VERIFIED';
+  sceneLayerValidations?: SceneLayerExecutionRecord[];
   sfxSurvivalTrace?: {
     aiSfxIntentCount: number;
     approvedSfxContractCount: number;
@@ -1724,7 +1743,9 @@ export interface RenderDiagnosticInfo {
   success?: boolean;
   renderId?: string;
   renderAttemptId?: string;
+  streamUrl?: string;
   downloadUrl?: string;
+  renderedBlobUrl?: string;
   fileSizeBytes?: number;
   diagnostics?: Record<string, any>;
   renderParity?: RenderParityDiagnostics;
