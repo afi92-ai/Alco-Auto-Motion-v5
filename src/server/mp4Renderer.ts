@@ -684,7 +684,8 @@ function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmen
   );
   const plainVtLines = text.replace(/\{[^}]+\}/g, '').split('\\N');
   const maxVtChars = Math.max(1, ...plainVtLines.map((l) => l.length));
-  const posFit = buildAssPositionFromSpatial(placement, decision.spatialAnchor, 720, 1280, maxVtChars, 32);
+  const vtBaseFontPt = decision.variant === 'COMPACT' ? 28 : 32;
+  const posFit = buildAssPositionFromSpatial(placement, decision.spatialAnchor, 720, 1280, maxVtChars, vtBaseFontPt);
   if (posFit.adjustedForBounds && scene.finalRenderContract) {
     const existingReasons = scene.finalRenderContract.renderSafety?.reasons || [];
     const msg = `ASS visual treatment scaled to ${posFit.fitScalePct}% to fit approved spatialAnchor bounds`;
@@ -837,29 +838,43 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       : shouldRenderUpperHeadline(scene);
     const canRenderInternalLayer = shouldRenderInternalLayer(scene.brollFormat || '', hasUpperHeadline, scene);
 
-    // 1a. Internal B-roll format layers on Layer 2 (Only if canRenderInternalLayer is true)
+    // 1a. Internal B-roll format layers on Layer 2 (Only if approved by unified contract / canRenderInternalLayer)
     if (canRenderInternalLayer) {
-      if (scene.brollFormat === 'typography') {
-        const config = INTERNAL_LAYER_CONFIGS.typography;
-        const headline = getPublicHeadline(scene);
-        const timing = getLayerTiming(start, end, 'typography');
-        const animText = `{\\fscx115\\fscy115\\t(0,180,\\fscx100\\fscy100)}{\\fad(80,130)}{\\b1}{\\c&H0000E5FF&}● {\\c&H00FFFFFF&}${headline} {\\c&H0000E5FF&}●`;
-        ass += `Dialogue: 2,${formatAssTime(timing.start)},${formatAssTime(timing.end)},${config.assStyleName},,0,0,0,,${animText}\n`;
-        typographyRenderedCount++;
-      } else if (scene.brollFormat === 'motion_graphic') {
-        const config = INTERNAL_LAYER_CONFIGS.motion_graphic;
-        const headline = getPublicHeadline(scene);
-        const timing = getLayerTiming(start, end, 'motion_graphic');
-        const animText = `{\\fscx115\\fscy115\\t(0,180,\\fscx100\\fscy100)}{\\fad(80,130)}{\\b1}{\\c&H00FFFF00&}⚡ {\\c&H00FFFFFF&}${headline}`;
-        ass += `Dialogue: 2,${formatAssTime(timing.start)},${formatAssTime(timing.end)},${config.assStyleName},,0,0,0,,${animText}\n`;
-        motionGraphicRenderedCount++;
-      } else if (scene.brollFormat === 'data_card') {
-        const config = INTERNAL_LAYER_CONFIGS.data_card;
-        const headline = getPublicHeadline(scene);
-        const timing = getLayerTiming(start, end, 'data_card');
-        const animText = `{\\fscx115\\fscy115\\t(0,180,\\fscx100\\fscy100)}{\\fad(80,130)}{\\b1}{\\c&H0034D399&}✦ {\\c&H00FFFFFF&}${headline}`;
-        ass += `Dialogue: 2,${formatAssTime(timing.start)},${formatAssTime(timing.end)},${config.assStyleName},,0,0,0,,${animText}\n`;
-        dataCardRenderedCount++;
+      const contractInternal = scene.finalRenderContract?.internalVisualLayer;
+      const internalFormat = contractInternal?.brollFormat || scene.brollFormat;
+      const headline = (contractInternal?.content || getPublicHeadline(scene) || '').trim();
+      if (headline && (internalFormat === 'typography' || internalFormat === 'motion_graphic' || internalFormat === 'data_card')) {
+        const config = INTERNAL_LAYER_CONFIGS[internalFormat];
+        const fallbackTiming = getLayerTiming(start, end, internalFormat);
+        const timing = contractInternal && (contractInternal.startAfterSec !== undefined || (contractInternal.durationSec && contractInternal.durationSec > 0))
+          ? {
+              start: start + (contractInternal.startAfterSec || 0),
+              end: Math.min(
+                end,
+                start + (contractInternal.startAfterSec || 0) + (contractInternal.durationSec || Math.max(0.8, end - start))
+              ),
+            }
+          : fallbackTiming;
+
+        if (timing.end > timing.start + 0.1) {
+          const intBasePt = contractInternal?.variant === 'COMPACT' ? 30 : 34;
+          const posFit = contractInternal?.spatialAnchor || contractInternal?.spatialPlacement
+            ? buildAssPositionFromSpatial(contractInternal.spatialPlacement, contractInternal.spatialAnchor, playWidth, playHeight, headline.length + 4, intBasePt)
+            : { tag: '', fitScalePct: 100, adjustedForBounds: false };
+          const startScale = Math.round(115 * (posFit.fitScalePct / 100));
+          const endScale = posFit.fitScalePct;
+          const prefixTag =
+            internalFormat === 'typography'
+              ? `{\\b1}{\\c&H0000E5FF&}● {\\c&H00FFFFFF&}${headline} {\\c&H0000E5FF&}●`
+              : internalFormat === 'motion_graphic'
+              ? `{\\b1}{\\c&H00FFFF00&}⚡ {\\c&H00FFFFFF&}${headline}`
+              : `{\\b1}{\\c&H0034D399&}✦ {\\c&H00FFFFFF&}${headline}`;
+          const animText = `${posFit.tag}{\\fscx${startScale}\\fscy${startScale}\\t(0,180,\\fscx${endScale}\\fscy${endScale})}{\\fad(80,130)}${prefixTag}`;
+          ass += `Dialogue: 2,${formatAssTime(timing.start)},${formatAssTime(timing.end)},${config.assStyleName},,0,0,0,,${animText}\n`;
+          if (internalFormat === 'typography') typographyRenderedCount++;
+          else if (internalFormat === 'motion_graphic') motionGraphicRenderedCount++;
+          else dataCardRenderedCount++;
+        }
       }
     }
 
@@ -1663,7 +1678,14 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     for (let idx = 0; idx < rawScenes.length; idx++) {
       const rawScene = rawScenes[idx];
       if (hasValidFinalSceneRenderContract(rawScene)) {
-        scenes.push(applyFinalSceneRenderContract(rawScene));
+        const contractTimingMismatch =
+          Math.abs((rawScene.finalRenderContract!.timing.start ?? 0) - (rawScene.start ?? 0)) > 0.05 ||
+          Math.abs((rawScene.finalRenderContract!.timing.end ?? 0) - (rawScene.end ?? 0)) > 0.05;
+        scenes.push(
+          contractTimingMismatch
+            ? attachFinalSceneRenderContract(rawScene, idx, rawScene.finalRenderContract!.source || 'approved_scene_plan')
+            : applyFinalSceneRenderContract(rawScene)
+        );
         continue;
       }
 

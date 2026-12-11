@@ -266,6 +266,15 @@ export function runVisualDesignAudit(
       estimatedBoundsUsed = true;
     }
 
+    const contractInternal = contract?.internalVisualLayer;
+    const internalActive = contractInternal
+      ? Boolean(contractInternal.render && contractInternal.spatialPlacement !== 'suppressed')
+      : false;
+    const internalAnchor: NormalizedRect | undefined = internalActive ? contractInternal?.spatialAnchor : undefined;
+    if (internalActive && (!internalAnchor || contractInternal?.estimatedBoundsUsed)) {
+      estimatedBoundsUsed = true;
+    }
+
     const reservedCaption =
       contract?.captions?.reservedRegion ||
       spatial?.reservedCaptionRegion ||
@@ -283,6 +292,11 @@ export function runVisualDesignAudit(
     const headlineEndOffset = Math.min(sceneDur, 2.8);
     const vtStartOffset = Math.max(0, contractVt?.startAfterSec || 0);
     const vtEndOffset = sceneDur;
+    const internalStartOffset = Math.max(0, contractInternal?.startAfterSec || 0);
+    const internalEndOffset =
+      contractInternal?.durationSec && contractInternal.durationSec > 0
+        ? Math.min(sceneDur, internalStartOffset + contractInternal.durationSec)
+        : sceneDur;
 
     if (headlineAnchor) {
       const scaledHeadline = expandRectByScale(headlineAnchor, contractHeadline?.maxAnimationScale || 1.18);
@@ -334,6 +348,49 @@ export function runVisualDesignAudit(
       ) {
         hookCaptionCollision = true;
         collisionReasons.push(`Scene ${sIdx + 1}: Headline and visual treatment bounds overlap during active window.`);
+      }
+    }
+
+    if (internalAnchor) {
+      const scaledInternal = expandRectByScale(internalAnchor, contractInternal?.maxAnimationScale || 1.1);
+      if (!isWithinPlatformSafeZone(scaledInternal)) {
+        platformSafeZonePassed = false;
+        collisionReasons.push(`Scene ${sIdx + 1}: Internal visual layer exceeds platform safe zone.`);
+      }
+      if (paddedHeadRegion && !isRectClearOfProtectedZone(scaledInternal, paddedHeadRegion, 0)) {
+        subjectSafeZonePassed = false;
+        hookCaptionCollision = true;
+        collisionReasons.push(`Scene ${sIdx + 1}: Internal visual layer bounds intersect heuristic protected head region.`);
+      }
+      if (
+        reservedCaption &&
+        intervalsOverlap(internalStartOffset, internalEndOffset, speechStartOffset, speechEndOffset) &&
+        calculateRectOverlapArea(scaledInternal, reservedCaption) > 0
+      ) {
+        hookCaptionCollision = true;
+        collisionReasons.push(`Scene ${sIdx + 1}: Internal visual layer overlaps active reserved caption region.`);
+      }
+      if (
+        headlineAnchor &&
+        intervalsOverlap(0, headlineEndOffset, internalStartOffset, internalEndOffset) &&
+        calculateRectOverlapArea(
+          expandRectByScale(headlineAnchor, contractHeadline?.maxAnimationScale || 1.18),
+          scaledInternal
+        ) > 0
+      ) {
+        hookCaptionCollision = true;
+        collisionReasons.push(`Scene ${sIdx + 1}: Headline and internal visual layer bounds overlap during active window.`);
+      }
+      if (
+        vtAnchor &&
+        intervalsOverlap(vtStartOffset, vtEndOffset, internalStartOffset, internalEndOffset) &&
+        calculateRectOverlapArea(
+          expandRectByScale(vtAnchor, contractVt?.maxAnimationScale || 1.05),
+          scaledInternal
+        ) > 0
+      ) {
+        hookCaptionCollision = true;
+        collisionReasons.push(`Scene ${sIdx + 1}: Visual treatment and internal visual layer bounds overlap during active window.`);
       }
     }
 
@@ -482,13 +539,24 @@ export function runVisualDesignAudit(
     const canRenderInternal = shouldRenderInternalLayer(formatName, hasUpperHeadline, sc);
     const actuallyRendersInternalLayer = isUpperLayerFormat && canRenderInternal;
 
-    // Double rendering happens ONLY if BOTH upper headline and internal layer actually render in the same competing region
+    // Double rendering happens ONLY if BOTH upper headline and internal layer actually render in overlapping space & active interval
+    const scDur = Math.max(0.1, (Number(sc.end || 0) - Number(sc.start || 0)) || 3.0);
+    const scInternal = sc.finalRenderContract?.internalVisualLayer;
+    const scIntStart = Math.max(0, scInternal?.startAfterSec || 0);
+    const scIntEnd = scInternal?.durationSec && scInternal.durationSec > 0 ? Math.min(scDur, scIntStart + scInternal.durationSec) : scDur;
+    const scHeadEnd = Math.min(scDur, 2.8);
+    const timeOverlaps = intervalsOverlap(0, scHeadEnd, scIntStart, scIntEnd);
     const sameAnchor =
       hasUpperHeadline &&
       actuallyRendersInternalLayer &&
-      sc.finalRenderContract?.visualTreatment?.render &&
-      scHeadline?.spatialPlacement === sc.finalRenderContract?.visualTreatment?.spatialPlacement;
-    const isDuplicate = hasUpperHeadline && actuallyRendersInternalLayer && (!sc.finalRenderContract?.visualTreatment?.spatialPlacement || sameAnchor);
+      timeOverlaps &&
+      (scHeadline?.spatialAnchor && scInternal?.spatialAnchor
+        ? calculateRectOverlapArea(
+            expandRectByScale(scHeadline.spatialAnchor, scHeadline.maxAnimationScale || 1.18),
+            expandRectByScale(scInternal.spatialAnchor, scInternal.maxAnimationScale || 1.1)
+          ) > 0
+        : !scInternal?.spatialPlacement || scHeadline?.spatialPlacement === scInternal.spatialPlacement);
+    const isDuplicate = hasUpperHeadline && actuallyRendersInternalLayer && sameAnchor;
 
     let label = '0';
     if (isDuplicate) {

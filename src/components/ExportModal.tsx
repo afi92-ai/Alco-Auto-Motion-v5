@@ -44,6 +44,8 @@ import {
 } from 'lucide-react';
 import { fixWebmDuration } from '../engine/webmDurationFixer';
 import { attachFinalSceneRenderContract } from '../engine/renderContract';
+import { analyzeSubjectSpatialLayout } from '../engine/spatialAnalysisEngine';
+import { getApprovedHeadline, isSpatialOrPostHocHeadlineSuppression } from '../utils/headlineSanitizer';
 import { reconcileScenesToSourceDuration } from '../utils/sceneDurationReconciler';
 import { probeEncodedVideoBlob, VideoProbeResult } from '../engine/videoProber';
 import { ffmpegWasmExportService, EnvironmentDiagnostics } from '../engine/ffmpegWasmExportService';
@@ -111,10 +113,13 @@ function computeInitialReviewStates(proj: AlcoEditingProject, diagInfo?: RenderD
   } else if (parity?.hookCaptionCollision) {
     hook = 'menutup_wajah';
   } else {
-    const hookTxt = scene0?.hookText || scene0?.headline || scene0?.key_phrase || scene0?.caption || '';
-    if (hookTxt.trim().split(/\s+/).filter(Boolean).length > 6 || hookTxt.length > 35) {
+    const hookSuppressed = scene0?.finalRenderContract?.headline?.render === false;
+    const hookTxt = hookSuppressed
+      ? ''
+      : (getApprovedHeadline(scene0) || scene0?.hookText || scene0?.headline || scene0?.key_phrase || '');
+    if (hookTxt && (hookTxt.trim().split(/\s+/).filter(Boolean).length > 6 || hookTxt.length > 35)) {
       hook = 'terlalu_panjang';
-    } else if ((scene0 as any)?.hookFontSize === 'small') {
+    } else if (!hookSuppressed && (scene0 as any)?.hookFontSize === 'small') {
       hook = 'terlalu_kecil';
     }
   }
@@ -1491,7 +1496,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       framing_mode: 'medium_talking_head',
     };
 
-    updatedScenes[0] = s0;
+    if (isSpatialOrPostHocHeadlineSuppression(s0.typographySuppressionReason)) {
+      s0.typographySuppressionReason = undefined;
+    }
+    s0.spatial_analysis = analyzeSubjectSpatialLayout(s0, s0.talking_head_framing, s0.broll, s0.visual_evidence);
+    s0.finalRenderContract = undefined;
+    updatedScenes[0] = attachFinalSceneRenderContract(s0, 0, updatedScenes[0]?.finalRenderContract?.source || 'approved_scene_plan');
 
     const updatedProject = { ...currentProject, scenes: updatedScenes };
     setCurrentProject(updatedProject);

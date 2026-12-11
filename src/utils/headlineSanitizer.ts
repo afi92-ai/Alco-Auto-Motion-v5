@@ -1,4 +1,4 @@
-import { HookTextLayout, HookTextStyle, SceneEditPlan } from '../types';
+import { HookTextLayout, HookTextStyle, SceneEditPlan, TypographyIntentMode } from '../types';
 import { HOOK_TEXT_STYLE_CONFIG, HookStyleConfigItem } from '../config/hookTextStyleConfig';
 
 // Blacklist of internal tags/labels that must NEVER appear as public video headlines
@@ -355,113 +355,268 @@ function sanitizeEditorialPhrasePreservingConcise(rawText: string): string {
   return cleanedWords.slice(0, 5).map((w) => w.toUpperCase()).join(' ');
 }
 
-export function getPublicHeadline(scene: Partial<SceneEditPlan> | any): string {
-  if (!scene) return NATURAL_FALLBACKS.hook;
+export interface CandidateHeadlineEvaluation {
+  render: boolean;
+  text: string;
+  mode?: TypographyIntentMode;
+  semanticPurpose?: string;
+  suppressionReason?: string;
+}
 
-  if (scene.finalRenderContract?.headline && scene.finalRenderContract.headline.render === false) {
-    return '';
+export function isSpatialOrPostHocHeadlineSuppression(reason?: string): boolean {
+  if (!reason) return false;
+  const trimmed = reason.trim();
+  return (
+    trimmed.startsWith('SPATIAL_') ||
+    trimmed.startsWith('COMPOSITION_') ||
+    trimmed.startsWith('NO_HEADLINE_TEXT') ||
+    trimmed.startsWith('DOMINANT_') ||
+    trimmed.startsWith('CTA_PROTECTION_') ||
+    trimmed.startsWith('TEMPORAL_') ||
+    trimmed.startsWith('VISUAL_BUDGET_')
+  );
+}
+
+/**
+ * Candidate Headline Resolver:
+ * - Reads typography intent, semantic suppression guards, and candidate headline sources.
+ * - NEVER reads scene.finalRenderContract or prior spatial/post-hoc suppressions so contract rebuilds are idempotent.
+ */
+export function evaluateCandidateHeadline(scene: Partial<SceneEditPlan> | any): CandidateHeadlineEvaluation {
+  if (!scene) {
+    return {
+      render: false,
+      text: '',
+      suppressionReason: 'NO_HEADLINE_TEXT',
+    };
   }
 
-  const role = (scene.adRole || scene.role || 'hook').toLowerCase();
-  const typographyMode = scene.finalRenderContract?.headline?.mode || scene.typographyMode || scene.aiCreativeIntent?.typographyIntent?.mode;
+  const role = String(scene.adRole || scene.role || 'hook').toLowerCase();
+  const typographyMode: TypographyIntentMode | undefined =
+    scene.typographyMode || scene.aiCreativeIntent?.typographyIntent?.mode;
+  const semanticPurpose: string | undefined =
+    scene.typographySemanticPurpose || scene.aiCreativeIntent?.typographyIntent?.semanticPurpose;
+  const rawSuppression =
+    typeof scene.typographySuppressionReason === 'string' && scene.typographySuppressionReason.trim()
+      ? scene.typographySuppressionReason.trim()
+      : undefined;
+  const semanticSuppression =
+    rawSuppression && !isSpatialOrPostHocHeadlineSuppression(rawSuppression) ? rawSuppression : undefined;
+
+  if (typographyMode === 'NONE') {
+    return {
+      render: false,
+      text: '',
+      mode: 'NONE',
+      semanticPurpose,
+      suppressionReason: semanticSuppression || 'AI typography intent selected NONE.',
+    };
+  }
+
+  if (typographyMode === 'CAPTION_ONLY') {
+    return {
+      render: false,
+      text: '',
+      mode: 'CAPTION_ONLY',
+      semanticPurpose,
+      suppressionReason: semanticSuppression || 'AI typography intent selected CAPTION_ONLY.',
+    };
+  }
+
+  if (semanticSuppression) {
+    return {
+      render: false,
+      text: '',
+      mode: typographyMode,
+      semanticPurpose,
+      suppressionReason: semanticSuppression,
+    };
+  }
+
   const typographyText =
-    scene.finalRenderContract?.headline?.text ||
-    scene.typographyEmphasisText ||
-    scene.aiCreativeIntent?.typographyIntent?.emphasisText;
+    scene.typographyEmphasisText || scene.aiCreativeIntent?.typographyIntent?.emphasisText;
 
-  if (typographyMode === 'CAPTION_ONLY' || typographyMode === 'NONE' || scene.typographySuppressionReason) {
-    return '';
-  }
+  let resolvedText = '';
 
   // Preserve concise valid editorial/AI emphasis phrases (1-5 words) without forcing 3-word filler padding
   if (typographyText && typeof typographyText === 'string' && typographyText.trim()) {
     const concise = sanitizeEditorialPhrasePreservingConcise(typographyText);
-    if (concise) return concise;
+    if (concise) resolvedText = concise;
   }
 
   // 1. Try scene.headline
-  if (scene.headline && typeof scene.headline === 'string' && scene.headline.trim()) {
+  if (!resolvedText && scene.headline && typeof scene.headline === 'string' && scene.headline.trim()) {
     const cleanedWords = rawWordsSanitize(scene.headline);
-    if (cleanedWords.length >= 1 && cleanedWords.length <= 5 && (typographyMode === 'KEYWORD_EMPHASIS' || typographyMode === 'METRIC' || typographyMode === 'CLAIM')) {
-      return cleanedWords.map((w) => w.toUpperCase()).join(' ');
+    if (
+      cleanedWords.length >= 1 &&
+      cleanedWords.length <= 5 &&
+      (typographyMode === 'KEYWORD_EMPHASIS' || typographyMode === 'METRIC' || typographyMode === 'CLAIM')
+    ) {
+      resolvedText = cleanedWords.map((w) => w.toUpperCase()).join(' ');
+    } else {
+      const res = compressHookHeadline(scene.headline, role);
+      if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) resolvedText = res;
     }
-    const res = compressHookHeadline(scene.headline, role);
-    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
   }
 
   // 2. Try scene.key_phrase
-  if (scene.key_phrase && typeof scene.key_phrase === 'string' && scene.key_phrase.trim()) {
+  if (!resolvedText && scene.key_phrase && typeof scene.key_phrase === 'string' && scene.key_phrase.trim()) {
     const res = compressHookHeadline(scene.key_phrase, role);
-    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
+    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) resolvedText = res;
   }
 
   // 3. Try scene.hookText
-  if (scene.hookText && typeof scene.hookText === 'string' && scene.hookText.trim()) {
+  if (!resolvedText && scene.hookText && typeof scene.hookText === 'string' && scene.hookText.trim()) {
     const res = compressHookHeadline(scene.hookText, role);
-    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
+    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) resolvedText = res;
   }
 
   // 4. Try highlight_words
-  if (Array.isArray(scene.highlight_words) && scene.highlight_words.length >= 2) {
+  if (!resolvedText && Array.isArray(scene.highlight_words) && scene.highlight_words.length >= 2) {
     const res = compressHookHeadline(scene.highlight_words.join(' '), role);
-    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
+    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) resolvedText = res;
   }
 
-  // 5. Try caption extraction only for hook/CTA fallback. Regular scenes should stay caption-only unless typography intent approves emphasis.
-  if ((role === 'hook' || role === 'cta' || role === 'offer') && scene.caption && typeof scene.caption === 'string' && scene.caption.trim()) {
+  // 5. Try caption extraction only for hook/CTA fallback. Regular scenes stay caption-only unless typography intent approves emphasis.
+  if (!resolvedText && (role === 'hook' || role === 'cta' || role === 'offer') && scene.caption && typeof scene.caption === 'string' && scene.caption.trim()) {
     const res = compressHookHeadline(scene.caption, role);
-    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) return res;
+    if (res && res !== NATURAL_FALLBACKS[role] && res !== NATURAL_FALLBACKS.hook) resolvedText = res;
   }
 
   // 6. Natural fallback only for opening/closing scenes where editorial text is expected.
-  if (role === 'hook' || role === 'cta' || role === 'offer') {
-    return NATURAL_FALLBACKS[role] || NATURAL_FALLBACKS.hook;
+  if (!resolvedText && (role === 'hook' || role === 'cta' || role === 'offer')) {
+    resolvedText = NATURAL_FALLBACKS[role] || NATURAL_FALLBACKS.hook;
   }
 
-  return '';
+  if (!resolvedText) {
+    return {
+      render: false,
+      text: '',
+      mode: typographyMode,
+      semanticPurpose,
+      suppressionReason: 'NO_HEADLINE_TEXT',
+    };
+  }
+
+  return {
+    render: true,
+    text: resolvedText,
+    mode: typographyMode,
+    semanticPurpose,
+  };
 }
 
-/**
- * Determines if Upper Headline should be rendered for this scene
- */
-export function shouldRenderUpperHeadline(scene: Partial<SceneEditPlan> | any): boolean {
-  if (!scene) return false;
+export function getCandidateHeadline(scene: Partial<SceneEditPlan> | any): string {
+  return evaluateCandidateHeadline(scene).text;
+}
 
-  if (scene.finalRenderContract?.headline && scene.finalRenderContract.headline.render === false) {
-    return false;
+export function evaluateCandidateUpperHeadlineGate(scene: Partial<SceneEditPlan> | any): CandidateHeadlineEvaluation {
+  const base = evaluateCandidateHeadline(scene);
+  if (!base.render) {
+    return base;
   }
 
   // Step 9.4B.2: Composition Profile Headline Gatekeeping
-  const profile = scene.composition_profile;
+  const profile = scene?.composition_profile;
   if (profile) {
     if (profile.headlineTreatment === 'SUPPRESSED') {
-      return false;
+      return {
+        ...base,
+        render: false,
+        text: '',
+        suppressionReason: 'COMPOSITION_HEADLINE_SUPPRESSED',
+      };
     }
     if (Array.isArray(profile.suppressedElements)) {
       if (
         profile.suppressedElements.includes('UPPER_HEADLINE') ||
         profile.suppressedElements.includes('COMPETING_HEADLINE')
       ) {
-        return false;
+        return {
+          ...base,
+          render: false,
+          text: '',
+          suppressionReason: 'COMPOSITION_COMPETING_HEADLINE_SUPPRESSED',
+        };
       }
     }
   }
 
-  const headline = getPublicHeadline(scene);
-  return Boolean(headline && headline.trim().length > 0);
+  return base;
+}
+
+export function shouldRenderCandidateUpperHeadline(scene: Partial<SceneEditPlan> | any): boolean {
+  return evaluateCandidateUpperHeadlineGate(scene).render;
+}
+
+/**
+ * Approved Headline Resolver:
+ * - Reads FinalSceneRenderContract decision when present and strictly honors render=false / spatialPlacement=suppressed.
+ * - Used by Preview, Canvas, MP4, and final visual audits.
+ */
+export function getApprovedHeadline(scene: Partial<SceneEditPlan> | any): string {
+  if (!scene) return '';
+
+  const contractHeadline = scene.finalRenderContract?.headline;
+  if (contractHeadline) {
+    if (contractHeadline.render === false || contractHeadline.spatialPlacement === 'suppressed') {
+      return '';
+    }
+    if (typeof contractHeadline.text === 'string' && contractHeadline.text.trim()) {
+      return sanitizeEditorialPhrasePreservingConcise(contractHeadline.text) || contractHeadline.text.trim();
+    }
+    return '';
+  }
+
+  return getCandidateHeadline(scene);
+}
+
+/**
+ * Backward-compatible Approved Headline Resolver entry point for renderers & audits.
+ */
+export function getPublicHeadline(scene: Partial<SceneEditPlan> | any): string {
+  if (!scene) return NATURAL_FALLBACKS.hook;
+  return getApprovedHeadline(scene);
+}
+
+/**
+ * Determines if Upper Headline should be rendered for this scene (contract-first).
+ */
+export function shouldRenderUpperHeadline(scene: Partial<SceneEditPlan> | any): boolean {
+  if (!scene) return false;
+
+  const contractHeadline = scene.finalRenderContract?.headline;
+  if (contractHeadline) {
+    return Boolean(
+      contractHeadline.render &&
+      contractHeadline.spatialPlacement !== 'suppressed' &&
+      getApprovedHeadline(scene)
+    );
+  }
+
+  return shouldRenderCandidateUpperHeadline(scene);
 }
 
 /**
  * Determines if internal visual layer (e.g. typography, motion graphic, data card)
- * should render given whether an upper headline is already active.
- * Enforces SINGLE UPPER TEXT LAYER rule: if upper headline is present,
- * internal visual layers must NOT render in upper zone.
+ * should render. Honors FinalSceneRenderContract.internalVisualLayer when present.
  */
 export function shouldRenderInternalLayer(
   formatName: string,
   hasUpperHeadline: boolean,
   scene?: Partial<SceneEditPlan> | any
 ): boolean {
+  const contractInternal = scene?.finalRenderContract?.internalVisualLayer;
+  if (contractInternal) {
+    if (!contractInternal.render || contractInternal.spatialPlacement === 'suppressed') {
+      return false;
+    }
+    if (contractInternal.brollFormat && contractInternal.brollFormat !== formatName) {
+      return false;
+    }
+    return true;
+  }
+
   const isUpperZoneFormat = ['typography', 'motion_graphic', 'data_card'].includes(formatName);
   if (isUpperZoneFormat && hasUpperHeadline) {
     return false; // Prevent double text in upper area

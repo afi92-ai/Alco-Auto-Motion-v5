@@ -21,9 +21,18 @@ import {
   SubjectSpatialAnalysis,
   SpatialRegionId,
   NormalizedRect,
+  TypographyIntentMode,
+  VisualLayerCandidate,
+  UnifiedVisualLayerDecision,
+  VisualAdaptationStrategy,
+  VisualAlternativeEvaluation,
 } from '../types';
-import type { VisualTreatmentPlan, TreatmentPlacement } from '../visualTreatments/types';
-import { getPublicHeadline } from '../utils/headlineSanitizer';
+import type { VisualTreatmentPlan, TreatmentPlacement, VisualVariant } from '../visualTreatments/types';
+import {
+  getCandidateHeadline,
+  evaluateCandidateHeadline,
+  evaluateCandidateUpperHeadlineGate,
+} from '../utils/headlineSanitizer';
 import {
   isRectClearOfProtectedZone,
   calculateRectOverlapArea,
@@ -134,10 +143,51 @@ export interface VisualTreatmentLayerDecision {
   placement: TreatmentPlacement;
   spatialPlacement?: SpatialRegionId;
   spatialAnchor?: NormalizedRect;
+  variant?: VisualVariant;
   maxAnimationScale?: number;
   estimatedBoundsUsed?: boolean;
+  strategy?: VisualAdaptationStrategy;
   suppressionReason?: string;
   reason: string;
+  alternativesEvaluated?: VisualAlternativeEvaluation[];
+}
+
+export interface HeadlineCompositionDecision {
+  render: boolean;
+  text?: string;
+  mode?: TypographyIntentMode;
+  semanticPurpose?: string;
+  spatialPlacement?: SpatialRegionId;
+  spatialAnchor?: NormalizedRect;
+  maxAnimationScale?: number;
+  estimatedBoundsUsed?: boolean;
+  strategy?: VisualAdaptationStrategy;
+  suppressionReason?: string;
+  reason: string;
+  alternativesEvaluated?: VisualAlternativeEvaluation[];
+}
+
+export interface UnifiedVisualAuthorityResult {
+  headline: HeadlineCompositionDecision;
+  visualLayers: UnifiedVisualLayerDecision[];
+  visualTreatment: VisualTreatmentLayerDecision;
+  internalVisualLayer: {
+    layerId?: string;
+    brollFormat: NonNullable<SceneEditPlan['brollFormat']>;
+    content?: string;
+    render: boolean;
+    startAfterSec: number;
+    durationSec: number;
+    spatialPlacement?: SpatialRegionId;
+    spatialAnchor?: NormalizedRect;
+    variant?: VisualVariant;
+    maxAnimationScale?: number;
+    estimatedBoundsUsed?: boolean;
+    strategy?: VisualAdaptationStrategy;
+    suppressionReason?: string;
+    reason: string;
+    alternativesEvaluated?: VisualAlternativeEvaluation[];
+  };
 }
 
 const UPPER_HEADLINE_OWNERSHIP_SEC = 2.8;
@@ -397,7 +447,7 @@ export function evaluateSceneComposition(
     scene.talking_head_framing?.is_talking_head &&
     scene.talking_head_framing.protection_status !== 'SAFE_FALLBACK'
   );
-  const hasUpperHeadline = Boolean(scene.hookText || scene.headline);
+  const hasUpperHeadline = evaluateCandidateHeadline(scene).render;
   const hasBroll = Boolean(scene.broll?.sourceUrl);
   const hasDataCard = scene.brollFormat === 'data_card';
 
@@ -833,27 +883,37 @@ function getTreatmentText(plan?: VisualTreatmentPlan): string {
     .trim();
 }
 
+function normalizeWordsForComparison(text: string): string[] {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f]+/gi, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 3);
+}
+
+export function areVisualMessagesDuplicate(textA?: string, textB?: string): boolean {
+  const wordsA = normalizeWordsForComparison(textA || '');
+  const wordsB = normalizeWordsForComparison(textB || '');
+  if (wordsA.length === 0 || wordsB.length === 0) return false;
+  if (wordsA.join(' ') === wordsB.join(' ')) return true;
+  const setA = new Set(wordsA);
+  const overlaps = wordsB.filter((w) => setA.has(w)).length;
+  const ratio = overlaps / Math.max(1, Math.min(wordsA.length, wordsB.length));
+  return overlaps >= Math.min(2, wordsA.length, wordsB.length) && ratio >= 0.72;
+}
+
 function hasDuplicateSemanticText(scene: Partial<SceneEditPlan> | any, plan?: VisualTreatmentPlan): boolean {
   const treatmentText = getTreatmentText(plan);
   if (!treatmentText) return false;
 
   const comparisonTexts = [
-    getPublicHeadline(scene),
+    getCandidateHeadline(scene),
     scene.typographyEmphasisText,
-    scene.finalRenderContract?.headline?.text,
     scene.caption,
   ].filter(Boolean).map((text) => String(text).toLowerCase());
 
-  const treatmentWords = new Set(treatmentText.split(/\s+/).filter((w) => w.length >= 4));
-  if (treatmentWords.size === 0) return false;
-
-  return comparisonTexts.some((text) => {
-    const words = text.split(/\s+/).filter((w) => w.length >= 4);
-    if (words.length === 0) return false;
-    const overlaps = words.filter((w) => treatmentWords.has(w)).length;
-    const overlapRatio = overlaps / Math.max(1, Math.min(words.length, treatmentWords.size));
-    return overlaps >= Math.min(2, words.length) || overlapRatio >= 0.72;
-  });
+  return comparisonTexts.some((text) => areVisualMessagesDuplicate(treatmentText, text));
 }
 
 function isTextHeavyTreatment(plan?: VisualTreatmentPlan): boolean {
@@ -912,10 +972,23 @@ export function isWithinPlatformSafeZone(rect: NormalizedRect): boolean {
   return rect.x >= 3.5 && rect.x + rect.width <= 96.5 && rect.y >= 4.5 && rect.y + rect.height <= 90.5;
 }
 
+export interface SpatialOccupiedWindow {
+  label: string;
+  bounds: NormalizedRect;
+  startSec: number;
+  endSec: number;
+}
+
 export interface SpatialFitValidationOptions {
   maxAnimationScale?: number;
   reservedCaptionRegion?: NormalizedRect;
   occupiedRegions?: NormalizedRect[];
+  occupiedWindows?: SpatialOccupiedWindow[];
+  variant?: VisualVariant;
+  supportsCompact?: boolean;
+  baseStartAfterSec?: number;
+  sceneDurationSec?: number;
+  minReadableDurationSec?: number;
 }
 
 function estimateTextFit(
@@ -933,9 +1006,11 @@ function estimateTextFit(
   subjectSafeZonePassed: boolean;
   captionClearancePassed: boolean;
   layerOverlapFree: boolean;
+  readableFloorPassed: boolean;
   reason: string;
 } {
   const maxScale = options?.maxAnimationScale ?? (category === 'headline' ? 1.18 : 1.05);
+  const isCompact = options?.variant === 'COMPACT';
   const clean = text.replace(/\s+/g, ' ').trim();
   if (!anchor) {
     return {
@@ -946,19 +1021,33 @@ function estimateTextFit(
       subjectSafeZonePassed: false,
       captionClearancePassed: false,
       layerOverlapFree: false,
+      readableFloorPassed: false,
       reason: 'No validated negative-space anchor is available.',
     };
   }
 
-  const fontHeightPct = category === 'headline' ? 5.0 : category === 'compact_card' ? 4.4 : 5.6;
-  const maxCharsPerLine = Math.max(8, Math.floor(anchor.width * (category === 'headline' ? 1.35 : 1.05)));
+  // Enforce readable minimum bounds: never shrink text/cards below readable floor
+  const minWidth = category === 'headline' ? 28 : 26;
+  const minHeight = category === 'headline' ? 7.5 : 7.5;
+  const headlineCompactTooLong = category === 'headline' && isCompact && clean.length > 28;
+  const readableFloorPassed = anchor.width >= minWidth && anchor.height >= minHeight && !headlineCompactTooLong;
+
+  const fontHeightPct = isCompact
+    ? (category === 'headline' ? 4.3 : 3.5)
+    : (category === 'headline' ? 5.0 : category === 'compact_card' ? 4.4 : 5.6);
+  const charsFactor = isCompact
+    ? (category === 'headline' ? 1.48 : 1.22)
+    : (category === 'headline' ? 1.35 : 1.05);
+  const maxCharsPerLine = Math.max(8, Math.floor(anchor.width * charsFactor));
   const estimatedLines = clean ? Math.max(1, Math.ceil(clean.length / maxCharsPerLine)) : 1;
-  const requiredHeight = clean ? estimatedLines * fontHeightPct + (category === 'large_card' ? 6 : 3.5) : anchor.height;
+  const verticalPad = isCompact ? 2.2 : (category === 'large_card' ? 6 : 3.5);
+  const requiredHeight = clean ? estimatedLines * fontHeightPct + verticalPad : anchor.height;
   const fitsWidth = !clean || clean.length <= maxCharsPerLine * (category === 'headline' ? 2 : 4);
   const fitsHeight = requiredHeight <= anchor.height + 0.5;
 
   // Use conservative approved bounds inside candidate anchor
-  const boundedHeight = Math.min(anchor.height, Math.max(Math.min(anchor.height, 9), Number(requiredHeight.toFixed(1))));
+  const minBoundedH = isCompact ? 7.5 : 9;
+  const boundedHeight = Math.min(anchor.height, Math.max(Math.min(anchor.height, minBoundedH), Number(requiredHeight.toFixed(1))));
   const approvedBounds: NormalizedRect = {
     x: Number(anchor.x.toFixed(1)),
     y: Number(anchor.y.toFixed(1)),
@@ -997,6 +1086,7 @@ function estimateTextFit(
   const layerOverlapFree = occupiedRegions.every((occ) => calculateRectOverlapArea(scaledBounds, occ) === 0);
 
   const fits =
+    readableFloorPassed &&
     fitsWidth &&
     fitsHeight &&
     platformSafeZonePassed &&
@@ -1013,7 +1103,8 @@ function estimateTextFit(
     subjectSafeZonePassed,
     captionClearancePassed,
     layerOverlapFree,
-    reason: `Estimated ${category} fit (scale ${maxScale.toFixed(2)}x): chars=${clean.length}, lines=${estimatedLines}, region=${Math.round(anchor.width)}x${Math.round(anchor.height)}%, requiredH=${Math.round(requiredHeight)}%, platformSafe=${platformSafeZonePassed}, subjectClear=${subjectSafeZonePassed}, captionClear=${captionClearancePassed}, layerClear=${layerOverlapFree}.`,
+    readableFloorPassed,
+    reason: `Estimated ${isCompact ? 'compact ' : ''}${category} fit (scale ${maxScale.toFixed(2)}x): chars=${clean.length}, lines=${estimatedLines}, region=${Math.round(anchor.width)}x${Math.round(anchor.height)}%, requiredH=${Math.round(requiredHeight)}%, readable=${readableFloorPassed}, platformSafe=${platformSafeZonePassed}, subjectClear=${subjectSafeZonePassed}, captionClear=${captionClearancePassed}, layerClear=${layerOverlapFree}.`,
   };
 }
 
@@ -1037,15 +1128,39 @@ function getFallbackCandidates(reservedCaption?: NormalizedRect): Array<{ region
   return candidates;
 }
 
-function findValidatedAnchor(
+interface AdaptiveSpatialFitResolution {
+  placement: SpatialRegionId;
+  anchor?: NormalizedRect;
+  variant: VisualVariant;
+  startAfterSec: number;
+  strategy: VisualAdaptationStrategy;
+  suppressionReason?: string;
+  alternativesEvaluated: VisualAlternativeEvaluation[];
+  fit: ReturnType<typeof estimateTextFit>;
+}
+
+/**
+ * Adaptive Spatial Composition Pipeline (Order: A -> B -> C -> D -> E):
+ * A. Preferred placement
+ * B. Alternative safe placement
+ * C. Compact presentation (only when renderer supports COMPACT and readable floor passes)
+ * D. Temporal separation (when conflict is caused by another active layer and remaining window stays readable)
+ * E. Suppression with explicit root reason & audit log of evaluated alternatives
+ */
+function resolveAdaptiveSpatialFit(
   spatial: SubjectSpatialAnalysis | undefined,
   preferred: SpatialRegionId | undefined,
   text: string,
   category: 'headline' | 'compact_card' | 'large_card',
   options?: SpatialFitValidationOptions
-): { placement: SpatialRegionId; anchor?: NormalizedRect; fit: ReturnType<typeof estimateTextFit> } {
+): AdaptiveSpatialFitResolution {
   const maxScale = options?.maxAnimationScale ?? (category === 'headline' ? 1.18 : 1.05);
   const reservedCaption = options?.reservedCaptionRegion ?? spatial?.reservedCaptionRegion;
+  const initialVariant: VisualVariant = options?.variant ?? 'BOLD';
+  const supportsCompact = options?.supportsCompact ?? false;
+  const baseStartAfterSec = Math.max(0, options?.baseStartAfterSec ?? 0);
+  const sceneDurationSec = Math.max(0.1, options?.sceneDurationSec ?? 3.0);
+  const minReadableDurationSec = Math.max(0.5, options?.minReadableDurationSec ?? 0.8);
 
   const availableSpaces =
     spatial?.availableNegativeSpaces && spatial.availableNegativeSpaces.length > 0
@@ -1066,38 +1181,209 @@ function findValidatedAnchor(
         spatial?.recommendedPlacement,
         ...(spatial?.alternativePlacements || []),
         ...availableSpaces.map((s) => s.region),
-      ].filter(Boolean) as SpatialRegionId[]
+      ].filter((r): r is SpatialRegionId => Boolean(r) && r !== 'suppressed')
     )
   );
 
-  let lastReason = 'No spatial candidate available.';
-  for (const placement of candidateRegions) {
-    if (placement === 'suppressed') continue;
+  const occupiedWindows: SpatialOccupiedWindow[] = [
+    ...(options?.occupiedWindows || []),
+    ...(options?.occupiedRegions || []).map((bounds, idx) => ({
+      label: `occupied_${idx}`,
+      bounds,
+      startSec: 0,
+      endSec: sceneDurationSec,
+    })),
+  ];
+
+  const getOccupiedForStart = (startSec: number): NormalizedRect[] =>
+    occupiedWindows
+      .filter((w) => Math.min(sceneDurationSec, w.endSec) > Math.max(startSec, w.startSec) + 0.02)
+      .map((w) => w.bounds);
+
+  const alternativesEvaluated: VisualAlternativeEvaluation[] = [];
+  const failedFits: Array<ReturnType<typeof estimateTextFit>> = [];
+
+  const evaluatePlacement = (
+    placement: SpatialRegionId,
+    strategy: VisualAdaptationStrategy,
+    variant: VisualVariant,
+    startAfterSec: number,
+    occupied: NormalizedRect[]
+  ): AdaptiveSpatialFitResolution | null => {
     const region = availableSpaces.find((space) => space.region === placement);
-    if (!region) continue;
+    if (!region) {
+      alternativesEvaluated.push({
+        strategy,
+        placement,
+        variant,
+        startAfterSec,
+        accepted: false,
+        reason: `Region [${placement}] is unavailable in negative space map.`,
+      });
+      return null;
+    }
+
     const fit = estimateTextFit(text, region.bounds, category, spatial, {
       ...options,
+      variant,
       maxAnimationScale: maxScale,
       reservedCaptionRegion: reservedCaption,
+      occupiedRegions: occupied,
     });
-    lastReason = fit.reason;
+    failedFits.push(fit);
+    alternativesEvaluated.push({
+      strategy,
+      placement,
+      variant,
+      startAfterSec,
+      accepted: fit.fits && Boolean(fit.approvedBounds),
+      reason: fit.reason,
+    });
+
     if (fit.fits && fit.approvedBounds) {
-      return { placement, anchor: fit.approvedBounds, fit };
+      return {
+        placement,
+        anchor: fit.approvedBounds,
+        variant,
+        startAfterSec,
+        strategy,
+        alternativesEvaluated,
+        fit,
+      };
+    }
+    return null;
+  };
+
+  const baseOccupied = getOccupiedForStart(baseStartAfterSec);
+  const preferredTarget = candidateRegions[0];
+  const alternativeTargets = candidateRegions.slice(1);
+
+  // A. Preferred placement
+  if (preferredTarget) {
+    const preferredHit = evaluatePlacement(
+      preferredTarget,
+      'PREFERRED',
+      initialVariant,
+      baseStartAfterSec,
+      baseOccupied
+    );
+    if (preferredHit) return preferredHit;
+  }
+
+  // B. Alternative safe placements
+  for (const alt of alternativeTargets) {
+    const altHit = evaluatePlacement(
+      alt,
+      'ALTERNATIVE_PLACEMENT',
+      initialVariant,
+      baseStartAfterSec,
+      baseOccupied
+    );
+    if (altHit) return altHit;
+  }
+
+  // C. Compact presentation (only when supported and readable bounds hold)
+  if (supportsCompact && initialVariant !== 'COMPACT') {
+    for (const regionId of candidateRegions) {
+      const compactHit = evaluatePlacement(
+        regionId,
+        'COMPACT_VARIANT',
+        'COMPACT',
+        baseStartAfterSec,
+        baseOccupied
+      );
+      if (compactHit) return compactHit;
     }
   }
+
+  // D. Temporal separation (shift startAfterSec after conflicting earlier layer when remaining window is readable)
+  const hadLayerConflict = failedFits.some((f) => !f.layerOverlapFree);
+  if (hadLayerConflict) {
+    const candidateShifts = Array.from(
+      new Set(
+        occupiedWindows
+          .filter((w) => w.endSec > baseStartAfterSec + 0.02 && w.endSec <= sceneDurationSec - minReadableDurationSec)
+          .map((w) => Number(w.endSec.toFixed(2)))
+      )
+    ).sort((a, b) => a - b);
+
+    for (const shiftedStart of candidateShifts) {
+      const shiftedOccupied = getOccupiedForStart(shiftedStart);
+      if (shiftedOccupied.length >= baseOccupied.length) continue;
+
+      for (const regionId of candidateRegions) {
+        const temporalHit = evaluatePlacement(
+          regionId,
+          'TEMPORAL_SEPARATION',
+          initialVariant,
+          shiftedStart,
+          shiftedOccupied
+        );
+        if (temporalHit) return temporalHit;
+      }
+
+      if (supportsCompact && initialVariant !== 'COMPACT') {
+        for (const regionId of candidateRegions) {
+          const temporalCompactHit = evaluatePlacement(
+            regionId,
+            'TEMPORAL_SEPARATION',
+            'COMPACT',
+            shiftedStart,
+            shiftedOccupied
+          );
+          if (temporalCompactHit) return temporalCompactHit;
+        }
+      }
+    }
+  }
+
+  // E. Suppression with explicit root reason
+  const anySubjectFail = failedFits.some((f) => !f.subjectSafeZonePassed);
+  const anyCaptionFail = failedFits.some((f) => !f.captionClearancePassed);
+  const anyPlatformFail = failedFits.some((f) => !f.platformSafeZonePassed);
+  const anyLayerConflict = failedFits.some((f) => !f.layerOverlapFree);
+
+  let suppressionReason = 'SPATIAL_NO_SAFE_CORRIDOR';
+  if (anySubjectFail && anyCaptionFail) {
+    suppressionReason = 'SPATIAL_HEAD_AND_CAPTION_CONFLICT';
+  } else if (anySubjectFail) {
+    suppressionReason = 'SPATIAL_SUBJECT_HEAD_CONFLICT';
+  } else if (anyCaptionFail) {
+    suppressionReason = 'SPATIAL_CAPTION_RESERVATION_CONFLICT';
+  } else if (anyLayerConflict) {
+    suppressionReason = 'SPATIAL_TEMPORAL_WINDOW_TOO_SHORT';
+  } else if (anyPlatformFail) {
+    suppressionReason = 'SPATIAL_PLATFORM_SAFE_ZONE_VIOLATION';
+  }
+
+  const lastReason = failedFits[failedFits.length - 1]?.reason || 'No valid spatial candidate exists.';
+  alternativesEvaluated.push({
+    strategy: 'SUPPRESSED',
+    placement: 'suppressed',
+    variant: initialVariant,
+    startAfterSec: baseStartAfterSec,
+    accepted: false,
+    reason: `${suppressionReason}: ${lastReason}`,
+  });
 
   return {
     placement: 'suppressed',
     anchor: undefined,
+    variant: initialVariant,
+    startAfterSec: baseStartAfterSec,
+    strategy: 'SUPPRESSED',
+    suppressionReason,
+    alternativesEvaluated,
     fit: {
       fits: false,
       maxAnimationScale: maxScale,
       estimatedBoundsUsed: true,
-      platformSafeZonePassed: false,
-      subjectSafeZonePassed: !spatial?.is_talking_head,
-      captionClearancePassed: false,
-      layerOverlapFree: false,
-      reason: `No valid spatial corridor fits ${category} without violating head protection, caption reservation, layer overlap, or platform safe zone. Last check: ${lastReason}`,
+      platformSafeZonePassed: !anyPlatformFail,
+      subjectSafeZonePassed: !spatial?.is_talking_head || !anySubjectFail,
+      captionClearancePassed: !anyCaptionFail,
+      layerOverlapFree: !anyLayerConflict,
+      readableFloorPassed: false,
+      reason: `Adaptive spatial pipeline exhausted A->B->C->D (${alternativesEvaluated.length} checks). Root cause: ${suppressionReason}. Last check: ${lastReason}`,
     },
   };
 }
@@ -1105,53 +1391,559 @@ function findValidatedAnchor(
 export function getHeadlineCompositionDecision(
   scene: Partial<SceneEditPlan> | any,
   options?: SpatialFitValidationOptions
-): {
-  render: boolean;
-  spatialPlacement?: SpatialRegionId;
-  spatialAnchor?: NormalizedRect;
-  maxAnimationScale?: number;
-  estimatedBoundsUsed?: boolean;
-  suppressionReason?: string;
-  reason: string;
-} {
-  const headline = getPublicHeadline(scene);
-  if (!headline) {
-    return { render: false, suppressionReason: 'NO_HEADLINE_TEXT', reason: 'No public headline text is available.' };
+): HeadlineCompositionDecision {
+  const candidateGate = evaluateCandidateUpperHeadlineGate(scene);
+  if (!candidateGate.render) {
+    return {
+      render: false,
+      text: '',
+      mode: candidateGate.mode,
+      semanticPurpose: candidateGate.semanticPurpose,
+      spatialPlacement: 'suppressed',
+      strategy: 'SUPPRESSED',
+      suppressionReason: candidateGate.suppressionReason || 'NO_HEADLINE_TEXT',
+      reason: `Headline candidate not eligible for display (${candidateGate.suppressionReason || 'NO_HEADLINE_TEXT'}).`,
+    };
   }
 
+  const headline = candidateGate.text;
   const spatial: SubjectSpatialAnalysis | undefined = scene?.composition_profile?.spatialAnalysis || scene?.spatial_analysis;
   const reservedCaptionRegion =
     options?.reservedCaptionRegion ||
     spatial?.reservedCaptionRegion ||
     buildReservedCaptionRegion(scene, false, Boolean(scene?.visual_evidence), Boolean(scene?.broll));
 
-  const fit = findValidatedAnchor(spatial, spatial?.recommendedPlacement || 'upper', headline, 'headline', {
+  const sceneDur = Math.max(0.1, Number(scene?.end || 0) - Number(scene?.start || 0)) || 3.0;
+  const fit = resolveAdaptiveSpatialFit(spatial, spatial?.recommendedPlacement || 'upper', headline, 'headline', {
     ...options,
     maxAnimationScale: options?.maxAnimationScale ?? 1.18,
     reservedCaptionRegion,
+    supportsCompact: headline.length <= 28,
+    sceneDurationSec: options?.sceneDurationSec ?? sceneDur,
+    minReadableDurationSec: 0.8,
   });
 
   if (fit.placement === 'suppressed' || !fit.anchor) {
-    const suppressionReason = `SPATIAL_NO_SAFE_CORRIDOR: ${fit.fit.reason}`;
+    const suppressionReason = `${fit.suppressionReason || 'SPATIAL_NO_SAFE_CORRIDOR'}: ${fit.fit.reason}`;
     return {
       render: false,
+      text: headline,
+      mode: candidateGate.mode,
+      semanticPurpose: candidateGate.semanticPurpose,
       spatialPlacement: 'suppressed',
       maxAnimationScale: fit.fit.maxAnimationScale,
       estimatedBoundsUsed: fit.fit.estimatedBoundsUsed,
+      strategy: 'SUPPRESSED',
       suppressionReason,
-      reason: `Spatial Ownership Guard: Headline suppressed because no candidate cleared subject head, active caption reservation, layer bounds, and frame safe zone. ${fit.fit.reason}`,
+      alternativesEvaluated: fit.alternativesEvaluated,
+      reason: `Spatial Ownership Guard: Headline suppressed after adaptive evaluation because no safe corridor fits. ${fit.fit.reason}`,
     };
   }
 
   return {
     render: true,
+    text: headline,
+    mode: candidateGate.mode,
+    semanticPurpose: candidateGate.semanticPurpose,
     spatialPlacement: fit.placement,
     spatialAnchor: fit.anchor,
     maxAnimationScale: fit.fit.maxAnimationScale,
     estimatedBoundsUsed: fit.fit.estimatedBoundsUsed,
+    strategy: fit.strategy,
+    alternativesEvaluated: fit.alternativesEvaluated,
     reason: spatial?.is_talking_head
-      ? `Headline placed in heuristic subject-protected negative space clear of caption & frame borders. ${fit.fit.reason}`
-      : `Headline placed in caption-safe and platform-safe anchor [${fit.placement}]. ${fit.fit.reason}`,
+      ? `Headline placed via [${fit.strategy}] in heuristic subject-protected negative space [${fit.placement}] clear of caption & frame borders.`
+      : `Headline placed via [${fit.strategy}] in caption-safe and platform-safe anchor [${fit.placement}].`,
+  };
+}
+
+function getInternalLayerContent(scene: Partial<SceneEditPlan> | any): string {
+  const candidate = getCandidateHeadline(scene);
+  if (candidate) return candidate;
+  const fallback = scene?.typographyEmphasisText || scene?.key_phrase || scene?.headline || scene?.hookText || '';
+  return String(fallback).replace(/\s+/g, ' ').trim().toUpperCase();
+}
+
+function evaluateSingleVisualTreatment(
+  scene: Partial<SceneEditPlan> | any,
+  plan: VisualTreatmentPlan,
+  options?: SpatialFitValidationOptions
+): VisualTreatmentLayerDecision {
+  const profile = scene.composition_profile as SceneCompositionProfile | undefined;
+  const shared = profile ? (profile.sharedComposition || buildSharedCompositionContract(profile)) : undefined;
+
+  if (profile && shared && (!shared.treatmentAvailability.allowed || isElementSuppressed('VISUAL_TREATMENT', profile))) {
+    return {
+      render: false,
+      startAfterSec: shared.treatmentAvailability.startAfterSec,
+      placement: plan.placement,
+      spatialPlacement: 'suppressed',
+      strategy: 'SUPPRESSED',
+      suppressionReason: 'COMPOSITION_SUPPRESSED',
+      reason: shared.treatmentAvailability.reason,
+    };
+  }
+
+  if (profile && shared && shared.ctaProtection.active && plan.template !== 'CTA_ACTION') {
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: plan.placement,
+      spatialPlacement: 'suppressed',
+      strategy: 'SUPPRESSED',
+      suppressionReason: 'CTA_PROTECTION_ACTIVE',
+      reason: shared.ctaProtection.reason,
+    };
+  }
+
+  const spatial: SubjectSpatialAnalysis | undefined = profile?.spatialAnalysis || scene.spatial_analysis;
+  const reservedCaptionRegion =
+    options?.reservedCaptionRegion ||
+    spatial?.reservedCaptionRegion ||
+    buildReservedCaptionRegion(scene, false, Boolean(scene?.visual_evidence), Boolean(scene?.broll));
+
+  if (spatial?.isCloseUpOrDominant && (plan.template === 'ANIMATED_LIST' || plan.template === 'ICON_NETWORK' || plan.template === 'BEFORE_AFTER')) {
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: 'LOWER_THIRD',
+      spatialPlacement: 'suppressed',
+      maxAnimationScale: 1.05,
+      estimatedBoundsUsed: true,
+      strategy: 'SUPPRESSED',
+      suppressionReason: 'DOMINANT_TALKING_HEAD_PROTECTION',
+      reason: 'Subject-Aware Protection: Dominant close-up talent requires clean talking-head delivery without large occluding graphics.',
+    };
+  }
+
+  const hasUpperHeadline = profile
+    ? (profile.headlinePriority !== 'SUPPRESSED' && evaluateCandidateUpperHeadlineGate(scene).render)
+    : evaluateCandidateUpperHeadlineGate(scene).render;
+  const textHeavy = isTextHeavyTreatment(plan);
+  const duplicateText = hasDuplicateSemanticText(scene, plan);
+
+  if (duplicateText && hasUpperHeadline && profile?.talkingHeadPriority === 'PRIMARY') {
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: plan.placement,
+      spatialPlacement: 'suppressed',
+      maxAnimationScale: 1.05,
+      estimatedBoundsUsed: true,
+      strategy: 'SUPPRESSED',
+      suppressionReason: 'DUPLICATE_UPPER_TEXT_WITH_TALKING_HEAD',
+      reason: 'Text-heavy treatment duplicates the upper headline while talking-head delivery is primary.',
+    };
+  }
+
+  if (duplicateText && textHeavy) {
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: plan.placement,
+      spatialPlacement: 'suppressed',
+      maxAnimationScale: 1.05,
+      estimatedBoundsUsed: true,
+      strategy: 'SUPPRESSED',
+      suppressionReason: 'SEMANTIC_DUPLICATION_GUARD',
+      reason: 'Semantic occupancy guard: text-oriented treatment duplicates caption or approved editorial typography.',
+    };
+  }
+
+  const sceneDur = Math.max(0.1, Number(scene?.end || 0) - Number(scene?.start || 0)) || 3.0;
+  const baseStartAfterSec = options?.baseStartAfterSec ?? (
+    shared
+      ? (hasUpperHeadline && textHeavy
+          ? Math.max(shared.treatmentAvailability.startAfterSec, profile?.hookFocalLockDurationSec || 0)
+          : shared.treatmentAvailability.startAfterSec)
+      : 0
+  );
+
+  const treatmentText = getTreatmentText(plan) || getCandidateHeadline(scene) || plan.template;
+  const treatmentCategory = plan.template === 'KEYWORD_POP' || plan.template === 'CLAIM_CARD'
+    ? 'compact_card'
+    : 'large_card';
+  const maxScale = plan.template === 'KEYWORD_POP' ? 1.12 : 1.05;
+
+  const validatedTreatmentRegion = resolveAdaptiveSpatialFit(
+    spatial,
+    spatial?.recommendedPlacement,
+    treatmentText,
+    treatmentCategory,
+    {
+      ...options,
+      variant: plan.variant ?? 'BOLD',
+      supportsCompact: true,
+      maxAnimationScale: maxScale,
+      reservedCaptionRegion,
+      baseStartAfterSec,
+      sceneDurationSec: options?.sceneDurationSec ?? sceneDur,
+      minReadableDurationSec: Math.min(1.0, Math.max(0.6, sceneDur * 0.45)),
+    }
+  );
+
+  if (validatedTreatmentRegion.placement === 'suppressed' || !validatedTreatmentRegion.anchor) {
+    return {
+      render: false,
+      startAfterSec: validatedTreatmentRegion.startAfterSec,
+      placement: 'CENTER',
+      spatialPlacement: 'suppressed',
+      variant: validatedTreatmentRegion.variant,
+      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
+      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
+      strategy: 'SUPPRESSED',
+      suppressionReason: validatedTreatmentRegion.suppressionReason || 'SPATIAL_NO_SAFE_CORRIDOR',
+      alternativesEvaluated: validatedTreatmentRegion.alternativesEvaluated,
+      reason: `Spatial Ownership Guard: Visual treatment suppressed after adaptive A->B->C->D pipeline. ${validatedTreatmentRegion.fit.reason}`,
+    };
+  }
+
+  const resolvedPlacement: TreatmentPlacement = toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement));
+
+  return {
+    render: true,
+    startAfterSec: validatedTreatmentRegion.startAfterSec,
+    placement: resolvedPlacement,
+    spatialPlacement: validatedTreatmentRegion.placement,
+    spatialAnchor: validatedTreatmentRegion.anchor,
+    variant: validatedTreatmentRegion.variant,
+    maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
+    estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
+    strategy: validatedTreatmentRegion.strategy,
+    alternativesEvaluated: validatedTreatmentRegion.alternativesEvaluated,
+    reason: validatedTreatmentRegion.startAfterSec > 0
+      ? `Visual treatment placed via [${validatedTreatmentRegion.strategy}] at [${validatedTreatmentRegion.placement}] after ${validatedTreatmentRegion.startAfterSec.toFixed(2)}s.`
+      : `Visual treatment placed via [${validatedTreatmentRegion.strategy}] in validated spatial corridor [${validatedTreatmentRegion.placement}].`,
+  };
+}
+
+/**
+ * Single Visual Authority (T02 + T03):
+ * Evaluates headline + normalized visual_treatment & internal brollFormat candidates
+ * through a single shared semantic, temporal, and adaptive spatial ownership pipeline.
+ */
+export function resolveUnifiedVisualLayersDecision(
+  scene: Partial<SceneEditPlan> | any,
+  options?: {
+    reservedCaptionRegion?: NormalizedRect;
+    headlineDecision?: HeadlineCompositionDecision;
+    currentTime?: number;
+  }
+): UnifiedVisualAuthorityResult {
+  const spatial: SubjectSpatialAnalysis | undefined = scene?.composition_profile?.spatialAnalysis || scene?.spatial_analysis;
+  const reservedCaptionRegion =
+    options?.reservedCaptionRegion ||
+    spatial?.reservedCaptionRegion ||
+    buildReservedCaptionRegion(scene, false, Boolean(scene?.visual_evidence), Boolean(scene?.broll));
+
+  const headlineDecision = options?.headlineDecision || getHeadlineCompositionDecision(scene, { reservedCaptionRegion });
+  const sceneStart = Number(scene?.start || 0);
+  const sceneDur = Math.max(0.1, Number(scene?.end || 0) - sceneStart) || 3.0;
+  const sceneEnd = sceneStart + sceneDur;
+
+  const occupiedWindows: SpatialOccupiedWindow[] = [];
+  if (headlineDecision.render && headlineDecision.spatialAnchor) {
+    occupiedWindows.push({
+      label: 'Headline',
+      bounds: expandRectByScale(headlineDecision.spatialAnchor, headlineDecision.maxAnimationScale || 1.18),
+      startSec: 0,
+      endSec: Math.min(sceneDur, 2.8),
+    });
+  }
+
+  const profile = scene?.composition_profile as SceneCompositionProfile | undefined;
+  const shared = profile ? (profile.sharedComposition || buildSharedCompositionContract(profile)) : undefined;
+
+  const candidates: Array<{
+    candidate: VisualLayerCandidate;
+    vtPlan?: VisualTreatmentPlan;
+    internalFormat?: 'typography' | 'motion_graphic' | 'data_card';
+  }> = [];
+
+  const vtPlan = scene?.visual_treatment as VisualTreatmentPlan | undefined;
+  if (vtPlan && vtPlan.family !== 'TALKING_HEAD') {
+    const startAfterSec = shared ? shared.treatmentAvailability.startAfterSec : 0;
+    const vtDur = Math.max(0.8, Math.min(vtPlan.duration || sceneDur, sceneDur - startAfterSec));
+    candidates.push({
+      candidate: {
+        id: `scene_${scene?.id ?? 0}_vt_${vtPlan.template.toLowerCase()}`,
+        source: 'visual_treatment',
+        templateOrType: vtPlan.template,
+        content: getTreatmentText(vtPlan) || getCandidateHeadline(scene) || vtPlan.template,
+        semanticPurpose: vtPlan.rationale || scene?.aiCreativeIntent?.visualPurpose || scene?.visual_intent || 'visual_treatment',
+        priority: 100,
+        startTimeSec: sceneStart + startAfterSec,
+        endTimeSec: Math.min(sceneEnd, sceneStart + startAfterSec + vtDur),
+        preferredPlacement: spatial?.recommendedPlacement,
+        category: vtPlan.template === 'KEYWORD_POP' || vtPlan.template === 'CLAIM_CARD' ? 'compact_card' : 'large_card',
+        maxAnimationScale: vtPlan.template === 'KEYWORD_POP' ? 1.12 : 1.05,
+        supportsCompact: true,
+      },
+      vtPlan,
+    });
+  }
+
+  const brollFmt = scene?.brollFormat;
+  if (brollFmt === 'typography' || brollFmt === 'motion_graphic' || brollFmt === 'data_card') {
+    const internalText = getInternalLayerContent(scene);
+    candidates.push({
+      candidate: {
+        id: `scene_${scene?.id ?? 0}_internal_${brollFmt}`,
+        source: 'internal_broll_format',
+        templateOrType: brollFmt,
+        content: internalText,
+        semanticPurpose: scene?.typographySemanticPurpose || scene?.visualDecision || brollFmt,
+        priority: 60,
+        startTimeSec: sceneStart,
+        endTimeSec: sceneEnd,
+        preferredPlacement: spatial?.recommendedPlacement,
+        category: 'compact_card',
+        maxAnimationScale: 1.10,
+        supportsCompact: true,
+      },
+      internalFormat: brollFmt,
+    });
+  }
+
+  // Sort by priority descending (Single authority resolves highest priority candidate first)
+  candidates.sort((a, b) => b.candidate.priority - a.candidate.priority);
+
+  const visualLayers: UnifiedVisualLayerDecision[] = [];
+  const approvedLayers: UnifiedVisualLayerDecision[] = [];
+
+  for (const item of candidates) {
+    const c = item.candidate;
+
+    if (item.vtPlan) {
+      const vtDecision = evaluateSingleVisualTreatment(scene, item.vtPlan, {
+        reservedCaptionRegion,
+        occupiedWindows,
+        sceneDurationSec: sceneDur,
+      });
+
+      const vtDur = Math.max(0.6, Math.min(item.vtPlan.duration || sceneDur, sceneDur - vtDecision.startAfterSec));
+      const unifiedVt: UnifiedVisualLayerDecision = {
+        id: c.id,
+        source: 'visual_treatment',
+        templateOrType: c.templateOrType,
+        content: c.content,
+        semanticPurpose: c.semanticPurpose,
+        priority: c.priority,
+        startTimeSec: sceneStart + vtDecision.startAfterSec,
+        endTimeSec: Math.min(sceneEnd, sceneStart + vtDecision.startAfterSec + vtDur),
+        startAfterSec: vtDecision.startAfterSec,
+        durationSec: vtDur,
+        placement: vtDecision.placement,
+        spatialPlacement: vtDecision.render ? (vtDecision.spatialPlacement || 'upper') : 'suppressed',
+        spatialAnchor: vtDecision.render ? vtDecision.spatialAnchor : undefined,
+        spatialBounds: vtDecision.render ? vtDecision.spatialAnchor : undefined,
+        variant: vtDecision.variant,
+        maxAnimationScale: vtDecision.maxAnimationScale,
+        estimatedBoundsUsed: vtDecision.estimatedBoundsUsed,
+        strategy: vtDecision.strategy,
+        render: vtDecision.render,
+        suppressionReason: vtDecision.render ? undefined : vtDecision.suppressionReason,
+        reason: vtDecision.reason,
+        alternativesEvaluated: vtDecision.alternativesEvaluated,
+      };
+
+      visualLayers.push(unifiedVt);
+      if (unifiedVt.render && unifiedVt.spatialAnchor) {
+        approvedLayers.push(unifiedVt);
+        occupiedWindows.push({
+          label: c.id,
+          bounds: expandRectByScale(unifiedVt.spatialAnchor, unifiedVt.maxAnimationScale || 1.05),
+          startSec: unifiedVt.startAfterSec,
+          endSec: Math.min(sceneDur, unifiedVt.startAfterSec + unifiedVt.durationSec),
+        });
+      }
+      continue;
+    }
+
+    if (item.internalFormat) {
+      const fmt = item.internalFormat;
+      let preSuppressReason: string | undefined;
+      let preReason = '';
+
+      if (!c.content) {
+        preSuppressReason = 'NO_INTERNAL_LAYER_CONTENT';
+        preReason = 'Internal visual layer skipped because no editorial content is available.';
+      } else if (
+        approvedLayers.some(
+          (approved) =>
+            approved.source === 'visual_treatment' &&
+            (areVisualMessagesDuplicate(approved.content, c.content) ||
+              (shared && approvedLayers.length >= Math.max(1, shared.treatmentAvailability.maxConcurrentVisualLayers)))
+        )
+      ) {
+        preSuppressReason = 'UNIFIED_WITH_APPROVED_VISUAL_TREATMENT';
+        preReason = 'Internal visual layer suppressed because unified Composition Engine approved a higher-priority visual treatment for this scene.';
+      } else if (
+        headlineDecision.render &&
+        headlineDecision.text &&
+        areVisualMessagesDuplicate(headlineDecision.text, c.content)
+      ) {
+        preSuppressReason = 'DUPLICATE_UPPER_TEXT_WITH_HEADLINE';
+        preReason = 'Internal visual layer suppressed because it repeats the approved headline message.';
+      } else if (
+        profile &&
+        ['motion_graphic', 'typography'].includes(fmt) &&
+        isElementSuppressed('DECORATIVE_MOTION_GRAPHICS', profile)
+      ) {
+        preSuppressReason = 'DECORATIVE_MOTION_GRAPHICS_SUPPRESSED';
+        preReason = 'Composition profile suppressed decorative motion graphics / typography in this scene.';
+      } else if (profile && shared && shared.ctaProtection.active) {
+        preSuppressReason = 'CTA_PROTECTION_ACTIVE';
+        preReason = shared.ctaProtection.reason;
+      }
+
+      if (preSuppressReason) {
+        visualLayers.push({
+          id: c.id,
+          source: 'internal_broll_format',
+          templateOrType: fmt,
+          content: c.content,
+          semanticPurpose: c.semanticPurpose,
+          priority: c.priority,
+          startTimeSec: sceneStart,
+          endTimeSec: sceneEnd,
+          startAfterSec: 0,
+          durationSec: 0,
+          spatialPlacement: 'suppressed',
+          variant: 'COMPACT',
+          maxAnimationScale: c.maxAnimationScale,
+          estimatedBoundsUsed: true,
+          strategy: 'SUPPRESSED',
+          render: false,
+          suppressionReason: preSuppressReason,
+          reason: preReason,
+        });
+        continue;
+      }
+
+      const fit = resolveAdaptiveSpatialFit(spatial, spatial?.recommendedPlacement, c.content, 'compact_card', {
+        reservedCaptionRegion,
+        occupiedWindows,
+        variant: 'BOLD',
+        supportsCompact: true,
+        maxAnimationScale: c.maxAnimationScale,
+        baseStartAfterSec: shared?.hookFocalLockActive || headlineDecision.render ? Math.min(sceneDur, 0) : 0,
+        sceneDurationSec: sceneDur,
+        minReadableDurationSec: Math.min(0.8, Math.max(0.5, sceneDur * 0.4)),
+      });
+
+      const approved = fit.placement !== 'suppressed' && Boolean(fit.anchor);
+      const startAfter = fit.startAfterSec;
+      const durSec = approved ? Math.max(0.8, sceneDur - startAfter) : 0;
+
+      const unifiedInternal: UnifiedVisualLayerDecision = {
+        id: c.id,
+        source: 'internal_broll_format',
+        templateOrType: fmt,
+        content: c.content,
+        semanticPurpose: c.semanticPurpose,
+        priority: c.priority,
+        startTimeSec: sceneStart + startAfter,
+        endTimeSec: Math.min(sceneEnd, sceneStart + startAfter + durSec),
+        startAfterSec: startAfter,
+        durationSec: durSec,
+        placement: approved ? toTreatmentPlacement(toCompositionRegion(fit.placement)) : 'UPPER_THIRD',
+        spatialPlacement: approved ? fit.placement : 'suppressed',
+        spatialAnchor: approved ? fit.anchor : undefined,
+        spatialBounds: approved ? fit.anchor : undefined,
+        variant: fit.variant,
+        maxAnimationScale: fit.fit.maxAnimationScale,
+        estimatedBoundsUsed: fit.fit.estimatedBoundsUsed,
+        strategy: fit.strategy,
+        render: approved,
+        suppressionReason: approved ? undefined : (fit.suppressionReason || 'SPATIAL_NO_SAFE_CORRIDOR'),
+        reason: approved
+          ? `Internal visual layer [${fmt}] placed via [${fit.strategy}] in [${fit.placement}].`
+          : `Internal visual layer [${fmt}] suppressed after adaptive A->B->C->D check: ${fit.fit.reason}`,
+        alternativesEvaluated: fit.alternativesEvaluated,
+      };
+
+      visualLayers.push(unifiedInternal);
+      if (unifiedInternal.render && unifiedInternal.spatialAnchor) {
+        approvedLayers.push(unifiedInternal);
+        occupiedWindows.push({
+          label: c.id,
+          bounds: expandRectByScale(unifiedInternal.spatialAnchor, unifiedInternal.maxAnimationScale || 1.1),
+          startSec: unifiedInternal.startAfterSec,
+          endSec: Math.min(sceneDur, unifiedInternal.startAfterSec + unifiedInternal.durationSec),
+        });
+      }
+    }
+  }
+
+  // Project legacy fields strictly from unified visualLayers decision
+  const vtLayer = visualLayers.find((l) => l.source === 'visual_treatment');
+  const elapsed = getSceneElapsed(scene, options?.currentTime);
+  const temporalWait = vtLayer && vtLayer.render && elapsed !== undefined && elapsed < vtLayer.startAfterSec;
+
+  const visualTreatment: VisualTreatmentLayerDecision = vtLayer
+    ? {
+        render: temporalWait ? false : vtLayer.render,
+        startAfterSec: vtLayer.startAfterSec,
+        placement: vtLayer.placement || 'CENTER',
+        spatialPlacement: vtLayer.spatialPlacement,
+        spatialAnchor: vtLayer.spatialAnchor,
+        variant: vtLayer.variant,
+        maxAnimationScale: vtLayer.maxAnimationScale,
+        estimatedBoundsUsed: vtLayer.estimatedBoundsUsed,
+        strategy: vtLayer.strategy,
+        suppressionReason: temporalWait ? 'TEMPORAL_HOOK_OWNERSHIP_ACTIVE' : vtLayer.suppressionReason,
+        reason: temporalWait
+          ? 'Layer waits until its approved temporal separation window begins.'
+          : vtLayer.reason,
+        alternativesEvaluated: vtLayer.alternativesEvaluated,
+      }
+    : {
+        render: false,
+        startAfterSec: 0,
+        placement: 'CENTER',
+        spatialPlacement: 'suppressed',
+        strategy: 'SUPPRESSED',
+        suppressionReason: 'NO_VISUAL_TREATMENT',
+        reason: 'No visual treatment is available for this frame.',
+      };
+
+  const internalLayer = visualLayers.find((l) => l.source === 'internal_broll_format');
+  const internalVisualLayer = internalLayer
+    ? {
+        layerId: internalLayer.id,
+        brollFormat: (internalLayer.templateOrType as SceneEditPlan['brollFormat']) || 'none',
+        content: internalLayer.content,
+        render: internalLayer.render,
+        startAfterSec: internalLayer.startAfterSec,
+        durationSec: internalLayer.durationSec,
+        spatialPlacement: internalLayer.spatialPlacement,
+        spatialAnchor: internalLayer.spatialAnchor,
+        variant: internalLayer.variant,
+        maxAnimationScale: internalLayer.maxAnimationScale,
+        estimatedBoundsUsed: internalLayer.estimatedBoundsUsed,
+        strategy: internalLayer.strategy,
+        suppressionReason: internalLayer.suppressionReason,
+        reason: internalLayer.reason,
+        alternativesEvaluated: internalLayer.alternativesEvaluated,
+      }
+    : {
+        brollFormat: (scene?.brollFormat || 'none') as NonNullable<SceneEditPlan['brollFormat']>,
+        content: undefined,
+        render: false,
+        startAfterSec: 0,
+        durationSec: 0,
+        spatialPlacement: 'suppressed' as const,
+        strategy: 'SUPPRESSED' as const,
+        suppressionReason: 'NO_INTERNAL_LAYER',
+        reason: 'No approved renderable internal visual layer.',
+      };
+
+  return {
+    headline: headlineDecision,
+    visualLayers,
+    visualTreatment,
+    internalVisualLayer,
   };
 }
 
@@ -1166,148 +1958,65 @@ export function getVisualTreatmentCompositionDecision(
       render: false,
       startAfterSec: 0,
       placement: 'CENTER',
+      spatialPlacement: 'suppressed',
+      strategy: 'SUPPRESSED',
       suppressionReason: 'NO_VISUAL_TREATMENT',
       reason: 'No visual treatment is available for this frame.',
     };
   }
 
-  const profile = scene.composition_profile as SceneCompositionProfile | undefined;
-  const shared = profile ? (profile.sharedComposition || buildSharedCompositionContract(profile)) : undefined;
-
-  if (profile && shared && (!shared.treatmentAvailability.allowed || isElementSuppressed('VISUAL_TREATMENT', profile))) {
-    return {
-      render: false,
-      startAfterSec: shared.treatmentAvailability.startAfterSec,
-      placement: plan.placement,
-      suppressionReason: 'COMPOSITION_SUPPRESSED',
-      reason: shared.treatmentAvailability.reason,
-    };
-  }
-
-  if (profile && shared && shared.ctaProtection.active && plan.template !== 'CTA_ACTION') {
-    return {
-      render: false,
-      startAfterSec: 0,
-      placement: plan.placement,
-      suppressionReason: 'CTA_PROTECTION_ACTIVE',
-      reason: shared.ctaProtection.reason,
-    };
-  }
-
-  const spatial: SubjectSpatialAnalysis | undefined = profile?.spatialAnalysis || scene.spatial_analysis;
-  const reservedCaptionRegion =
-    options?.reservedCaptionRegion ||
-    spatial?.reservedCaptionRegion ||
-    buildReservedCaptionRegion(scene, false, Boolean(scene?.visual_evidence), Boolean(scene?.broll));
-
-  const treatmentText = getTreatmentText(plan) || getPublicHeadline(scene) || plan.template;
-  const treatmentCategory = plan.template === 'KEYWORD_POP' || plan.template === 'CLAIM_CARD'
-    ? 'compact_card'
-    : 'large_card';
-  const maxScale = plan.template === 'KEYWORD_POP' ? 1.12 : 1.05;
-
-  const validatedTreatmentRegion = findValidatedAnchor(
-    spatial,
-    spatial?.recommendedPlacement,
-    treatmentText,
-    treatmentCategory,
-    {
-      ...options,
-      maxAnimationScale: maxScale,
-      reservedCaptionRegion,
+  // If scene already has an approved unified contract decision for this treatment and no explicit custom occupied regions were passed, honor it cleanly
+  if (
+    scene.finalRenderContract?.visualTreatment &&
+    !options?.occupiedRegions &&
+    !options?.occupiedWindows &&
+    scene.finalRenderContract.visualTreatment.plan?.template === plan.template
+  ) {
+    const cvt = scene.finalRenderContract.visualTreatment;
+    const elapsed = getSceneElapsed(scene, currentTime);
+    if (cvt.render && elapsed !== undefined && elapsed < (cvt.startAfterSec || 0)) {
+      return {
+        render: false,
+        startAfterSec: cvt.startAfterSec || 0,
+        placement: cvt.placement || plan.placement,
+        spatialPlacement: cvt.spatialPlacement,
+        spatialAnchor: cvt.spatialAnchor,
+        variant: cvt.variant,
+        maxAnimationScale: cvt.maxAnimationScale,
+        estimatedBoundsUsed: cvt.estimatedBoundsUsed,
+        strategy: cvt.strategy,
+        suppressionReason: 'TEMPORAL_HOOK_OWNERSHIP_ACTIVE',
+        reason: 'Layer waits until its approved temporal separation window begins.',
+        alternativesEvaluated: cvt.alternativesEvaluated,
+      };
     }
-  );
-
-  if (validatedTreatmentRegion.placement === 'suppressed' || !validatedTreatmentRegion.anchor) {
     return {
-      render: false,
-      startAfterSec: 0,
-      placement: 'CENTER',
-      spatialPlacement: 'suppressed',
-      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
-      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
-      suppressionReason: 'SPATIAL_NO_SAFE_CORRIDOR',
-      reason: `Spatial Ownership Guard: Visual treatment suppressed because no region clears protected subject, caption zone, active headline, and platform safe zone. ${validatedTreatmentRegion.fit.reason}`,
+      render: cvt.render,
+      startAfterSec: cvt.startAfterSec || 0,
+      placement: cvt.placement || plan.placement,
+      spatialPlacement: cvt.spatialPlacement,
+      spatialAnchor: cvt.spatialAnchor,
+      variant: cvt.variant,
+      maxAnimationScale: cvt.maxAnimationScale,
+      estimatedBoundsUsed: cvt.estimatedBoundsUsed,
+      strategy: cvt.strategy,
+      suppressionReason: cvt.suppressionReason,
+      reason: cvt.reason,
+      alternativesEvaluated: cvt.alternativesEvaluated,
     };
   }
 
-  if (spatial?.isCloseUpOrDominant && (plan.template === 'ANIMATED_LIST' || plan.template === 'ICON_NETWORK' || plan.template === 'BEFORE_AFTER')) {
-    return {
-      render: false,
-      startAfterSec: 0,
-      placement: 'LOWER_THIRD',
-      spatialPlacement: 'suppressed',
-      maxAnimationScale: maxScale,
-      estimatedBoundsUsed: true,
-      suppressionReason: 'DOMINANT_TALKING_HEAD_PROTECTION',
-      reason: 'Subject-Aware Protection: Dominant close-up talent requires clean talking-head delivery without large occluding graphics.',
-    };
-  }
-
-  const hasUpperHeadline = profile ? (profile.headlinePriority !== 'SUPPRESSED' && Boolean(getPublicHeadline(scene))) : Boolean(getPublicHeadline(scene));
-  const textHeavy = isTextHeavyTreatment(plan);
-  const duplicateText = hasDuplicateSemanticText(scene, plan);
-  const startAfterSec = shared
-    ? (hasUpperHeadline && textHeavy
-        ? Math.max(shared.treatmentAvailability.startAfterSec, profile?.hookFocalLockDurationSec || 0)
-        : shared.treatmentAvailability.startAfterSec)
-    : 0;
+  const decision = evaluateSingleVisualTreatment(scene, plan, options);
   const elapsed = getSceneElapsed(scene, currentTime);
-
-  if (elapsed !== undefined && elapsed < startAfterSec) {
+  if (decision.render && elapsed !== undefined && elapsed < decision.startAfterSec) {
     return {
+      ...decision,
       render: false,
-      startAfterSec,
-      placement: toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement)),
-      spatialPlacement: validatedTreatmentRegion.placement,
-      spatialAnchor: validatedTreatmentRegion.anchor,
-      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
-      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
       suppressionReason: 'TEMPORAL_HOOK_OWNERSHIP_ACTIVE',
-      reason: 'Hook temporal ownership is active; visual treatment waits until the focal lock releases.',
+      reason: 'Layer waits until its approved temporal separation window begins.',
     };
   }
-
-  if (duplicateText && hasUpperHeadline && profile?.talkingHeadPriority === 'PRIMARY') {
-    return {
-      render: false,
-      startAfterSec,
-      placement: toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement)),
-      spatialPlacement: 'suppressed',
-      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
-      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
-      suppressionReason: 'DUPLICATE_UPPER_TEXT_WITH_TALKING_HEAD',
-      reason: 'Text-heavy treatment duplicates the upper headline while talking-head delivery is primary.',
-    };
-  }
-
-  if (duplicateText && textHeavy) {
-    return {
-      render: false,
-      startAfterSec,
-      placement: toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement)),
-      spatialPlacement: 'suppressed',
-      maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
-      estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
-      suppressionReason: 'SEMANTIC_DUPLICATION_GUARD',
-      reason: 'Semantic occupancy guard: text-oriented treatment duplicates caption or approved editorial typography.',
-    };
-  }
-
-  const resolvedPlacement: TreatmentPlacement = toTreatmentPlacement(toCompositionRegion(validatedTreatmentRegion.placement));
-
-  return {
-    render: true,
-    startAfterSec,
-    placement: resolvedPlacement,
-    spatialPlacement: validatedTreatmentRegion.placement,
-    spatialAnchor: validatedTreatmentRegion.anchor,
-    maxAnimationScale: validatedTreatmentRegion.fit.maxAnimationScale,
-    estimatedBoundsUsed: validatedTreatmentRegion.fit.estimatedBoundsUsed,
-    reason: startAfterSec > 0
-      ? `Visual treatment is allowed after the hook-owned opening window. ${validatedTreatmentRegion.fit.reason}`
-      : `Visual treatment placed in validated spatial corridor [${validatedTreatmentRegion.placement}]. ${validatedTreatmentRegion.fit.reason}`,
-  };
+  return decision;
 }
 
 export function shouldRenderVisualTreatmentLayer(

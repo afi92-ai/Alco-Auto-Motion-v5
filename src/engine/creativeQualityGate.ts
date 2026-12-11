@@ -543,7 +543,8 @@ function validateSpatialCompositionContract(
 
   const contractHeadline = scene.finalRenderContract?.headline;
   const contractVt = scene.finalRenderContract?.visualTreatment;
-  const nothingActive = contractHeadline && contractVt && !contractHeadline.render && !contractVt.render;
+  const contractInternal = scene.finalRenderContract?.internalVisualLayer;
+  const nothingActive = contractHeadline && contractVt && !contractHeadline.render && !contractVt.render && !contractInternal?.render;
   if (!spatialVal.passed && !nothingActive) {
     issues.push({
       code: 'SPATIAL_COMPOSITION_COLLISION',

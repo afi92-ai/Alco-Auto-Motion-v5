@@ -534,7 +534,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
       return null;
     };
 
-    // Render Safe Internal Visual Layers (Typography, Motion Graphic, Data Card - Sanitized Headlines)
+    // Render Safe Internal Visual Layers (Typography, Motion Graphic, Data Card - Unified Contract Bounds & Timing)
     const renderSafeInternalVisualLayer = () => {
       if (viewMode === 'raw' || !currentScene?.brollFormat) return null;
 
@@ -543,17 +543,54 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
         return null;
       }
 
-      const format = currentScene.brollFormat;
-      const headline = getPublicHeadline(currentScene);
+      const contractInternal = currentScene.finalRenderContract?.internalVisualLayer;
+      const sceneElapsed = currentTime - (currentScene.start || 0);
+      const startAfter = contractInternal?.startAfterSec ?? 0;
+      const durLimit = contractInternal?.durationSec && contractInternal.durationSec > 0
+        ? startAfter + contractInternal.durationSec
+        : Math.max(0.1, (currentScene.end || 0) - (currentScene.start || 0));
+      if (sceneElapsed < startAfter || sceneElapsed > durLimit) {
+        return null;
+      }
+
+      const format = contractInternal?.brollFormat || currentScene.brollFormat;
+      const headline = (contractInternal?.content || getPublicHeadline(currentScene) || '').trim();
+      if (!headline) return null;
+
+      const anchor = contractInternal?.spatialAnchor;
+      const hasApprovedAnchor = Boolean(anchor && anchor.width > 0 && anchor.height > 0);
+      const placementClasses = contractInternal?.spatialPlacement && contractInternal.spatialPlacement !== 'suppressed'
+        ? getSpatialPlacementClasses(contractInternal.spatialPlacement)
+        : null;
+      const alignClass =
+        contractInternal?.spatialPlacement === 'upper_left' || contractInternal?.spatialPlacement === 'side_left'
+          ? 'items-start justify-center'
+          : contractInternal?.spatialPlacement === 'upper_right' || contractInternal?.spatialPlacement === 'side_right'
+          ? 'items-end justify-center'
+          : placementClasses?.alignClass || 'items-center justify-center';
+      const wrapperClass = hasApprovedAnchor
+        ? `absolute overflow-hidden z-30 pointer-events-none animate-fade-in flex flex-col ${alignClass}`
+        : `absolute ${placementClasses?.containerClass || 'top-10 inset-x-3'} z-30 pointer-events-none animate-fade-in flex flex-col ${alignClass}`;
+      const wrapperStyle: React.CSSProperties | undefined = hasApprovedAnchor && anchor
+        ? {
+            left: `${anchor.x}%`,
+            top: `${anchor.y}%`,
+            width: `${anchor.width}%`,
+            height: `${anchor.height}%`,
+          }
+        : undefined;
+      const isCompact = contractInternal?.variant === 'COMPACT';
+      const padClass = isCompact ? 'px-2.5 py-1' : 'px-3.5 py-1.5';
+      const textSizeClass = isCompact ? 'text-[10px]' : 'text-[11px]';
 
       if (format === 'typography') {
         return (
-          <div className="absolute top-10 inset-x-3 z-30 pointer-events-none animate-fade-in flex justify-center">
-            <div className="bg-slate-950/95 border-2 border-amber-400 text-white px-3.5 py-1.5 rounded-xl shadow-2xl backdrop-blur-md text-center max-w-[90%]">
+          <div className={wrapperClass} style={wrapperStyle}>
+            <div className={`bg-slate-950/95 border-2 border-amber-400 text-white ${padClass} rounded-xl shadow-2xl backdrop-blur-md text-center max-w-full`}>
               <div className="flex items-center justify-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping shrink-0" />
                 <span
-                  className="text-[12px] font-black tracking-wider text-amber-300 uppercase"
+                  className={`${isCompact ? 'text-[10px]' : 'text-[12px]'} font-black tracking-wider text-amber-300 uppercase break-words`}
                   style={{ fontFamily: "'Bricolage Grotesque', sans-serif" }}
                 >
                   {headline}
@@ -567,12 +604,12 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
 
       if (format === 'motion_graphic') {
         return (
-          <div className="absolute top-10 inset-x-3 z-30 pointer-events-none animate-fade-in flex flex-col items-center">
-            <div className="relative bg-slate-950/90 border border-cyan-400/90 px-3.5 py-1.5 rounded-xl shadow-2xl backdrop-blur-md">
+          <div className={wrapperClass} style={wrapperStyle}>
+            <div className={`relative bg-slate-950/90 border border-cyan-400/90 ${padClass} rounded-xl shadow-2xl backdrop-blur-md max-w-full`}>
               <div className="flex items-center gap-2">
-                <span className="text-cyan-400 text-[11px] font-black">⚡</span>
+                <span className="text-cyan-400 text-[11px] font-black shrink-0">⚡</span>
                 <span
-                  className="text-[11px] font-extrabold text-cyan-200 uppercase tracking-tight"
+                  className={`${textSizeClass} font-extrabold text-cyan-200 uppercase tracking-tight break-words`}
                   style={{ fontFamily: "'Sora', sans-serif" }}
                 >
                   {headline}
@@ -585,12 +622,12 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
 
       if (format === 'data_card') {
         return (
-          <div className="absolute top-10 inset-x-3 z-30 pointer-events-none animate-fade-in flex flex-col items-center">
-            <div className="relative bg-slate-950/90 border border-emerald-400/90 px-3.5 py-1.5 rounded-xl shadow-2xl backdrop-blur-md">
+          <div className={wrapperClass} style={wrapperStyle}>
+            <div className={`relative bg-slate-950/90 border border-emerald-400/90 ${padClass} rounded-xl shadow-2xl backdrop-blur-md max-w-full`}>
               <div className="flex items-center gap-2">
-                <span className="text-emerald-400 text-[11px] font-black">✦</span>
+                <span className="text-emerald-400 text-[11px] font-black shrink-0">✦</span>
                 <span
-                  className="text-[11px] font-extrabold text-emerald-200 uppercase tracking-tight"
+                  className={`${textSizeClass} font-extrabold text-emerald-200 uppercase tracking-tight break-words`}
                   style={{ fontFamily: "'Sora', sans-serif" }}
                 >
                   {headline}
@@ -1207,6 +1244,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                   currentTimeInScene={visualTreatmentLocalTime}
                   placementOverride={visualTreatmentDecision.placement}
                   spatialAnchor={visualTreatmentDecision.spatialAnchor}
+                  variantOverride={visualTreatmentDecision.variant}
                   renderOverride={visualTreatmentDecision.render}
                   suppressed={visualTreatmentDecision.spatialPlacement === 'suppressed'}
                 />
@@ -1285,6 +1323,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                 currentTimeInScene={visualTreatmentLocalTime}
                 placementOverride={visualTreatmentDecision.placement}
                 spatialAnchor={visualTreatmentDecision.spatialAnchor}
+                variantOverride={visualTreatmentDecision.variant}
                 renderOverride={visualTreatmentDecision.render}
                 suppressed={visualTreatmentDecision.spatialPlacement === 'suppressed'}
               />

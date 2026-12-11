@@ -31,6 +31,7 @@ interface VisualTreatmentOverlayProps {
   currentTimeInScene: number;
   placementOverride?: VisualTreatmentPlan['placement'];
   spatialAnchor?: NormalizedRect;
+  variantOverride?: VisualTreatmentPlan['variant'];
   renderOverride?: boolean;
   suppressed?: boolean;
 }
@@ -40,6 +41,7 @@ export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
   currentTimeInScene,
   placementOverride,
   spatialAnchor,
+  variantOverride,
   renderOverride,
   suppressed,
 }) => {
@@ -63,6 +65,8 @@ export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
   const p = plan.params;
 
   const placement = placementOverride || plan.placement;
+  const effectiveVariant = variantOverride || plan.variant || 'BOLD';
+  const isCompact = effectiveVariant === 'COMPACT';
   const hasApprovedAnchor = Boolean(spatialAnchor && spatialAnchor.width > 0 && spatialAnchor.height > 0);
   const anchorAlignClass =
     placement === 'UPPER_LEFT' || placement === 'SIDE_LEFT'
@@ -87,6 +91,13 @@ export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
     ? 'top-24 sm:top-28 right-3 sm:right-4 max-w-[50%] items-end'
     : 'top-20 sm:top-24 inset-x-3 items-center';
 
+  const compactOrigin =
+    placement === 'UPPER_LEFT' || placement === 'SIDE_LEFT'
+      ? 'left center'
+      : placement === 'UPPER_RIGHT' || placement === 'SIDE_RIGHT'
+      ? 'right center'
+      : 'center center';
+
   const containerStyle: React.CSSProperties = hasApprovedAnchor && spatialAnchor
     ? {
         opacity,
@@ -94,8 +105,12 @@ export const VisualTreatmentOverlay: React.FC<VisualTreatmentOverlayProps> = ({
         top: `${spatialAnchor.y}%`,
         width: `${spatialAnchor.width}%`,
         height: `${spatialAnchor.height}%`,
+        ...(isCompact ? { transform: 'scale(0.88)', transformOrigin: compactOrigin } : {}),
       }
-    : { opacity };
+    : {
+        opacity,
+        ...(isCompact ? { transform: 'scale(0.88)', transformOrigin: compactOrigin } : {}),
+      };
 
   return (
     <div

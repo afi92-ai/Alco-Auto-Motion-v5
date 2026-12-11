@@ -1,4 +1,9 @@
-import type { VisualEvidenceResolution, VisualTreatmentPlan } from './visualTreatments/types';
+import type {
+  TreatmentTemplateType,
+  VisualEvidenceResolution,
+  VisualTreatmentPlan,
+  VisualVariant,
+} from './visualTreatments/types';
 
 export type ContentType =
   | 'clean_creator'
@@ -367,6 +372,7 @@ export interface SpatialCollisionCheckResult {
   reasons: string[];
   headlineBounds?: NormalizedRect;
   treatmentBounds?: NormalizedRect;
+  internalLayerBounds?: NormalizedRect;
   reservedCaptionRegion?: NormalizedRect;
 }
 
@@ -627,6 +633,64 @@ export interface AiDecisionSurvivalTrace {
   };
 }
 
+export type VisualLayerSource = 'visual_treatment' | 'internal_broll_format';
+
+export type VisualAdaptationStrategy =
+  | 'PREFERRED'
+  | 'ALTERNATIVE_PLACEMENT'
+  | 'COMPACT_VARIANT'
+  | 'TEMPORAL_SEPARATION'
+  | 'SUPPRESSED';
+
+export interface VisualAlternativeEvaluation {
+  strategy: VisualAdaptationStrategy;
+  placement?: SpatialRegionId;
+  variant?: VisualVariant;
+  startAfterSec?: number;
+  accepted: boolean;
+  reason: string;
+}
+
+export interface VisualLayerCandidate {
+  id: string;
+  source: VisualLayerSource;
+  templateOrType: TreatmentTemplateType | 'typography' | 'motion_graphic' | 'data_card';
+  content: string;
+  semanticPurpose: string;
+  priority: number;
+  startTimeSec: number;
+  endTimeSec: number;
+  preferredPlacement?: SpatialRegionId;
+  category: 'compact_card' | 'large_card';
+  maxAnimationScale: number;
+  supportsCompact: boolean;
+}
+
+export interface UnifiedVisualLayerDecision {
+  id: string;
+  source: VisualLayerSource;
+  templateOrType: TreatmentTemplateType | 'typography' | 'motion_graphic' | 'data_card';
+  content: string;
+  semanticPurpose: string;
+  priority: number;
+  startTimeSec: number;
+  endTimeSec: number;
+  startAfterSec: number;
+  durationSec: number;
+  placement?: VisualTreatmentPlan['placement'];
+  spatialPlacement: SpatialRegionId;
+  spatialAnchor?: NormalizedRect;
+  spatialBounds?: NormalizedRect;
+  variant?: VisualVariant;
+  maxAnimationScale?: number;
+  estimatedBoundsUsed?: boolean;
+  strategy?: VisualAdaptationStrategy;
+  render: boolean;
+  suppressionReason?: string;
+  reason: string;
+  alternativesEvaluated?: VisualAlternativeEvaluation[];
+}
+
 export interface FinalSceneRenderContract {
   contractVersion: 'final-scene-render-contract/v1';
   source: 'approved_scene_plan' | 'legacy_fallback';
@@ -642,6 +706,7 @@ export interface FinalSceneRenderContract {
   };
   spatialAnalysis?: SubjectSpatialAnalysis;
   visualDecision?: VisualDecision;
+  visualLayers?: UnifiedVisualLayerDecision[];
   visualTreatment?: {
     plan?: VisualTreatmentPlan;
     render: boolean;
@@ -649,19 +714,34 @@ export interface FinalSceneRenderContract {
     placement?: VisualTreatmentPlan['placement'];
     spatialPlacement?: SpatialRegionId;
     spatialAnchor?: NormalizedRect;
+    variant?: VisualVariant;
     maxAnimationScale?: number;
     estimatedBoundsUsed?: boolean;
+    strategy?: VisualAdaptationStrategy;
     suppressionReason?: string;
     reason: string;
+    alternativesEvaluated?: VisualAlternativeEvaluation[];
   };
   motion: {
     preset: MotionPreset;
     scale: number;
   };
   internalVisualLayer?: {
+    layerId?: string;
     brollFormat?: BrollFormat;
+    content?: string;
     render: boolean;
+    startAfterSec?: number;
+    durationSec?: number;
+    spatialPlacement?: SpatialRegionId;
+    spatialAnchor?: NormalizedRect;
+    variant?: VisualVariant;
+    maxAnimationScale?: number;
+    estimatedBoundsUsed?: boolean;
+    strategy?: VisualAdaptationStrategy;
+    suppressionReason?: string;
     reason: string;
+    alternativesEvaluated?: VisualAlternativeEvaluation[];
   };
   evidence?: {
     visualEvidence?: VisualEvidenceCard | null;
@@ -682,6 +762,8 @@ export interface FinalSceneRenderContract {
     spatialAnchor?: NormalizedRect;
     maxAnimationScale?: number;
     estimatedBoundsUsed?: boolean;
+    strategy?: VisualAdaptationStrategy;
+    alternativesEvaluated?: VisualAlternativeEvaluation[];
   };
   captions?: {
     render?: boolean;

@@ -13,6 +13,7 @@ import {
   resolveHookLayout,
   getHookFontConfig,
   shouldRenderUpperHeadline,
+  shouldRenderInternalLayer,
 } from '../utils/headlineSanitizer';
 import {
   shouldRenderBrollLayer,
@@ -730,6 +731,89 @@ export function drawVisualEvidenceOverlay(
   ctx.restore();
 }
 
+export function drawInternalVisualLayerOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  scene: SceneEditPlan,
+  sceneElapsed: number,
+  isSafeMode: boolean = false
+) {
+  const format = scene?.finalRenderContract?.internalVisualLayer?.brollFormat || scene?.brollFormat;
+  if (!format || !['typography', 'motion_graphic', 'data_card'].includes(format)) return;
+
+  const contractHeadline = scene.finalRenderContract?.headline;
+  const hasUpperHeadline = contractHeadline
+    ? Boolean(contractHeadline.render && contractHeadline.spatialPlacement !== 'suppressed')
+    : shouldRenderUpperHeadline(scene);
+
+  if (!shouldRenderInternalLayer(format, hasUpperHeadline, scene)) return;
+
+  const contractInternal = scene.finalRenderContract?.internalVisualLayer;
+  const sceneDur = Math.max(0.1, (scene.end || 0) - (scene.start || 0));
+  const startAfter = contractInternal?.startAfterSec ?? 0;
+  const durLimit = contractInternal?.durationSec && contractInternal.durationSec > 0
+    ? startAfter + contractInternal.durationSec
+    : sceneDur;
+  if (sceneElapsed < startAfter || sceneElapsed > durLimit) return;
+
+  const text = (contractInternal?.content || getPublicHeadline(scene) || '').trim().toUpperCase();
+  if (!text) return;
+
+  const anchor = contractInternal?.spatialAnchor || { x: 10, y: 8, width: 80, height: 9 };
+  const boxX = (Math.max(0, Math.min(100, anchor.x)) / 100) * 720;
+  const boxY = (Math.max(0, Math.min(100, anchor.y)) / 100) * 1280;
+  const boxW = Math.max(80, (Math.max(5, Math.min(100, anchor.width)) / 100) * 720);
+  const boxH = Math.max(38, (Math.max(4, Math.min(100, anchor.height)) / 100) * 1280);
+
+  const isCompact = contractInternal?.variant === 'COMPACT';
+  const borderColor = format === 'typography' ? '#fbbf24' : format === 'motion_graphic' ? '#22d3ee' : '#34d399';
+  const textColor = format === 'typography' ? '#fcd34d' : format === 'motion_graphic' ? '#a5f3fc' : '#a7f3d0';
+  const prefix = format === 'motion_graphic' ? '⚡ ' : format === 'data_card' ? '✦ ' : '● ';
+  const displayLabel = `${prefix}${text}`;
+
+  ctx.save();
+  let fontSize = isCompact ? 18 : 22;
+  const fontFamily = format === 'typography' ? '"Bricolage Grotesque", sans-serif' : '"Sora", sans-serif';
+  while (fontSize > 12) {
+    ctx.font = `900 ${fontSize}px ${fontFamily}`;
+    if (ctx.measureText(displayLabel).width <= boxW * 0.84) break;
+    fontSize -= 1;
+  }
+
+  const textW = ctx.measureText(displayLabel).width;
+  const pillW = Math.min(boxW, Math.max(120, textW + (isCompact ? 32 : 44)));
+  const pillH = Math.min(boxH, fontSize + (isCompact ? 20 : 28));
+  const sp = contractInternal?.spatialPlacement;
+  const pillX =
+    sp === 'upper_left' || sp === 'side_left'
+      ? boxX
+      : sp === 'upper_right' || sp === 'side_right'
+      ? boxX + boxW - pillW
+      : boxX + (boxW - pillW) / 2;
+  const pillY = boxY + (boxH - pillH) / 2;
+
+  if (!isSafeMode) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+    ctx.shadowBlur = 10;
+  } else {
+    ctx.shadowBlur = 0;
+  }
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.92)';
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = format === 'typography' ? 2.5 : 1.8;
+  ctx.beginPath();
+  ctx.roundRect(pillX, pillY, pillW, pillH, [14]);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = textColor;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `900 ${fontSize}px ${fontFamily}`;
+  ctx.fillText(displayLabel, pillX + pillW / 2, pillY + pillH / 2, pillW - 18);
+  ctx.restore();
+}
+
 /**
  * Main render function for deterministic frame rendering equivalent to the live preview
  */
@@ -806,8 +890,9 @@ export function renderFrameToCanvas(
     );
   }
 
-  // 5.2 Draw Upper Editorial Headline strictly from FinalSceneRenderContract
+  // 5.2 Draw Upper Editorial Headline & Internal Visual Layer strictly from FinalSceneRenderContract
   drawUpperHeadlineOnCanvas(ctx, scene, sceneElapsed, isSafeMode);
+  drawInternalVisualLayerOnCanvas(ctx, scene, sceneElapsed, isSafeMode);
 
   // 5.5 Draw Visual Treatment Overlay (ALCO Auto Motion V5 Visual Treatment Library)
   const visualTreatmentPlan = scene?.finalRenderContract?.visualTreatment?.plan || scene?.visual_treatment;
@@ -822,9 +907,11 @@ export function renderFrameToCanvas(
     visualTreatmentDecision.spatialPlacement !== 'suppressed' &&
     sceneElapsed >= (visualTreatmentDecision.startAfterSec || 0)
   ) {
-    const effectiveVisualTreatmentPlan = visualTreatmentDecision.placement
-      ? { ...visualTreatmentPlan, placement: visualTreatmentDecision.placement }
-      : visualTreatmentPlan;
+    const effectiveVisualTreatmentPlan = {
+      ...visualTreatmentPlan,
+      ...(visualTreatmentDecision.placement ? { placement: visualTreatmentDecision.placement } : {}),
+      ...(visualTreatmentDecision.variant ? { variant: visualTreatmentDecision.variant } : {}),
+    };
     drawVisualTreatmentOnCanvas(
       ctx,
       effectiveVisualTreatmentPlan,

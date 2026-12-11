@@ -7,11 +7,11 @@ import type {
 } from '../types';
 import {
   expandRectByScale,
-  getHeadlineCompositionDecision,
-  getVisualTreatmentCompositionDecision,
   isWithinPlatformSafeZone,
+  resolveUnifiedVisualLayersDecision,
 } from './sceneCompositionEngine';
 import {
+  analyzeSubjectSpatialLayout,
   buildReservedCaptionRegion,
   calculateRectOverlapArea,
   isRectClearOfProtectedZone,
@@ -21,14 +21,24 @@ import {
   resolveSceneSpeechTiming,
   validateSceneCaptionTiming,
 } from './captionEngine';
-import { getPublicHeadline, shouldRenderInternalLayer, shouldRenderUpperHeadline } from '../utils/headlineSanitizer';
+import {
+  evaluateCandidateHeadline,
+  isSpatialOrPostHocHeadlineSuppression,
+} from '../utils/headlineSanitizer';
 
 function isRealSfx(name?: SoundEffectType | string): name is SoundEffectType {
   return Boolean(name && name !== 'none');
 }
 
+function intervalsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return Math.min(aEnd, bEnd) > Math.max(aStart, bStart) + 0.02;
+}
+
 function validateApprovedSpatialBounds(
   scene: SceneEditPlan,
+  speechStartOffset: number,
+  speechEndOffset: number,
+  hasActiveCaption: boolean,
   headlineRender: boolean,
   headlineBounds: NormalizedRect | undefined,
   headlineScale: number,
@@ -37,17 +47,31 @@ function validateApprovedSpatialBounds(
   treatmentBounds: NormalizedRect | undefined,
   treatmentScale: number,
   treatmentStartAfterSec: number,
+  treatmentDurationSec: number,
   treatmentEstimated: boolean,
+  internalRender: boolean,
+  internalBounds: NormalizedRect | undefined,
+  internalScale: number,
+  internalStartAfterSec: number,
+  internalDurationSec: number,
+  internalEstimated: boolean,
   reservedCaptionRegion: NormalizedRect | undefined
 ): SpatialCollisionCheckResult {
   const spatial = scene.spatial_analysis;
+  const sceneDur = Math.max(0.1, Number(scene.end || 0) - Number(scene.start || 0));
   const reasons: string[] = [];
   let platformSafeZonePassed = true;
   let subjectSafeZonePassed = true;
   let captionClearancePassed = true;
   let layerOverlapFree = true;
 
-  const checkRegion = (label: string, bounds: NormalizedRect | undefined, scale: number) => {
+  const checkRegion = (
+    label: string,
+    bounds: NormalizedRect | undefined,
+    scale: number,
+    activeStartOffset: number,
+    activeEndOffset: number
+  ) => {
     if (!bounds) return;
     const scaled = expandRectByScale(bounds, scale);
     if (!isWithinPlatformSafeZone(scaled)) {
@@ -67,7 +91,12 @@ function validateApprovedSpatialBounds(
         reasons.push(`${label} intersects heuristic subject head protection region.`);
       }
     }
-    if (reservedCaptionRegion && reservedCaptionRegion.width > 0) {
+    if (
+      hasActiveCaption &&
+      reservedCaptionRegion &&
+      reservedCaptionRegion.width > 0 &&
+      intervalsOverlap(activeStartOffset, activeEndOffset, speechStartOffset, speechEndOffset)
+    ) {
       const capPad: NormalizedRect = {
         x: Math.max(0, reservedCaptionRegion.x - 1),
         y: Math.max(0, reservedCaptionRegion.y - 1.5),
@@ -76,27 +105,54 @@ function validateApprovedSpatialBounds(
       };
       if (calculateRectOverlapArea(scaled, capPad) > 0) {
         captionClearancePassed = false;
-        reasons.push(`${label} overlaps reserved caption region.`);
+        reasons.push(`${label} overlaps active reserved caption region.`);
       }
     }
   };
 
-  if (headlineRender) {
-    checkRegion('Headline', headlineBounds, headlineScale);
+  const activeRects: Array<{ label: string; scaled: NormalizedRect; startSec: number; endSec: number }> = [];
+
+  if (headlineRender && headlineBounds) {
+    const hEnd = Math.min(sceneDur, 2.8);
+    checkRegion('Headline', headlineBounds, headlineScale, 0, hEnd);
+    activeRects.push({
+      label: 'Headline',
+      scaled: expandRectByScale(headlineBounds, headlineScale),
+      startSec: 0,
+      endSec: hEnd,
+    });
   }
-  if (treatmentRender) {
-    checkRegion('VisualTreatment', treatmentBounds, treatmentScale);
+  if (treatmentRender && treatmentBounds) {
+    const tStart = Math.max(0, treatmentStartAfterSec);
+    const tEnd = Math.min(sceneDur, tStart + Math.max(0.1, treatmentDurationSec));
+    checkRegion('VisualTreatment', treatmentBounds, treatmentScale, tStart, tEnd);
+    activeRects.push({
+      label: 'VisualTreatment',
+      scaled: expandRectByScale(treatmentBounds, treatmentScale),
+      startSec: tStart,
+      endSec: tEnd,
+    });
+  }
+  if (internalRender && internalBounds) {
+    const iStart = Math.max(0, internalStartAfterSec);
+    const iEnd = Math.min(sceneDur, iStart + Math.max(0.1, internalDurationSec));
+    checkRegion('InternalVisualLayer', internalBounds, internalScale, iStart, iEnd);
+    activeRects.push({
+      label: 'InternalVisualLayer',
+      scaled: expandRectByScale(internalBounds, internalScale),
+      startSec: iStart,
+      endSec: iEnd,
+    });
   }
 
-  const sceneDur = Math.max(0.1, Number(scene.end || 0) - Number(scene.start || 0));
-  const headlineEnd = Math.min(sceneDur, 2.8);
-  const intervalsOverlap = headlineRender && treatmentRender && treatmentStartAfterSec < headlineEnd;
-  if (intervalsOverlap && headlineBounds && treatmentBounds) {
-    const hScaled = expandRectByScale(headlineBounds, headlineScale);
-    const tScaled = expandRectByScale(treatmentBounds, treatmentScale);
-    if (calculateRectOverlapArea(hScaled, tScaled) > 0) {
-      layerOverlapFree = false;
-      reasons.push('Active headline and visual treatment bounds overlap within the same active interval.');
+  for (let i = 0; i < activeRects.length; i++) {
+    for (let j = i + 1; j < activeRects.length; j++) {
+      const a = activeRects[i];
+      const b = activeRects[j];
+      if (intervalsOverlap(a.startSec, a.endSec, b.startSec, b.endSec) && calculateRectOverlapArea(a.scaled, b.scaled) > 0) {
+        layerOverlapFree = false;
+        reasons.push(`${a.label} and ${b.label} bounds overlap within the same active interval.`);
+      }
     }
   }
 
@@ -112,10 +168,16 @@ function validateApprovedSpatialBounds(
     subjectSafeZonePassed,
     captionClearancePassed,
     layerOverlapFree,
-    estimatedBoundsUsed: Boolean((headlineRender && headlineEstimated) || (treatmentRender && treatmentEstimated) || reservedCaptionRegion),
+    estimatedBoundsUsed: Boolean(
+      (headlineRender && headlineEstimated) ||
+      (treatmentRender && treatmentEstimated) ||
+      (internalRender && internalEstimated) ||
+      reservedCaptionRegion
+    ),
     reasons,
     headlineBounds: headlineRender ? headlineBounds : undefined,
     treatmentBounds: treatmentRender ? treatmentBounds : undefined,
+    internalLayerBounds: internalRender ? internalBounds : undefined,
     reservedCaptionRegion,
   };
 }
@@ -125,72 +187,90 @@ export function buildFinalSceneRenderContract(
   sceneIndex: number,
   source: FinalSceneRenderContract['source'] = 'approved_scene_plan'
 ): FinalSceneRenderContract {
-  const resolvedTiming = resolveSceneSpeechTiming(scene);
-  const captionTimingValidation = validateSceneCaptionTiming(scene, undefined, resolvedTiming.timingSource);
-  const headlineCandidateText = getPublicHeadline(scene);
+  // Strip any previous finalRenderContract and any post-hoc/spatial suppression so rebuilds remain idempotent
+  const semanticSuppression =
+    scene.typographySuppressionReason && !isSpatialOrPostHocHeadlineSuppression(scene.typographySuppressionReason)
+      ? scene.typographySuppressionReason
+      : undefined;
+  const cleanScene: SceneEditPlan = {
+    ...scene,
+    typographySuppressionReason: semanticSuppression,
+    finalRenderContract: undefined,
+  };
+
+  const resolvedTiming = resolveSceneSpeechTiming(cleanScene);
+  const captionTimingValidation = validateSceneCaptionTiming(cleanScene, undefined, resolvedTiming.timingSource);
+  const candidateHeadline = evaluateCandidateHeadline(cleanScene);
+  const headlineCandidateText = candidateHeadline.text;
+
   const adaptivePosition =
-    scene.caption_adaptive_position ||
+    cleanScene.caption_adaptive_position ||
     resolveCaptionAdaptivePosition(
-      scene,
-      Boolean(headlineCandidateText),
-      Boolean(scene.visual_evidence),
-      Boolean(scene.broll)
+      cleanScene,
+      Boolean(candidateHeadline.render && headlineCandidateText),
+      Boolean(cleanScene.visual_evidence),
+      Boolean(cleanScene.broll)
     );
-  const reservedCaptionRegion =
-    scene.spatial_analysis?.reservedCaptionRegion ||
-    buildReservedCaptionRegion(
-      { ...scene, caption_adaptive_position: adaptivePosition },
-      Boolean(headlineCandidateText),
-      Boolean(scene.visual_evidence),
-      Boolean(scene.broll)
-    );
+  const reservedCaptionRegion = buildReservedCaptionRegion(
+    { ...cleanScene, caption_adaptive_position: adaptivePosition },
+    Boolean(candidateHeadline.render && headlineCandidateText),
+    Boolean(cleanScene.visual_evidence),
+    Boolean(cleanScene.broll)
+  );
 
-  // Strict Spatial Ownership Order: Speech/Captions -> Protected Head -> Editorial Headline -> Visual Treatment
-  const headlineDecision = getHeadlineCompositionDecision(scene, { reservedCaptionRegion });
-  const headlineRender = shouldRenderUpperHeadline(scene) && headlineDecision.render && Boolean(headlineDecision.spatialAnchor);
+  const baseSpatial =
+    cleanScene.spatial_analysis ||
+    analyzeSubjectSpatialLayout(cleanScene, cleanScene.talking_head_framing, cleanScene.broll, cleanScene.visual_evidence);
+  const refreshedSpatial = {
+    ...baseSpatial,
+    reservedCaptionRegion,
+  };
 
-  const sceneDur = Math.max(0.1, Number(scene.end || 0) - Number(scene.start || 0));
-  const headlineOccupiedBounds =
-    headlineRender && headlineDecision.spatialAnchor
-      ? [expandRectByScale(headlineDecision.spatialAnchor, headlineDecision.maxAnimationScale || 1.18)]
-      : [];
+  const evaluationScene: SceneEditPlan = {
+    ...cleanScene,
+    caption_adaptive_position: adaptivePosition,
+    spatial_analysis: refreshedSpatial,
+    composition_profile: cleanScene.composition_profile
+      ? {
+          ...cleanScene.composition_profile,
+          spatialAnalysis: refreshedSpatial,
+        }
+      : undefined,
+  };
 
-  let visualTreatmentDecision = scene.visual_treatment
-    ? getVisualTreatmentCompositionDecision(scene, scene.visual_treatment, undefined, { reservedCaptionRegion })
-    : {
-        render: false,
-        startAfterSec: 0,
-        placement: undefined,
-        spatialPlacement: 'suppressed' as const,
-        spatialAnchor: undefined,
-        maxAnimationScale: 1.05,
-        estimatedBoundsUsed: false,
-        suppressionReason: 'NO_VISUAL_TREATMENT',
-        reason: 'No approved visual treatment.',
-      };
+  // Single Visual Authority (T01 + T02 + T03): evaluates headline + visual_treatment + internal brollFormat cleanly
+  const unified = resolveUnifiedVisualLayersDecision(evaluationScene, {
+    reservedCaptionRegion,
+  });
 
-  // Re-evaluate visual treatment against active headline bounds if their display intervals overlap
-  if (
-    scene.visual_treatment &&
-    visualTreatmentDecision.render &&
-    headlineRender &&
-    headlineOccupiedBounds.length > 0 &&
-    visualTreatmentDecision.startAfterSec < Math.min(sceneDur, 2.8)
-  ) {
-    visualTreatmentDecision = getVisualTreatmentCompositionDecision(scene, scene.visual_treatment, undefined, {
-      reservedCaptionRegion,
-      occupiedRegions: headlineOccupiedBounds,
-    });
-  }
+  const headlineDecision = unified.headline;
+  const headlineRender = Boolean(headlineDecision.render && headlineDecision.spatialAnchor);
 
+  const visualTreatmentDecision = unified.visualTreatment;
   const treatmentRender = Boolean(visualTreatmentDecision.render && visualTreatmentDecision.spatialAnchor);
-  const internalLayerRender = shouldRenderInternalLayer(scene.brollFormat || '', headlineRender, scene);
-  const sfxName = isRealSfx(scene.sfxName) ? scene.sfxName : isRealSfx(scene.sound_effect) ? scene.sound_effect : 'none';
-  const firstLayer = scene.sfxLayers && scene.sfxLayers.length > 0 ? scene.sfxLayers[0] : undefined;
+  const vtLayer = unified.visualLayers.find((l) => l.source === 'visual_treatment');
+
+  const internalDecision = unified.internalVisualLayer;
+  const internalRender = Boolean(internalDecision.render && internalDecision.spatialAnchor);
+
+  const sfxName = isRealSfx(cleanScene.sfxName)
+    ? cleanScene.sfxName
+    : isRealSfx(cleanScene.sound_effect)
+    ? cleanScene.sound_effect
+    : 'none';
+  const firstLayer = cleanScene.sfxLayers && cleanScene.sfxLayers.length > 0 ? cleanScene.sfxLayers[0] : undefined;
   const startOffsetSec = firstLayer ? Math.max(0, firstLayer.offsetMs / 1000) : 0;
 
+  const sceneDur = Math.max(0.1, Number(cleanScene.end || 0) - Number(cleanScene.start || 0));
+  const speechStartOffset = Math.max(0, (resolvedTiming.speechStart ?? cleanScene.start) - cleanScene.start);
+  const speechEndOffset = Math.min(sceneDur, Math.max(speechStartOffset, (resolvedTiming.speechEnd ?? cleanScene.end) - cleanScene.start));
+  const hasActiveCaption = Boolean(cleanScene.caption && cleanScene.caption.trim() && cleanScene.role !== 'continuation');
+
   const spatialValidation = validateApprovedSpatialBounds(
-    scene,
+    evaluationScene,
+    speechStartOffset,
+    speechEndOffset,
+    hasActiveCaption,
     headlineRender,
     headlineRender ? headlineDecision.spatialAnchor : undefined,
     headlineDecision.maxAnimationScale || 1.18,
@@ -199,92 +279,119 @@ export function buildFinalSceneRenderContract(
     treatmentRender ? visualTreatmentDecision.spatialAnchor : undefined,
     visualTreatmentDecision.maxAnimationScale || 1.05,
     visualTreatmentDecision.startAfterSec || 0,
+    vtLayer?.durationSec ?? (cleanScene.visual_treatment?.duration || sceneDur),
     Boolean(visualTreatmentDecision.estimatedBoundsUsed),
+    internalRender,
+    internalRender ? internalDecision.spatialAnchor : undefined,
+    internalDecision.maxAnimationScale || 1.1,
+    internalDecision.startAfterSec || 0,
+    internalDecision.durationSec || sceneDur,
+    Boolean(internalDecision.estimatedBoundsUsed),
     reservedCaptionRegion
   );
 
-  const aiIntentPresent = Boolean(scene.aiCreativeIntent);
+  const aiIntentPresent = Boolean(cleanScene.aiCreativeIntent);
   const fallbackReason = aiIntentPresent
     ? undefined
-    : scene.aiIntentFallbackReason ||
-      (scene.role === 'continuation'
+    : cleanScene.aiIntentFallbackReason ||
+      (cleanScene.role === 'continuation'
         ? 'CONTINUATION_GAP_SCENE'
         : source === 'legacy_fallback'
         ? 'LEGACY_PROJECT'
         : 'AI_RESPONSE_MISSING');
 
+  const resolvedHeadlineSuppressionReason = headlineRender
+    ? undefined
+    : (headlineDecision.suppressionReason || semanticSuppression || 'SPATIAL_NO_SAFE_CORRIDOR');
+
   return {
     contractVersion: 'final-scene-render-contract/v1',
     source,
-    sceneId: scene.id,
+    sceneId: cleanScene.id,
     sceneIndex,
     timing: {
-      start: scene.start,
-      end: scene.end,
+      start: cleanScene.start,
+      end: cleanScene.end,
       speechStart: resolvedTiming.speechStart,
       speechEnd: resolvedTiming.speechEnd,
       speechDuration: resolvedTiming.speechDuration,
       timingSource: resolvedTiming.timingSource,
     },
-    visualDecision: scene.visualDecision,
+    visualDecision: cleanScene.visualDecision,
+    visualLayers: unified.visualLayers,
     visualTreatment: {
-      plan: scene.visual_treatment,
+      plan: cleanScene.visual_treatment,
       render: treatmentRender,
       startAfterSec: visualTreatmentDecision.startAfterSec,
       placement: visualTreatmentDecision.placement,
       spatialPlacement: treatmentRender ? visualTreatmentDecision.spatialPlacement : 'suppressed',
       spatialAnchor: treatmentRender ? visualTreatmentDecision.spatialAnchor : undefined,
+      variant: visualTreatmentDecision.variant,
       maxAnimationScale: visualTreatmentDecision.maxAnimationScale,
       estimatedBoundsUsed: Boolean(visualTreatmentDecision.estimatedBoundsUsed),
+      strategy: visualTreatmentDecision.strategy,
       suppressionReason: treatmentRender ? undefined : (visualTreatmentDecision.suppressionReason || visualTreatmentDecision.reason),
       reason: visualTreatmentDecision.reason,
+      alternativesEvaluated: visualTreatmentDecision.alternativesEvaluated,
     },
-    spatialAnalysis: scene.spatial_analysis
-      ? { ...scene.spatial_analysis, reservedCaptionRegion }
-      : undefined,
+    spatialAnalysis: refreshedSpatial,
     spatialValidation,
     aiIntentStatus: {
       present: aiIntentPresent,
       fallbackReason,
-      detail: scene.aiIntentFallbackDetail,
+      detail: cleanScene.aiIntentFallbackDetail,
     },
     motion: {
-      preset: scene.motion,
-      scale: scene.motion_scale,
+      preset: cleanScene.motion,
+      scale: cleanScene.motion_scale,
     },
     internalVisualLayer: {
-      brollFormat: scene.brollFormat || 'none',
-      render: internalLayerRender,
-      reason: internalLayerRender ? 'Approved internal visual layer is renderable.' : 'No approved renderable internal visual layer.',
+      layerId: internalDecision.layerId,
+      brollFormat: internalDecision.brollFormat || cleanScene.brollFormat || 'none',
+      content: internalDecision.content,
+      render: internalRender,
+      startAfterSec: internalDecision.startAfterSec,
+      durationSec: internalDecision.durationSec,
+      spatialPlacement: internalRender ? internalDecision.spatialPlacement : 'suppressed',
+      spatialAnchor: internalRender ? internalDecision.spatialAnchor : undefined,
+      variant: internalDecision.variant,
+      maxAnimationScale: internalDecision.maxAnimationScale,
+      estimatedBoundsUsed: Boolean(internalDecision.estimatedBoundsUsed),
+      strategy: internalDecision.strategy,
+      suppressionReason: internalRender ? undefined : internalDecision.suppressionReason,
+      reason: internalDecision.reason,
+      alternativesEvaluated: internalDecision.alternativesEvaluated,
     },
     evidence: {
-      visualEvidence: scene.visual_evidence || null,
-      visualIntent: scene.visual_intent,
-      broll: scene.broll || null,
+      visualEvidence: cleanScene.visual_evidence || null,
+      visualIntent: cleanScene.visual_intent,
+      broll: cleanScene.broll || null,
     },
     headline: {
       render: headlineRender,
-      text: headlineCandidateText,
-      mode: scene.typographyMode || scene.aiCreativeIntent?.typographyIntent?.mode,
-      semanticPurpose: scene.typographySemanticPurpose || scene.aiCreativeIntent?.typographyIntent?.semanticPurpose,
-      suppressionReason: headlineRender ? scene.typographySuppressionReason : (scene.typographySuppressionReason || headlineDecision.suppressionReason),
-      duplicationSimilarity: scene.typographyDuplicationSimilarity,
-      duplicationGuard: scene.typographyDuplicationGuard,
-      style: scene.hook_style,
-      layout: scene.hook_layout,
+      text: headlineRender ? (headlineDecision.text || headlineCandidateText) : (headlineDecision.text || headlineCandidateText),
+      mode: headlineDecision.mode || cleanScene.typographyMode || cleanScene.aiCreativeIntent?.typographyIntent?.mode,
+      semanticPurpose: headlineDecision.semanticPurpose || cleanScene.typographySemanticPurpose || cleanScene.aiCreativeIntent?.typographyIntent?.semanticPurpose,
+      suppressionReason: resolvedHeadlineSuppressionReason,
+      duplicationSimilarity: cleanScene.typographyDuplicationSimilarity,
+      duplicationGuard: cleanScene.typographyDuplicationGuard,
+      style: cleanScene.hook_style,
+      layout: cleanScene.hook_layout,
       spatialPlacement: headlineRender ? (headlineDecision.spatialPlacement || 'upper') : 'suppressed',
       spatialAnchor: headlineRender ? headlineDecision.spatialAnchor : undefined,
       maxAnimationScale: headlineDecision.maxAnimationScale,
       estimatedBoundsUsed: Boolean(headlineDecision.estimatedBoundsUsed),
+      strategy: headlineDecision.strategy,
+      alternativesEvaluated: headlineDecision.alternativesEvaluated,
     },
     captions: {
-      caption: scene.caption,
-      captionStyle: scene.caption_style,
-      captionGrammar: scene.caption_grammar,
-      captionMode: scene.caption_mode,
-      displayMode: scene.caption_display_mode,
-      highlightWords: scene.highlight_words || [],
-      wordTimings: scene.word_timings,
+      caption: cleanScene.caption,
+      captionStyle: cleanScene.caption_style,
+      captionGrammar: cleanScene.caption_grammar,
+      captionMode: cleanScene.caption_mode,
+      displayMode: cleanScene.caption_display_mode,
+      highlightWords: cleanScene.highlight_words || [],
+      wordTimings: cleanScene.word_timings,
       timingSource: resolvedTiming.timingSource,
       adaptivePosition,
       reservedRegion: reservedCaptionRegion,
@@ -293,22 +400,22 @@ export function buildFinalSceneRenderContract(
     sfx: {
       approved: isRealSfx(sfxName),
       name: sfxName,
-      intent: scene.sfxIntent || scene.selectedSfxIntent,
-      purpose: scene.sfxPurpose,
+      intent: cleanScene.sfxIntent || cleanScene.selectedSfxIntent,
+      purpose: cleanScene.sfxPurpose,
       startOffsetSec,
-      absoluteTimeSec: scene.start + startOffsetSec,
-      intensity: scene.sfxIntensity ?? firstLayer?.intensity,
-      reason: scene.sfxReason,
-      layers: scene.sfxLayers,
-      layered: scene.sfxLayered,
-      layeredPattern: scene.sfxLayeredPattern,
+      absoluteTimeSec: cleanScene.start + startOffsetSec,
+      intensity: cleanScene.sfxIntensity ?? firstLayer?.intensity,
+      reason: cleanScene.sfxReason,
+      layers: cleanScene.sfxLayers,
+      layered: cleanScene.sfxLayered,
+      layeredPattern: cleanScene.sfxLayeredPattern,
     },
     restraint: {
-      recommended: Boolean(scene.aiCreativeIntent?.restraintRecommended),
-      talkingHeadPriority: scene.aiCreativeIntent?.talkingHeadPriority,
-      reason: scene.aiCreativeIntent?.rationale,
+      recommended: Boolean(cleanScene.aiCreativeIntent?.restraintRecommended),
+      talkingHeadPriority: cleanScene.aiCreativeIntent?.talkingHeadPriority,
+      reason: cleanScene.aiCreativeIntent?.rationale,
     },
-    aiDecisionSurvival: scene.aiDecisionSurvival,
+    aiDecisionSurvival: cleanScene.aiDecisionSurvival,
     renderSafety: {
       status: 'UNMODIFIED',
       reasons: [],
@@ -322,10 +429,20 @@ export function attachFinalSceneRenderContract(
   source: FinalSceneRenderContract['source'] = 'approved_scene_plan'
 ): SceneEditPlan {
   const contract = buildFinalSceneRenderContract(scene, sceneIndex, source);
+  const semanticSuppression =
+    contract.headline?.suppressionReason && !isSpatialOrPostHocHeadlineSuppression(contract.headline.suppressionReason)
+      ? contract.headline.suppressionReason
+      : (!isSpatialOrPostHocHeadlineSuppression(scene.typographySuppressionReason)
+        ? scene.typographySuppressionReason
+        : undefined);
+
   return {
     ...scene,
+    spatial_analysis: contract.spatialAnalysis ?? scene.spatial_analysis,
+    caption_adaptive_position: contract.captions?.adaptivePosition ?? scene.caption_adaptive_position,
     caption_timing_validation: contract.captions?.timingValidation ?? scene.caption_timing_validation,
     spatial_validation: contract.spatialValidation ?? scene.spatial_validation,
+    typographySuppressionReason: semanticSuppression,
     aiIntentFallbackReason: contract.aiIntentStatus?.fallbackReason ?? scene.aiIntentFallbackReason,
     finalRenderContract: contract,
   };
@@ -351,6 +468,17 @@ export function applyFinalSceneRenderContract(scene: SceneEditPlan): SceneEditPl
     safetyReasons.push('Motion scale clamped for FFmpeg compatibility.');
   }
 
+  // Never overwrite candidate headline or poison typographySuppressionReason with spatial suppressions
+  const preservedHeadline = contract.headline?.render
+    ? (contract.headline?.text || scene.headline)
+    : scene.headline;
+  const semanticSuppression =
+    contract.headline?.suppressionReason && !isSpatialOrPostHocHeadlineSuppression(contract.headline.suppressionReason)
+      ? contract.headline.suppressionReason
+      : (!isSpatialOrPostHocHeadlineSuppression(scene.typographySuppressionReason)
+        ? scene.typographySuppressionReason
+        : undefined);
+
   return {
     ...scene,
     start: contract.timing.start,
@@ -369,11 +497,11 @@ export function applyFinalSceneRenderContract(scene: SceneEditPlan): SceneEditPl
     visual_evidence: contract.evidence?.visualEvidence ?? scene.visual_evidence,
     visual_intent: contract.evidence?.visualIntent ?? scene.visual_intent,
     broll: contract.evidence?.broll ?? scene.broll,
-    headline: contract.headline?.render ? (contract.headline?.text ?? scene.headline) : undefined,
+    headline: preservedHeadline,
     typographyMode: contract.headline?.mode ?? scene.typographyMode,
-    typographyEmphasisText: contract.headline?.text ?? scene.typographyEmphasisText,
+    typographyEmphasisText: contract.headline?.text || scene.typographyEmphasisText,
     typographySemanticPurpose: contract.headline?.semanticPurpose ?? scene.typographySemanticPurpose,
-    typographySuppressionReason: contract.headline?.suppressionReason ?? scene.typographySuppressionReason,
+    typographySuppressionReason: semanticSuppression,
     typographyDuplicationSimilarity: contract.headline?.duplicationSimilarity ?? scene.typographyDuplicationSimilarity,
     typographyDuplicationGuard: contract.headline?.duplicationGuard ?? scene.typographyDuplicationGuard,
     hook_style: contract.headline?.style ?? scene.hook_style,
