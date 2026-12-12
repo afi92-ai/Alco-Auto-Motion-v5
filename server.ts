@@ -1770,59 +1770,51 @@ app.post(
         uploadedFilePath = null;
       }
 
-      if (!result.success || !result.mp4Path || !fs.existsSync(result.mp4Path)) {
-        return res.status(500).json({
-          success: false,
-          error: result.failureReason || 'FFmpeg failed to produce MP4 output video.',
-          failedStage: result.failedStage || 'server_ffmpeg_encode',
-          technicalDetail: result.technicalDetail || 'Proses render tidak lolos validasi multi-faktor.',
-          recommendedFix: result.recommendedFix || 'Periksa format video sumber atau coba opsi render 15s.',
-          renderParity: result.renderParity || result.diagnostics?.renderParity,
-          diagnostics: result.diagnostics || result,
-        });
-      }
-
-      console.log(`[Server MP4 Render] Render finished in ${result.renderTimeSec.toFixed(2)}s: ${result.outputDuration.toFixed(1)}s, ${result.frameCount} frames, ${result.fps} FPS, size: ${(result.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB, validationPassed: ${result.validationPassed}`);
-
+      const { renderParity: nestedParity, ...rendererDiagnostics } = result.diagnostics ?? {};
+      const parity = result.renderParity ?? nestedParity;
+      const outputAvailable = Boolean(result.renderId && result.mp4Path &&
+        getRenderedFilePath(result.renderId) === result.mp4Path && fs.existsSync(result.mp4Path));
       const baseUrl = (process.env.PUBLIC_RENDER_BASE_URL || process.env.VITE_RENDER_API_BASE_URL || '').replace(/\/$/, '');
-      const streamPath = `/api/rendered-video/${result.renderId}`;
-      const downloadPath = `/api/rendered-video/${result.renderId}?download=1`;
+      let streamUrl: string | undefined;
+      if (outputAvailable) {
+        const candidate = baseUrl + '/api/rendered-video/' + result.renderId;
+        const parsed = URL.canParse(candidate, 'http://localhost') ? new URL(candidate, 'http://localhost') : null;
+        if ((!baseUrl || /^https?:\/\//i.test(baseUrl)) && parsed &&
+            ['http:', 'https:'].includes(parsed.protocol) &&
+            parsed.pathname.endsWith('/api/rendered-video/' + result.renderId) &&
+            !parsed.search && !parsed.hash) {
+          streamUrl = candidate;
+        }
+      }
+      const approved = Boolean(result.success && rendererDiagnostics.finalExportApproved === true &&
+        rendererDiagnostics.encodingSucceeded === true &&
+        rendererDiagnostics.technicalValidationPassed === true &&
+        rendererDiagnostics.creativeApprovalPassed === true && streamUrl);
+      const diagnostics = {
+        ...rendererDiagnostics,
+        sourceAudioIsSilent: result.sourceAudioIsSilent,
+        videoWidth: result.videoWidth,
+        videoHeight: result.videoHeight,
+        renderTimeSec: result.renderTimeSec,
+        finalExportApproved: approved,
+        validationPassed: approved,
+        failureReason: result.failureReason ?? (!approved && result.success
+          ? 'Output URL unavailable: renderId, registered output path, or output file is missing.' : undefined),
+      };
 
-      const streamUrl = baseUrl ? `${baseUrl}${streamPath}` : streamPath;
-      const downloadUrl = baseUrl ? `${baseUrl}${downloadPath}` : downloadPath;
-
-      res.json({
-        success: true,
+      return res.status(approved ? 200 : 500).json({
+        success: approved,
         renderId: result.renderId,
+        renderAttemptId: req.body?.renderAttemptId,
         streamUrl,
-        downloadUrl,
+        downloadUrl: approved ? streamUrl + '?download=1' : undefined,
         videoDataUrl: streamUrl,
-        renderParity: result.renderParity || result.diagnostics?.renderParity,
-        diagnostics: {
-          sourceDuration: result.sourceDuration,
-          outputDuration: result.outputDuration,
-          fps: result.fps,
-          frameCount: result.frameCount,
-          hasAudio: result.hasAudio,
-          sourceHasAudio: result.sourceHasAudio,
-          sourceAudioIsSilent: result.sourceAudioIsSilent,
-          outputHasAudio: result.outputHasAudio,
-          outputAudioIsSilent: result.outputAudioIsSilent,
-          audioPeakDb: result.audioPeakDb,
-          audioRmsDb: result.audioRmsDb,
-          fileSizeBytes: result.fileSizeBytes,
-          renderTimeSec: result.renderTimeSec,
-          videoWidth: result.videoWidth,
-          videoHeight: result.videoHeight,
-          usedSyntheticFallback: result.usedSyntheticFallback,
-          visualVarianceScore: result.visualVarianceScore,
-          isSyntheticLooking: result.isSyntheticLooking,
-          sampledFrameCount: result.sampledFrameCount,
-          validationPassed: result.validationPassed,
-          failureReason: result.failureReason,
-          renderParity: result.renderParity || result.diagnostics?.renderParity,
-          renderMode: '720x1280 24 FPS MP4 (Server Render)',
-        },
+        error: diagnostics.failureReason,
+        failedStage: result.failedStage ?? (!approved ? 'final_export_readiness_audit' : undefined),
+        technicalDetail: result.technicalDetail,
+        recommendedFix: result.recommendedFix,
+        renderParity: parity ? { ...parity, finalExportApproved: approved } : undefined,
+        diagnostics,
       });
     } catch (err: any) {
       if (uploadedFilePath && fs.existsSync(uploadedFilePath)) {
@@ -1831,6 +1823,7 @@ app.post(
       console.error('[Server MP4 Render] Unexpected error:', err);
       res.status(500).json({
         success: false,
+        renderAttemptId: req.body?.renderAttemptId,
         error: err?.message || 'Server error occurred during MP4 rendering.',
         failedStage: err?.failedStage || 'server_ffmpeg_encode',
         technicalDetail: err?.technicalDetail || `Exception in server.ts: ${err?.message || err}`,

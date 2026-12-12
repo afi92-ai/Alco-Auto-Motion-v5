@@ -719,7 +719,10 @@ export function runRenderCertification(
   let runtimeStatus: 'NOT_VERIFIED' | 'VERIFIED' | 'FAILED' = 'NOT_VERIFIED';
   let runtimeReason = '';
 
-  if (runtimeOpt) {
+  if (runtimeOpt && runtimeOpt.encodingSucceeded === undefined) {
+    mp4RuntimeVerification = mp4RuntimeVerification === 'UNAVAILABLE' ? 'UNAVAILABLE' : 'NOT_VERIFIED';
+    runtimeReason = runtimeOpt.failureReason || 'Missing render evidence: encodingSucceeded.';
+  } else if (runtimeOpt) {
     const encOk = runtimeOpt.encodingSucceeded === true && runtimeOpt.outputFileValid !== false;
     // Invariant: if encoding failed, output validation & final approval CANNOT pass
     const outValOk = encOk && runtimeOpt.outputValidationPassed === true;

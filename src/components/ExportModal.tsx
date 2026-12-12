@@ -379,27 +379,26 @@ export function evaluateFinalExportReadiness(
         serverDiag?.technicalValidationPassed === true
       );
     } else {
-      const outputFileExists = (serverDiag?.outputFileExists ?? parityDiag?.outputFileExists) === true;
-      const outputFileReadable = (serverDiag?.outputFileReadable ?? parityDiag?.outputFileReadable) === true;
+      const outputFileExists = serverDiag?.outputFileExists === true;
+      const outputFileReadable = serverDiag?.outputFileReadable === true;
       const serverFileSize =
         serverDiag?.outputFileSizeBytes ??
         serverDiag?.fileSizeBytes ??
-        parityDiag?.outputFileSizeBytes ??
         diagInfo?.fileSizeBytes;
       const hasValidServerSize =
         typeof serverFileSize === 'number' &&
         Number.isFinite(serverFileSize) &&
         serverFileSize >= 30000;
-      const ffprobeSucceeded = (serverDiag?.ffprobeOutputSucceeded ?? parityDiag?.ffprobeOutputSucceeded) === true;
-      const videoStreamValid = (serverDiag?.outputVideoStreamValid ?? parityDiag?.outputVideoStreamValid) === true;
+      const ffprobeSucceeded = serverDiag?.ffprobeOutputSucceeded === true;
+      const videoStreamValid = serverDiag?.outputVideoStreamValid === true;
       const durationValid =
-        (serverDiag?.outputDurationValid ?? parityDiag?.outputDurationValid) === true &&
+        serverDiag?.outputDurationValid === true &&
         resolvedOutputDur > 0;
       const frameCountValid =
-        (serverDiag?.outputFrameCountValid ?? parityDiag?.outputFrameCountValid) === true &&
+        serverDiag?.outputFrameCountValid === true &&
         resolvedFrameCount > 0;
       const serverTechnicalOk =
-        (serverDiag?.technicalValidationPassed ?? parityDiag?.technicalValidationPassed) === true;
+        serverDiag?.technicalValidationPassed === true;
 
       hasVerifiedOutputFile = Boolean(
         hasServerMediaUrl &&
@@ -465,9 +464,7 @@ export function evaluateFinalExportReadiness(
     );
   };
 
-  const qaFailureDetails: StructuredQaFailureItem[] = Array.isArray(parityDiag?.qaFailureDetails)
-    ? parityDiag!.qaFailureDetails!
-    : [];
+  const qaFailureDetails: StructuredQaFailureItem[] = serverDiag?.qaFailureDetails ?? [];
 
   if (!auditResult) {
     if (parityDiag) {
@@ -596,24 +593,10 @@ export function evaluateFinalExportReadiness(
         });
       }
 
-      const encodingExecutionStatus: EncodingExecutionStatus =
-        parityDiag.encodingStatus ||
-        (serverDiag?.encodingSucceeded === false || parityDiag.encodingSucceeded === false
-          ? 'FAILED'
-          : (serverDiag?.encodingSucceeded === true || parityDiag.encodingSucceeded === true)
-          ? 'SUCCESS'
-          : 'NOT_VERIFIED');
-      const outputValidationStatus: OutputValidationStatus =
-        encodingExecutionStatus === 'FAILED'
-          ? 'FAIL'
-          : encodingExecutionStatus === 'NOT_VERIFIED'
-          ? 'NOT_VERIFIED'
-          : (parityDiag.outputValidationStatus ||
-              ((serverDiag?.technicalValidationPassed === true || parityDiag.technicalValidationPassed === true)
-                ? 'PASS'
-                : (serverDiag?.technicalValidationPassed === false || parityDiag.technicalValidationPassed === false)
-                ? 'FAIL'
-                : 'NOT_VERIFIED'));
+      const encodingExecutionStatus: EncodingExecutionStatus = serverDiag?.encodingSucceeded === true
+        ? 'SUCCESS' : serverDiag?.encodingSucceeded === false ? 'FAILED' : 'NOT_VERIFIED';
+      const outputValidationStatus: OutputValidationStatus = serverDiag?.technicalValidationPassed === true
+        ? 'PASS' : serverDiag?.technicalValidationPassed === false ? 'FAIL' : 'NOT_VERIFIED';
 
       const contractDecisionStatus: 'PASS' | 'FAIL' | 'NOT_VERIFIED' =
         parityDiag.contractDecisionStatus ||
@@ -658,8 +641,8 @@ export function evaluateFinalExportReadiness(
       const mandatoryQualityPassed =
         fallbackFailures.length === 0 &&
         qaFailureDetails.length === 0 &&
-        parityDiag.creativeApprovalPassed === true &&
-        (serverDiag?.creativeApprovalPassed === undefined || serverDiag.creativeApprovalPassed === true) &&
+        serverDiag?.creativeApprovalPassed === true &&
+        serverDiag?.finalExportApproved === true &&
         parityDiag.previewFinalParityStatus === 'passed' &&
         contractDecisionStatus === 'PASS' &&
         layerPreparationStatus === 'PASS' &&
@@ -1040,15 +1023,8 @@ export function evaluateFinalExportReadiness(
 
   const uniqueFailureReasons = Array.from(new Set(failureReasons));
 
-  const encodingExecutionStatus: EncodingExecutionStatus =
-    parityDiag?.encodingStatus ||
-    (serverDiag?.encodingSucceeded === false || parityDiag?.encodingSucceeded === false
-      ? 'FAILED'
-      : serverDiag?.encodingSucceeded === true || parityDiag?.encodingSucceeded === true
-      ? 'SUCCESS'
-      : diagInfo?.failedStage || diagInfo?.error || auditResult.isPlaybackCorrupt
-      ? 'FAILED'
-      : 'NOT_VERIFIED');
+  const encodingExecutionStatus: EncodingExecutionStatus = serverDiag?.encodingSucceeded === true
+    ? 'SUCCESS' : serverDiag?.encodingSucceeded === false ? 'FAILED' : 'NOT_VERIFIED';
 
   const outputValidationStatus: OutputValidationStatus =
     encodingExecutionStatus === 'FAILED'
@@ -1059,9 +1035,9 @@ export function evaluateFinalExportReadiness(
       ? (serverDiag?.technicalValidationPassed === true && playbackQualityPass && sourceMatchedPass && audioMatchedPass
           ? 'PASS'
           : 'FAIL')
-      : (parityDiag?.outputValidationStatus === 'PASS' && serverDiag?.technicalValidationPassed === true
+      : (serverDiag?.technicalValidationPassed === true
           ? 'PASS'
-          : (parityDiag?.outputValidationStatus === 'FAIL' || serverDiag?.technicalValidationPassed === false)
+          : serverDiag?.technicalValidationPassed === false
           ? 'FAIL'
           : 'NOT_VERIFIED');
 
@@ -1114,7 +1090,7 @@ export function evaluateFinalExportReadiness(
     ? Boolean(auditResult.passed === true && auditResult.status === 'CERTIFIED_READY' && checksAllPassed)
     : Boolean(
         serverDiag?.creativeApprovalPassed === true &&
-        parityDiag?.creativeApprovalPassed === true &&
+        serverDiag?.finalExportApproved === true &&
         auditResult.passed === true &&
         auditResult.status === 'CERTIFIED_READY' &&
         checksAllPassed &&
@@ -1383,12 +1359,12 @@ export function buildRenderDiagnosticReport(
     '',
     '5. RENDER PARITY AUDIT (PREVIEW vs FINAL):',
     `- FFmpeg Available: ${parity?.ffmpegAvailable !== undefined ? (parity.ffmpegAvailable ? 'YES' : 'NO') : (serverDiag.ffmpegAvailable !== undefined ? (serverDiag.ffmpegAvailable ? 'YES' : 'NO') : 'NOT_VERIFIED')}`,
-    `- Encoding Succeeded: ${parity?.encodingSucceeded !== undefined ? (parity.encodingSucceeded ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
-    `- Output Validation Passed: ${parity?.outputValidationPassed !== undefined ? (parity.outputValidationPassed ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
-    `- Final Export Approved: ${parity?.finalExportApproved !== undefined ? (parity.finalExportApproved ? 'YES' : 'NO') : (finalReadiness.passed ? 'YES' : 'NO')}`,
+    `- Encoding Succeeded: ${serverDiag.encodingSucceeded !== undefined ? (serverDiag.encodingSucceeded ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Output Validation Passed: ${serverDiag.technicalValidationPassed !== undefined ? (serverDiag.technicalValidationPassed ? 'YES' : 'NO') : 'NOT_VERIFIED'}`,
+    `- Final Export Approved: ${finalReadiness.passed ? 'YES' : 'NO'}`,
     `- Decision Parity Status: ${parity?.decisionParityStatus || decisionParity?.status || 'NOT_VERIFIED'}`,
     `- Actual Visual Parity Status: ${parity?.actualVisualParityStatus || (parity?.previewFinalParityStatus ? parity.previewFinalParityStatus.toUpperCase() : 'NOT_VERIFIED')}`,
-    `- Final Export Readiness Status: ${parity?.finalExportReadinessStatus || (finalReadiness.passed ? 'APPROVED' : 'BLOCKED')}`,
+    `- Final Export Readiness Status: ${finalReadiness.passed ? 'APPROVED' : 'BLOCKED'}`,
     `- Source Video Matched: ${parity?.sourceMatched === true ? 'MATCHED (Original Source)' : parity?.sourceMatched === false ? 'FALLBACK/UNMATCHED' : 'NOT_VERIFIED'}`,
     `- Motion Dynamics: ${parity?.motion ? parity.motion.toUpperCase() : 'NOT_VERIFIED'}${parity?.motionDetails ? ` (${parity.motionDetails})` : ''}`,
     `- B-Roll Overlays: ${parity?.broll ? parity.broll.toUpperCase() : 'NOT_VERIFIED'}${parity?.brollReason ? ` (Reason: ${parity.brollReason})` : ''}`,
@@ -3458,7 +3434,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           buildFailedOutputAudit(diag.error, attemptId),
           projectToRender,
           {
-            encodingSucceeded: false,
+
             outputFileValid: false,
             outputValidationPassed: false,
             mandatoryQualityPassed: false,
@@ -3509,7 +3485,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           setRenderError(diag.error);
           setRenderStatusText('Render dibatalkan: Endpoint backend tidak aktif.');
           syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error, attemptId), projectToRender, {
-            encodingSucceeded: false,
+
             outputFileValid: false,
             outputValidationPassed: false,
             mandatoryQualityPassed: false,
@@ -3545,7 +3521,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           setRenderError(diag.error);
           setRenderStatusText('Render dibatalkan: Endpoint backend tidak aktif.');
           syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error, attemptId), projectToRender, {
-            encodingSucceeded: false,
+
             outputFileValid: false,
             outputValidationPassed: false,
             mandatoryQualityPassed: false,
@@ -3571,7 +3547,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         setRenderError(diag.error);
         setRenderStatusText('Render server tidak dapat dimulai.');
         syncRenderCertificationAfterAttempt('NOT_VERIFIED', buildFailedOutputAudit(diag.error, attemptId), projectToRender, {
-          encodingSucceeded: false,
+
           outputFileValid: false,
           outputValidationPassed: false,
           mandatoryQualityPassed: false,
@@ -3766,9 +3742,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
         throw new Error(`${attemptErrorDiag.error} [HTTP ${res.status}]`);
       }
 
-      // If server returned error without structured diagnostics/probe metrics, treat as attempt transport/encode error
+      if (data?.renderAttemptId !== undefined && data.renderAttemptId !== attemptId) {
+        throw new Error('Render result belongs to another attempt (renderAttemptId mismatch).');
+      }
+
+      // If server returned error without structured diagnostics/probe metrics, treat as transport error
       if ((!res.ok && !data?.diagnostics) || (!data?.success && !data?.diagnostics)) {
-        const rawErrParity = data?.renderParity || data?.diagnostics?.renderParity;
+        const rawErrParity = data?.renderAttemptId === attemptId ? data.renderParity : undefined;
         attemptErrorDiag = {
           failedStage: data?.failedStage || (res.status >= 500 ? 'server_ffmpeg_encode' : 'server_receive_upload'),
           error: data?.error || `Server HTTP ${res.status}: Gagal merender MP4.`,
@@ -3787,35 +3767,40 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       setRenderProgress(95);
 
-      const rawParityPayload: RenderParityDiagnostics | undefined = data.renderParity || data.diagnostics?.renderParity;
-      const parityPayload: RenderParityDiagnostics | undefined = rawParityPayload
-        ? { ...rawParityPayload, renderAttemptId: attemptId }
-        : undefined;
+      if (data.renderAttemptId === undefined) {
+        throw new Error('Bukti render tidak lengkap: renderAttemptId.');
+      }
 
-      // server.ts passes renderParity verbatim while diagnostics only carries a subset of fields;
-      // merge verified server proof fields from renderParity onto diag so attempt evidence stays intact.
+      const parityPayload: RenderParityDiagnostics | undefined = data.renderParity
+        ? { ...data.renderParity, renderAttemptId: attemptId }
+        : undefined;
       const diag = {
         ...data.diagnostics,
         rendererKind: 'server' as const,
-        encodingSucceeded: data.diagnostics?.encodingSucceeded ?? rawParityPayload?.encodingSucceeded,
-        technicalValidationPassed: data.diagnostics?.technicalValidationPassed ?? rawParityPayload?.technicalValidationPassed,
-        creativeApprovalPassed: data.diagnostics?.creativeApprovalPassed ?? rawParityPayload?.creativeApprovalPassed,
-        outputFrameCount: data.diagnostics?.outputFrameCount ?? data.diagnostics?.frameCount,
-        outputFileExists: data.diagnostics?.outputFileExists ?? rawParityPayload?.outputFileExists,
-        outputFileReadable: data.diagnostics?.outputFileReadable ?? rawParityPayload?.outputFileReadable,
-        outputFileSizeBytes: data.diagnostics?.outputFileSizeBytes ?? rawParityPayload?.outputFileSizeBytes ?? data.diagnostics?.fileSizeBytes,
-        ffprobeOutputSucceeded: data.diagnostics?.ffprobeOutputSucceeded ?? rawParityPayload?.ffprobeOutputSucceeded,
-        outputVideoStreamValid: data.diagnostics?.outputVideoStreamValid ?? rawParityPayload?.outputVideoStreamValid,
-        outputDurationValid: data.diagnostics?.outputDurationValid ?? rawParityPayload?.outputDurationValid,
-        outputFrameCountValid: data.diagnostics?.outputFrameCountValid ?? rawParityPayload?.outputFrameCountValid,
-        audioVideoTimelineMatched: data.diagnostics?.audioVideoTimelineMatched ?? rawParityPayload?.audioVideoTimelineMatched,
-        audioVideoDurationDeltaMs: data.diagnostics?.audioVideoDurationDeltaMs ?? rawParityPayload?.audioVideoDurationDeltaMs,
-        audioTimelineDuration: data.diagnostics?.audioTimelineDuration ?? rawParityPayload?.audioTimelineDuration,
-        videoTimelineDuration: data.diagnostics?.videoTimelineDuration ?? rawParityPayload?.videoTimelineDuration,
-        audioDuration: data.diagnostics?.audioDuration ?? rawParityPayload?.audioDuration,
-        videoDuration: data.diagnostics?.videoDuration ?? rawParityPayload?.videoDuration,
         renderAttemptId: attemptId,
       };
+      const requiredEvidence = [
+        'encodingSucceeded', 'technicalValidationPassed', 'creativeApprovalPassed', 'finalExportApproved',
+        'outputFileExists', 'outputFileReadable', 'outputFileSizeBytes', 'ffprobeOutputSucceeded',
+        'outputVideoStreamValid', 'outputDurationValid', 'outputFrameCountValid', 'outputFps',
+        'outputFrameCount', 'audioVideoTimelineMatched', 'qaFailureDetails',
+      ] as const;
+      const missingEvidence = requiredEvidence.filter((field) => diag[field] == null);
+      const resolveOutputUrl = (candidate: unknown): string | null => {
+        if (typeof candidate !== 'string' || !candidate) return null;
+        const resolved = candidate.startsWith('/api/') ? getApiUrl(candidate) : candidate;
+        try {
+          const url = new URL(resolved, window.location.origin);
+          return ['http:', 'https:'].includes(url.protocol) &&
+            typeof data.renderId === 'string' && url.pathname.endsWith('/api/rendered-video/' + data.renderId)
+            ? resolved : null;
+        } catch {
+          return null;
+        }
+      };
+      const finalStreamUrl = resolveOutputUrl(data.streamUrl);
+      const verifiedDownloadUrl = resolveOutputUrl(data.downloadUrl);
+      const outputDuration = diag.outputDuration ?? 0;
 
       const isTimelineSynced = !diag.sourceHasAudio || diag.audioVideoTimelineMatched === true;
       const isAudioValid = (!diag.sourceHasAudio || diag.sourceAudioIsSilent || (diag.outputHasAudio === true && diag.outputAudioIsSilent !== true)) && isTimelineSynced;
@@ -3823,22 +3808,21 @@ echo "Render Selesai: output_alco_24fps.mp4"
       const isFallbackFree = !diag.usedSyntheticFallback;
       const targetAuditDuration = renderDurationMode === 'full_duration'
         ? (diag.sourceDuration || detectedSourceDuration || 24)
-        : (diag.originalPlannedDuration || projectToRender.total_duration || 15);
+        : Math.min(diag.sourceDuration || detectedSourceDuration || projectToRender.total_duration || 15, 15);
       const isDurationValid = (diag.outputDuration ?? 0) >= targetAuditDuration * 0.95;
-      const isFpsValid = typeof diag.fps === 'number' && Math.abs(diag.fps - 24) <= 1;
-      const serverFileSize = diag.outputFileSizeBytes ?? diag.fileSizeBytes;
+      const isFpsValid = typeof diag.outputFps === 'number' && Math.abs(diag.outputFps - 24) <= 1;
+      const serverFileSize = diag.outputFileSizeBytes;
       const isSizeValid = typeof serverFileSize === 'number' && Number.isFinite(serverFileSize) && serverFileSize >= 30000;
 
       const encodingOk = diag.encodingSucceeded === true;
       const outputValidationOk = encodingOk && diag.technicalValidationPassed === true && isAudioValid && isVisualValid && isFallbackFree && isDurationValid && isFpsValid && isSizeValid;
-      const creativeApprovalOk = diag.creativeApprovalPassed === true && data.success === true && diag.validationPassed === true;
-      const passed = Boolean(res.ok && data.success && diag.validationPassed && encodingOk && outputValidationOk && creativeApprovalOk);
+      const creativeApprovalOk = diag.creativeApprovalPassed === true;
+      const passed = Boolean(res.ok && data.success === true && diag.finalExportApproved === true &&
+        missingEvidence.length === 0 && outputValidationOk && creativeApprovalOk && verifiedDownloadUrl);
 
-      const rawStreamUrl = encodingOk ? (data.streamUrl || data.videoDataUrl || data.downloadUrl) : null;
-      const finalStreamUrl = rawStreamUrl && rawStreamUrl.startsWith('/api/') ? getApiUrl(rawStreamUrl) : rawStreamUrl;
       const hasVerifiedOutputFile = Boolean(
         encodingOk &&
-        finalStreamUrl &&
+        (finalStreamUrl || verifiedDownloadUrl) &&
         diag.outputFileExists === true &&
         diag.outputFileReadable === true &&
         isSizeValid &&
@@ -3848,7 +3832,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         diag.outputFrameCountValid === true &&
         diag.technicalValidationPassed === true &&
         (diag.outputDuration ?? 0) > 0 &&
-        (diag.outputFrameCount ?? diag.frameCount ?? 0) > 0
+        (diag.outputFrameCount ?? 0) > 0
       );
 
       const checks: OutputQualityCheckItem[] = [
@@ -3857,15 +3841,15 @@ echo "Render Selesai: output_alco_24fps.mp4"
           label: 'Deterministic Framerate (24 FPS Native)',
           passed: isFpsValid,
           score: isFpsValid ? 100 : 0,
-          details: `${diag.fps} FPS (Target: 24 FPS)`,
+          details: `${diag.outputFps} FPS (Target: 24 FPS)`,
           impact: 'CRITICAL',
         },
         {
           id: 'frame_count',
           label: 'Frame Count Integrity (100% encoded)',
-          passed: diag.frameCount >= Math.round(diag.outputDuration * 24 * 0.95),
-          score: diag.frameCount >= Math.round(diag.outputDuration * 24 * 0.95) ? 100 : 0,
-          details: `${diag.frameCount} / ${Math.round(diag.outputDuration * 24)} frames`,
+          passed: (diag.outputFrameCount ?? 0) >= Math.round(outputDuration * 24 * 0.95),
+          score: (diag.outputFrameCount ?? 0) >= Math.round(outputDuration * 24 * 0.95) ? 100 : 0,
+          details: `${(diag.outputFrameCount ?? 0)} / ${Math.round(outputDuration * 24)} frames`,
           impact: 'CRITICAL',
         },
         {
@@ -3873,7 +3857,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           label: 'Full Duration Synchronization',
           passed: isDurationValid,
           score: isDurationValid ? 100 : 0,
-          details: `${diag.outputDuration.toFixed(1)}s / ${targetAuditDuration.toFixed(1)}s (${renderDurationMode === 'full_duration' ? 'Full Duration' : 'Planned Scene Target'})`,
+          details: `${outputDuration.toFixed(1)}s / ${targetAuditDuration.toFixed(1)}s (${renderDurationMode === 'full_duration' ? 'Full Duration' : 'Planned Scene Target'})`,
           impact: 'CRITICAL',
         },
         {
@@ -3910,8 +3894,12 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       const failureReasons: string[] = [];
       if (!passed) {
-        if (Array.isArray(parityPayload?.qaFailureDetails) && parityPayload.qaFailureDetails.length > 0) {
-          parityPayload.qaFailureDetails.forEach((item) => {
+        if (missingEvidence.length) failureReasons.push('Bukti render tidak lengkap: ' + missingEvidence.join(', '));
+        if (diag.finalExportApproved === true && !verifiedDownloadUrl) {
+          failureReasons.push('Bukti render tidak valid: downloadUrl.');
+        }
+        if (Array.isArray(diag.qaFailureDetails)) {
+          diag.qaFailureDetails.forEach((item: StructuredQaFailureItem) => {
             if (item.failureReason) failureReasons.push(item.failureReason);
           });
         }
@@ -3930,7 +3918,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
           failureReasons.push('Audio asli tidak ikut masuk / audio output silent.');
         }
         if (!isDurationValid && renderDurationMode === 'full_duration') {
-          failureReasons.push(`Durasi video output terpotong (${diag.outputDuration.toFixed(1)}s dari target ${targetAuditDuration.toFixed(1)}s).`);
+          failureReasons.push(`Durasi video output terpotong (${outputDuration.toFixed(1)}s dari target ${targetAuditDuration.toFixed(1)}s).`);
         }
       }
 
@@ -3956,13 +3944,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
           sceneVarietyScore: isVisualValid ? 95 : 10,
           captionSafeZoneScore: 100,
           editCadenceScore: 98,
-          encodedFps: diag.fps,
-          encodedFrames: diag.frameCount,
-          targetFrames: Math.round(diag.outputDuration * 24),
+          encodedFps: diag.outputFps,
+          encodedFrames: (diag.outputFrameCount ?? 0),
+          targetFrames: Math.round(outputDuration * 24),
           maxFrameGapMs: 42,
           playbackHealthScore: outputValidationOk ? 100 : 35,
           sourceDuration: diag.sourceDuration,
-          outputDuration: diag.outputDuration,
+          outputDuration: outputDuration,
           sourceAudioStatus: diag.sourceHasAudio ? 'detected' : 'not detected',
           outputAudioStatus: (diag.outputHasAudio === true && diag.outputAudioIsSilent !== true) ? 'detected' : 'missing',
           renderMode: renderDurationMode === 'full_duration' ? 'Full Duration' : 'Test 15s',
@@ -3979,7 +3967,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
 
       const diagInfoPayload: RenderDiagnosticInfo = {
         ...(passed ? {} : {
-          failedStage: data.failedStage || (!encodingOk ? 'server_ffmpeg_encode' : !outputValidationOk ? (!isVisualValid ? 'server_visual_validate' : !isAudioValid ? 'server_audio_validate' : 'server_probe_output') : 'final_export_readiness_audit'),
+          failedStage: data.failedStage || (diag.encodingSucceeded === false ? 'server_ffmpeg_encode' : !outputValidationOk ? (!isVisualValid ? 'server_visual_validate' : !isAudioValid ? 'server_audio_validate' : 'server_probe_output') : 'final_export_readiness_audit'),
           error: failureReasons[0] || data.error || diag.failureReason || 'Final export diblokir oleh Quality Gate.',
           technicalDetail: data.technicalDetail || (failureReasons.length > 0 ? failureReasons.join('; ') : undefined),
           recommendedFix: data.recommendedFix || 'Periksa QA Failure Details atau sesuaikan scene sebelum render ulang.',
@@ -3990,6 +3978,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         renderId: data.renderId,
         renderAttemptId: attemptId,
         streamUrl: finalStreamUrl || undefined,
+        downloadUrl: verifiedDownloadUrl || undefined,
         diagnostics: diag,
         renderParity: parityPayload,
       };
@@ -4007,13 +3996,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
       );
 
       // Set verified download ONLY if Final Export Invariant approved
-      const rawDownloadUrl = readinessAfterRender.passed
-        ? (data.downloadUrl || (rawStreamUrl ? (rawStreamUrl.includes('?') ? `${rawStreamUrl}&download=1` : `${rawStreamUrl}?download=1`) : null))
-        : null;
-      const finalDownloadUrl = rawDownloadUrl && rawDownloadUrl.startsWith('/api/') ? getApiUrl(rawDownloadUrl) : rawDownloadUrl;
-      if (finalDownloadUrl) {
-        diagInfoPayload.downloadUrl = finalDownloadUrl;
-      }
+      const finalDownloadUrl = readinessAfterRender.passed ? verifiedDownloadUrl : null;
 
       if (isStaleAttempt(attemptId, abortController.signal)) return;
 
@@ -4037,7 +4020,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
       setDiagnosticInfo(diagInfoPayload);
 
       if (readinessAfterRender.passed) {
-        setRenderStatusText(`Server MP4 Render Sukses! (${diag.outputDuration.toFixed(1)}s, ${diag.frameCount} frame, 24 FPS, Visual & Audio Asli Lolos)`);
+        setRenderStatusText(`Server MP4 Render Sukses! (${outputDuration.toFixed(1)}s, ${(diag.outputFrameCount ?? 0)} frame, 24 FPS, Visual & Audio Asli Lolos)`);
         setRenderError(null);
       } else {
         const errTxt = readinessAfterRender.failureReasons[0] || failureReasons[0] || diag.failureReason || 'Final export diblokir oleh Quality Gate.';
@@ -4050,7 +4033,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         audit,
         projectToRender,
         {
-          encodingSucceeded: encodingOk,
+          encodingSucceeded: diag.encodingSucceeded,
           outputFileValid: hasVerifiedOutputFile,
           outputValidationPassed: outputValidationOk,
           mandatoryQualityPassed: readinessAfterRender.passed,
@@ -4090,7 +4073,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         buildFailedOutputAudit(errMsg, attemptId),
         projectToRender,
         {
-          encodingSucceeded: false,
+
           outputFileValid: false,
           outputValidationPassed: false,
           mandatoryQualityPassed: false,

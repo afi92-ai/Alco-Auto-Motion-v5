@@ -62,6 +62,7 @@ export interface ServerRenderDiagnostics {
   ffprobeAvailable: boolean;
   usedSyntheticFallback: boolean;
   outputDuration?: number;
+  ffmpegExecutionSucceeded?: boolean;
   outputFps?: number;
   outputFrameCount?: number;
   outputHasAudio?: boolean;
@@ -1238,6 +1239,8 @@ async function probeMediaWithFfprobe(filePath: string): Promise<{
   hasAudio: boolean;
   hasVideo: boolean;
   sizeBytes: number;
+  probeSucceeded: boolean;
+  frameCount?: number;
 }> {
   try {
     const { ffprobePath, ffprobeAvailable } = await resolveFfmpegBinaries();
@@ -1249,7 +1252,7 @@ async function probeMediaWithFfprobe(filePath: string): Promise<{
       '-v',
       'error',
       '-show_entries',
-      'format=duration,size:stream=index,codec_type,codec_name,width,height,r_frame_rate,duration',
+      'format=duration,size:stream=index,codec_type,codec_name,width,height,r_frame_rate,duration,nb_frames',
       '-of',
       'json',
       filePath,
@@ -1265,13 +1268,13 @@ async function probeMediaWithFfprobe(filePath: string): Promise<{
     const videoDuration = parseFloat(videoStream?.duration || info.format?.duration || '0');
     const audioDuration = audioStream ? parseFloat(audioStream?.duration || info.format?.duration || '0') : 0;
 
-    let fps = 24;
+    let fps = 0;
     if (videoStream?.r_frame_rate) {
       const parts = videoStream.r_frame_rate.split('/');
       if (parts.length === 2 && parseFloat(parts[1]) > 0) {
-        fps = Math.round(parseFloat(parts[0]) / parseFloat(parts[1]));
+        fps = parseFloat(parts[0]) / parseFloat(parts[1]);
       } else {
-        fps = parseFloat(videoStream.r_frame_rate) || 24;
+        fps = parseFloat(videoStream.r_frame_rate) || 0;
       }
     }
 
@@ -1285,6 +1288,8 @@ async function probeMediaWithFfprobe(filePath: string): Promise<{
       hasAudio: !!audioStream,
       hasVideo: !!videoStream,
       sizeBytes,
+      probeSucceeded: true,
+      frameCount: videoStream?.nb_frames && videoStream.nb_frames !== 'N/A' ? Number(videoStream.nb_frames) : undefined,
     };
   } catch (err) {
     console.error('[FFprobe] Probe failed:', err);
@@ -1294,10 +1299,11 @@ async function probeMediaWithFfprobe(filePath: string): Promise<{
       audioDuration: 0,
       width: 0,
       height: 0,
-      fps: 24,
+      fps: 0,
       hasAudio: false,
       hasVideo: false,
       sizeBytes: 0,
+      probeSucceeded: false,
     };
   }
 }
@@ -1582,6 +1588,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
   const assSubtitlesPath = path.join(tempDir, 'captions.ass');
 
   let usedSyntheticFallback = false;
+  let ffmpegExecutionSucceeded: boolean | undefined;
+  let encodingSucceeded: boolean | undefined;
 
   const { ffmpegPath, ffprobePath, ffmpegAvailable, ffprobeAvailable } = await resolveFfmpegBinaries();
   
@@ -2718,11 +2726,12 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       await execFileAsync(ffmpegPath, args, { maxBuffer: 1024 * 1024 * 60 });
     };
 
-    let ffmpegExecutionSucceeded = false;
     try {
       await runFfmpegParity();
       ffmpegExecutionSucceeded = true;
     } catch (parityErr: any) {
+      ffmpegExecutionSucceeded = false;
+      encodingSucceeded = false;
       const errStr = parityErr?.message || String(parityErr);
       console.error('[Server MP4 Render] Full parity filter complex failed:', errStr);
       usedFallbackGraph = false;
@@ -2753,14 +2762,19 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     }
 
     const outputProbe = await probeMediaWithFfprobe(outputMp4Path);
-    const ffprobeOutputSucceeded = Boolean(outputProbe.hasVideo && outputProbe.duration > 0);
-    const outputVideoStreamValid = Boolean(outputProbe.hasVideo);
+    const ffprobeOutputSucceeded = outputProbe.probeSucceeded;
+    const outputVideoStreamValid = outputProbe.hasVideo && outputProbe.width > 0 && outputProbe.height > 0;
     const outputDuration = outputProbe.duration > 0 ? outputProbe.duration : 0;
     const outputHasAudio = outputProbe.hasAudio;
     const videoDuration = outputProbe.videoDuration > 0 ? outputProbe.videoDuration : outputDuration;
     const audioDuration = outputHasAudio ? (outputProbe.audioDuration > 0 ? outputProbe.audioDuration : outputDuration) : 0;
     const outputFps = outputProbe.fps || 0;
-    const outputFrameCount = outputDuration > 0 && outputFps > 0 ? Math.round(outputDuration * outputFps) : 0;
+    const outputFrameCount = outputProbe.frameCount ?? 0;
+    const outputFrameCountValid = Number.isSafeInteger(outputFrameCount) && outputFrameCount > 0;
+    encodingSucceeded = ffmpegExecutionSucceeded && outputFileExists && outputFileReadable &&
+      actualStatSize > 0 && ffprobeOutputSucceeded && outputVideoStreamValid
+      ? (outputProbe.frameCount === undefined ? undefined : outputFrameCountValid)
+      : false;
     const fileSizeBytes = actualStatSize > 0 ? actualStatSize : outputProbe.sizeBytes;
     const renderTimeSec = (Date.now() - startTime) / 1000;
 
@@ -2819,7 +2833,6 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
 
     // Multi-Factor Validation Rules (strict output proof — never assume duration/frames without probe)
     const outputDurationValid = outputDuration > 0 && outputDuration >= targetDuration * 0.95;
-    const outputFrameCountValid = outputFrameCount > 0;
     const isDurationOk = outputDurationValid;
     const isFpsOk = outputFps > 0 && Math.abs(outputFps - targetFps) <= 1;
     const isTimelineSyncOk = (!sourceHasAudio || audioVideoTimelineMatched) && isStreamDurationSyncOk;
@@ -2837,7 +2850,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const sfxFailedToMix = sfxPlannedCount > 0 && sfxMixGraphApplied && (outputAudioIsSilent || sfxAudioAnalysisStatus === 'failed');
     const isSfxOk = !sfxFailedToMix;
 
-    let validationPassed = isOutputMediaValid && isDurationOk && isFpsOk && isAudioOk && isVisualOk && isNoFallbackOk && isSizeOk && isSfxOk;
+    const validationPassed = isOutputMediaValid && isDurationOk && isFpsOk && isAudioOk && isVisualOk && isNoFallbackOk && isSizeOk && isSfxOk;
     let failureReason: string | undefined;
     let failedStage: RenderFailedStage | undefined;
     let technicalDetail: string | undefined;
@@ -2856,7 +2869,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     } else if (!ffprobeOutputSucceeded || !outputVideoStreamValid || !outputFrameCountValid) {
       failureReason = 'Output MP4 gagal diverifikasi FFprobe atau tidak memiliki stream video yang valid.';
       failedStage = 'server_probe_output';
-      technicalDetail = `ffprobeOutputSucceeded=${ffprobeOutputSucceeded}, outputVideoStreamValid=${outputVideoStreamValid}, outputDuration=${outputDuration}, outputFrameCount=${outputFrameCount}`;
+      technicalDetail = `ffprobeOutputSucceeded=${ffprobeOutputSucceeded}, outputVideoStreamValid=${outputVideoStreamValid}, outputDuration=${outputDuration}, outputFrameCount=${outputProbe.frameCount ?? 'NOT_VERIFIED (ffprobe stream.nb_frames)'}`;
       recommendedFix = 'Periksa log FFmpeg / FFprobe pada server render.';
     } else if (!isSizeOk) {
       failureReason = 'Ukuran file MP4 output terlalu kecil atau rusak.';
@@ -3981,13 +3994,6 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     }
 
     // Separate technical encoding/output validation from creative QA approval
-    const encodingSucceeded = Boolean(
-      ffmpegExecutionSucceeded &&
-      outputFileExists &&
-      outputFileReadable &&
-      outputProbe.hasVideo &&
-      outputFrameCount > 0
-    );
     const technicalValidationPassed = validationPassed;
     const hasBlockingQaFailure =
       qaFailureDetails.length > 0 ||
@@ -4002,10 +4008,17 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       !internalLayerParityPassed ||
       !externalBrollParityPassed;
     const creativeApprovalPassed = !hasBlockingQaFailure;
-    const finalExportApproved = encodingSucceeded && technicalValidationPassed && creativeApprovalPassed;
+    const finalExportApproved = encodingSucceeded === true && technicalValidationPassed && creativeApprovalPassed;
+    const outputEvidence = {
+      ffmpegExecutionSucceeded, encodingSucceeded, technicalValidationPassed, creativeApprovalPassed,
+      finalExportApproved, outputFileExists, outputFileReadable, outputFileSizeBytes: actualStatSize,
+      ffprobeOutputSucceeded, outputVideoStreamValid, outputDurationValid, outputFrameCountValid,
+      outputFps: outputFps > 0 ? outputFps : undefined,
+      outputFrameCount: outputProbe.frameCount !== undefined && Number.isSafeInteger(outputFrameCount) ? outputFrameCount : undefined,
+      audioVideoTimelineMatched, qaFailureDetails,
+    };
 
     if (technicalValidationPassed && !creativeApprovalPassed) {
-      validationPassed = false;
       const summaryReasons = qaFailureDetails.length > 0
         ? qaFailureDetails
             .slice(0, 3)
@@ -4170,7 +4183,6 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       audioTimelineMode,
       audioSegmentsCount,
       videoSegmentsCount,
-      audioVideoTimelineMatched,
       audioTimelineDuration,
       videoTimelineDuration,
       audioDuration,
@@ -4246,21 +4258,10 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         sceneTrace: contractSceneTrace,
       },
       ffmpegAvailable: true,
-      encodingSucceeded,
+      ...outputEvidence,
       outputValidationPassed: technicalValidationPassed,
-      technicalValidationPassed,
-      creativeApprovalPassed,
-      finalExportApproved,
-      outputFileExists,
-      outputFileReadable,
-      outputFileSizeBytes: fileSizeBytes,
-      ffprobeOutputSucceeded,
-      outputVideoStreamValid,
-      outputDurationValid,
-      outputFrameCountValid,
-      encodingStatus: encodingSucceeded ? 'SUCCESS' : 'FAILED',
+      encodingStatus: encodingSucceeded === undefined ? 'NOT_VERIFIED' : encodingSucceeded ? 'SUCCESS' : 'FAILED',
       outputValidationStatus: technicalValidationPassed ? 'PASS' : 'FAIL',
-      qaFailureDetails: qaFailureDetails.length > 0 ? qaFailureDetails : undefined,
       hookVisibilityStatus: failedHeadlineLayerRecords.length > 0 ? 'FAIL' : designAudit.hookVisibilityStatus,
       hookSizeStatus: designAudit.hookSizeStatus,
       hookScaleParityStatus: designAudit.hookScaleParityStatus,
@@ -4612,7 +4613,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       previewFinalInternalLayerMatched: internalLayerParityPassed,
     };
 
-    console.log(`[Server MP4 Render] Validation Result: ${validationPassed ? 'PASSED (100% Certified)' : `FAILED: ${failureReason} (${failedStage})`}`);
+    console.log(`[Server MP4 Render] Validation Result: ${finalExportApproved ? 'PASSED (100% Certified)' : `FAILED: ${failureReason} (${failedStage})`}`);
 
     // Store in rendered files map for instant download endpoint (TTL 30 minutes)
     const cleanupTimer = setTimeout(async () => {
@@ -4623,11 +4624,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       } catch (_) {}
     }, 30 * 60 * 1000);
 
-    renderedFilesMap.set(renderId, {
-      path: outputMp4Path,
-      createdAt: Date.now(),
-      cleanupTimer,
-    });
+    if (finalExportApproved) {
+      renderedFilesMap.set(renderId, {
+        path: outputMp4Path,
+        createdAt: Date.now(),
+        cleanupTimer,
+      });
+    }
 
     const diagnostics: ServerRenderDiagnostics = {
       inputReceived: true,
@@ -4640,8 +4643,6 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       ffprobeAvailable: true,
       usedSyntheticFallback,
       outputDuration,
-      outputFps,
-      outputFrameCount,
       outputHasAudio,
       outputAudioIsSilent,
       audioPeakDb: outputAudioVolume.peakDb,
@@ -4651,20 +4652,9 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       visualVarianceScore,
       isSyntheticLooking,
       sampledFrameCount,
-      validationPassed,
-      encodingSucceeded,
-      technicalValidationPassed,
+      validationPassed: finalExportApproved,
+      ...outputEvidence,
       outputValidationPassed: technicalValidationPassed,
-      creativeApprovalPassed,
-      finalExportApproved,
-      outputFileExists,
-      outputFileReadable,
-      outputFileSizeBytes: fileSizeBytes,
-      ffprobeOutputSucceeded,
-      outputVideoStreamValid,
-      outputDurationValid,
-      outputFrameCountValid,
-      qaFailureDetails: qaFailureDetails.length > 0 ? qaFailureDetails : undefined,
       sourceWidth: sourceProbe.width,
       sourceHeight: sourceProbe.height,
       sourceFps: sourceProbe.fps,
@@ -4686,7 +4676,6 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       audioTimelineMode,
       audioSegmentsCount,
       videoSegmentsCount,
-      audioVideoTimelineMatched,
       audioTimelineDuration,
       videoTimelineDuration,
       audioDuration,
@@ -4709,7 +4698,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     };
 
     return {
-      success: validationPassed,
+      success: finalExportApproved,
       renderId,
       mp4Path: outputMp4Path,
       fileSizeBytes,
@@ -4733,7 +4722,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       visualVarianceScore,
       isSyntheticLooking,
       sampledFrameCount,
-      validationPassed,
+      validationPassed: finalExportApproved,
       failureReason,
       failedStage,
       technicalDetail,
@@ -4798,6 +4787,9 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       ffmpegAvailable: true,
       ffprobeAvailable: true,
       usedSyntheticFallback,
+      ffmpegExecutionSucceeded,
+      encodingSucceeded,
+      finalExportApproved: false,
       motionFilterGraphUsed: false,
       motionFallbackUsed: renderError?.motionFallbackUsed ?? false,
       motionFallbackReason: renderError?.motionFallbackReason,
@@ -4810,7 +4802,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         captions: 'failed',
         talkingHead: 'failed',
         ffmpegAvailable: renderError?.failedStage !== 'server_ffmpeg_missing' && renderError?.failedStage !== 'server_ffprobe_missing',
-        encodingSucceeded: false,
+        encodingSucceeded,
         outputValidationPassed: false,
         technicalValidationPassed: false,
         outputFileExists: false,
@@ -4881,7 +4873,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         captions: 'failed',
         talkingHead: 'failed',
         ffmpegAvailable: renderError?.failedStage !== 'server_ffmpeg_missing' && renderError?.failedStage !== 'server_ffprobe_missing',
-        encodingSucceeded: false,
+        encodingSucceeded,
         outputValidationPassed: false,
         technicalValidationPassed: false,
         outputFileExists: false,
