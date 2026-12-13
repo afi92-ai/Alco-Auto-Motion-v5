@@ -708,6 +708,7 @@ export interface FinalSceneRenderContract {
   contractVersion: 'final-scene-render-contract/v1';
   visualCapabilityVersion?: number;
   visualInputFingerprint?: string;
+  externalInputFingerprints?: { broll: string; visualEvidence: string };
   visualContextFingerprint?: string;
   source: 'approved_scene_plan' | 'legacy_fallback';
   sceneId: number;
@@ -1213,6 +1214,7 @@ export interface RenderCertificationReport {
     mp4Pass: boolean;
     blockingIssueCount: number;
     warningCount: number;
+    issues?: RenderCertificationIssue[];
   };
   runtimeCertification?: {
     status: 'NOT_VERIFIED' | 'VERIFIED' | 'FAILED';

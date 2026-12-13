@@ -598,6 +598,9 @@ export function validateOutputQualityCertification(
  * Score 80-94 => CERTIFIED_WITH_WARNINGS
  * Score >= 95 and no BLOCKING/ERROR => CERTIFIED
  */
+const certificationMinimumScore = 80;
+const certificationPenalty = { BLOCKING: 25, ERROR: 12, WARNING: 4, INFO: 0 } as const;
+
 export function calculateCertificationScore(issues: RenderCertificationIssue[]): {
   score: number;
   status: RenderCertificationStatus;
@@ -612,21 +615,18 @@ export function calculateCertificationScore(issues: RenderCertificationIssue[]):
   let errorCount = 0;
 
   for (const issue of issues) {
+    penalty += certificationPenalty[issue.severity];
     switch (issue.severity) {
       case 'BLOCKING':
-        penalty += 25;
         blockingCount++;
         break;
       case 'ERROR':
-        penalty += 12;
         errorCount++;
         break;
       case 'WARNING':
-        penalty += 4;
         warningCount++;
         break;
       case 'INFO':
-        penalty += 0;
         break;
     }
   }
@@ -636,7 +636,7 @@ export function calculateCertificationScore(issues: RenderCertificationIssue[]):
   let status: RenderCertificationStatus = 'CERTIFIED';
   let classification: RenderCertificationClassification = 'CERTIFIED';
 
-  if (blockingCount > 0 || score < 80) {
+  if (blockingCount > 0 || score < certificationMinimumScore) {
     status = 'NOT_CERTIFIED';
     classification = 'NOT_CERTIFIED';
   } else if (warningCount > 0 || errorCount > 0 || score < 95) {
@@ -917,6 +917,7 @@ export function runRenderCertification(
       mp4Pass: !hasContractMp4Err && contractScoreSummary.blockingCount === 0,
       blockingIssueCount: contractScoreSummary.blockingCount,
       warningCount: contractScoreSummary.warningCount,
+      issues: contractIssues,
     },
     runtimeCertification: {
       status: runtimeStatus,
@@ -929,6 +930,21 @@ export function runRenderCertification(
       reason: runtimeReason,
     },
   };
+}
+
+export function describeContractCertification(report: RenderCertificationReport): string {
+  const contract = report.contractCertification ?? report;
+  const issues = contract.issues ?? [];
+  const reasons: string[] = [];
+  if (contract.blockingIssueCount > 0) reasons.push(contract.blockingIssueCount + ' issue BLOCKING');
+  if (contract.score < certificationMinimumScore) reasons.push('di bawah ambang ' + certificationMinimumScore);
+  const summary = 'Skor kontrak ' + contract.score + '/100' + (reasons.length ? ' (' + reasons.join(', ') + ')' : '');
+  const details = issues.filter((issue) => issue.severity !== 'INFO').map((issue) => {
+    const location = issue.sceneId === undefined ? 'Proyek' : 'Scene ID ' + issue.sceneId;
+    return '[' + issue.severity + ' −' + certificationPenalty[issue.severity] + '] ' +
+      issue.code + ' · ' + location + ' · ' + issue.message;
+  });
+  return [summary, ...details].join('\n');
 }
 
 /**

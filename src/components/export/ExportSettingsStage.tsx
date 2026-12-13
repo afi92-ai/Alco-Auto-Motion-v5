@@ -24,6 +24,7 @@ interface ExportSettingsStageProps {
   detectedSourceDuration: number;
   envDiag: EnvironmentDiagnostics;
   preRenderChecklist: ChecklistItem[];
+  contractIssueDetails?: string[];
   hasFailCheck: boolean;
   audioWarningMessage: string | null;
   isRendering: boolean;
@@ -40,6 +41,7 @@ export const ExportSettingsStage: React.FC<ExportSettingsStageProps> = ({
   detectedSourceDuration,
   envDiag,
   preRenderChecklist,
+  contractIssueDetails,
   hasFailCheck,
   audioWarningMessage,
   isRendering,
@@ -107,10 +109,16 @@ export const ExportSettingsStage: React.FC<ExportSettingsStageProps> = ({
           ))}
         </div>
 
+        {contractIssueDetails && contractIssueDetails.length > 0 && (
+          <ul aria-label="Contract Certification issues" className="space-y-1 text-xs text-[var(--fg-app)]">
+            {contractIssueDetails.map((issue, index) => <li key={index}>{issue}</li>)}
+          </ul>
+        )}
+
         {hasFailCheck && (
           <div className="pt-2 border-t border-[var(--border)] flex items-center gap-2 text-[var(--error)] text-xs font-semibold">
             <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>Render dikunci karena ada item FAIL. Perbaiki input atau video sumber terlebih dahulu.</span>
+            <span>Render dikunci sampai pemeriksaan yang gagal terpenuhi.</span>
           </div>
         )}
       </div>

@@ -204,6 +204,10 @@ function fingerprint(value: unknown): string {
   return (left >>> 0).toString(16) + ':' + (right >>> 0).toString(16);
 }
 
+export function projectRenderContractInputKey(scenes: SceneEditPlan[], assets: readonly { url: string; id: string }[] = []): string {
+  return fingerprint([scenes, assets.map(({ id, url }) => [id, url])]);
+}
+
 function visualInputFingerprint(scene: Partial<SceneEditPlan>): string {
   const { finalRenderContract, caption_timing_validation, spatial_validation, ...inputs } = scene;
   return fingerprint(inputs);
@@ -221,13 +225,27 @@ export function applyFinalEvidenceDecision(scene: SceneEditPlan): SceneEditPlan 
     ? scene : { ...scene, visual_evidence: visualEvidence, broll };
 }
 
+function externalInputFingerprints(scene: SceneEditPlan) {
+  return {
+    broll: fingerprint([scene.broll]),
+    visualEvidence: fingerprint([scene.visual_evidence]),
+  };
+}
+
 function externalInputs(scene: SceneEditPlan): SceneEditPlan {
+  const previous = scene.finalRenderContract;
+  const candidates = externalInputFingerprints(scene);
+  const recorded = previous?.externalInputFingerprints;
+  const unchangedLegacyInput = !recorded && previous?.visualCapabilityVersion === visualCapabilityVersion &&
+    previous.visualInputFingerprint === visualInputFingerprint(scene);
+  const keepNullBroll = previous?.evidence?.broll === null &&
+    (unchangedLegacyInput || recorded?.broll === candidates.broll);
+  const keepNullEvidence = previous?.evidence?.visualEvidence === null &&
+    (unchangedLegacyInput || recorded?.visualEvidence === candidates.visualEvidence);
   return {
     ...scene,
-    broll: scene.finalRenderContract?.evidence?.broll === null
-      ? null : approvedValue(scene.broll, scene.finalRenderContract?.evidence?.broll ?? null),
-    visual_evidence: scene.finalRenderContract?.evidence?.visualEvidence === null
-      ? null : approvedValue(scene.visual_evidence, scene.finalRenderContract?.evidence?.visualEvidence),
+    broll: keepNullBroll ? null : approvedValue(scene.broll, previous?.evidence?.broll ?? null),
+    visual_evidence: keepNullEvidence ? null : approvedValue(scene.visual_evidence, previous?.evidence?.visualEvidence),
   };
 }
 
@@ -377,6 +395,7 @@ export function buildFinalSceneRenderContract(
     contractVersion: 'final-scene-render-contract/v1',
     visualCapabilityVersion,
     visualInputFingerprint: visualInputFingerprint(scene),
+    externalInputFingerprints: externalInputFingerprints(scene),
     source,
     sceneId: cleanScene.id,
     sceneIndex,

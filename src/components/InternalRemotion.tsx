@@ -1,19 +1,30 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { AlcoEditingProject, SceneEditPlan } from '../types';
 
-import { resolveProjectVisualContracts } from '../engine/renderContract';
+import { projectRenderContractInputKey, resolveProjectVisualContracts } from '../engine/renderContract';
 import { prepareRemotionAssets } from '../utils/remotionAssets';
 import type { AssetMap, LayerDiagnostic } from '../../prototype/remotion/visualTypes';
 
 const route = '/api/internal-remotion';
-const snapshots = new WeakMap<AlcoEditingProject, AlcoEditingProject>();
+const snapshots = new WeakMap<AlcoEditingProject, {
+  input: string;
+  files: Array<File | undefined>;
+  project: AlcoEditingProject;
+}>();
 
 function renderSnapshot(project: AlcoEditingProject): AlcoEditingProject {
-  let snapshot = snapshots.get(project);
-  if (!snapshot) {
-    snapshot = { ...project, scenes: resolveProjectVisualContracts(project.scenes, project.user_proof_assets) };
-    snapshots.set(project, snapshot);
-  }
+  const assets = project.user_proof_assets;
+  const input = projectRenderContractInputKey(project.scenes, assets);
+  const files = assets?.map(({ file }) => file) ?? [];
+  const cached = snapshots.get(project);
+  if (cached?.input === input && cached.files.length === files.length && cached.files.every((file, index) => file === files[index])) return cached.project;
+
+  const snapshot = {
+    ...project,
+    scenes: structuredClone(resolveProjectVisualContracts(project.scenes, assets)),
+    user_proof_assets: assets?.map((asset) => ({ ...asset })),
+  };
+  snapshots.set(project, { input, files, project: snapshot });
   return snapshot;
 }
 function scenesForRemotion(scenes: SceneEditPlan[]) {
@@ -41,18 +52,19 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
   project: AlcoEditingProject; videoUrl: string; currentTime: number; onTime: (time: number) => void;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
-  const latest = useRef({ project, videoUrl, currentTime, onTime });
+  const snapshot = renderSnapshot(project);
+  const latest = useRef({ snapshot, videoUrl, currentTime, onTime });
   const emitted = useRef<number | undefined>(undefined);
-  latest.current = { project, videoUrl, currentTime, onTime };
+  latest.current = { snapshot, videoUrl, currentTime, onTime };
   const previewAssets = useRef<{ project: AlcoEditingProject; map: AssetMap; urls: string[] } | undefined>(undefined);
   const pending = useRef(0);
   function sendProject() {
     const current = latest.current;
     const call = ++pending.current;
-    const snapshot = renderSnapshot(current.project);
+    const { snapshot } = current;
     void prepareRemotionAssets(snapshot).then((prepared) => {
-      if (pending.current !== call || !frame.current || latest.current.project !== current.project) return;
-      if (previewAssets.current?.project !== current.project) {
+      if (pending.current !== call || !frame.current || latest.current.snapshot !== snapshot) return;
+      if (previewAssets.current?.project !== snapshot) {
         previewAssets.current?.urls.forEach((url) => URL.revokeObjectURL(url));
         const urls: string[] = [];
         const map: AssetMap = Object.fromEntries(prepared.map(({ ref, data, kind, duration, identity, width, height }) => {
@@ -60,7 +72,7 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
           urls.push(url);
           return [ref, { url, kind, duration, identity, width, height }];
         }));
-        previewAssets.current = { project: current.project, map, urls };
+        previewAssets.current = { project: snapshot, map, urls };
       }
       frame.current.contentWindow?.postMessage({ type: 'alco-remotion-project', sourceUrl: current.videoUrl,
         time: latest.current.currentTime, assets: previewAssets.current.map,
@@ -84,7 +96,7 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
       previewAssets.current = undefined;
     };
   }, []);
-  useEffect(sendProject, [project, videoUrl]);
+  useEffect(sendProject, [snapshot, videoUrl]);
   useEffect(() => {
     if (emitted.current === currentTime) return;
     frame.current?.contentWindow?.postMessage({ type: 'alco-remotion-seek', time: currentTime }, location.origin);

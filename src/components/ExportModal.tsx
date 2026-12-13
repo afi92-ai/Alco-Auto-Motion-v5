@@ -44,7 +44,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { fixWebmDuration } from '../engine/webmDurationFixer';
-import { attachFinalSceneRenderContract, hasValidFinalSceneRenderContract } from '../engine/renderContract';
+import { attachFinalSceneRenderContract, hasValidFinalSceneRenderContract, projectRenderContractInputKey, resolveProjectVisualContracts } from '../engine/renderContract';
 import { analyzeSubjectSpatialLayout } from '../engine/spatialAnalysisEngine';
 import { getApprovedHeadline, isSpatialOrPostHocHeadlineSuppression } from '../utils/headlineSanitizer';
 import { reconcileScenesToSourceDuration } from '../utils/sceneDurationReconciler';
@@ -56,6 +56,7 @@ import {
   canStartPreRenderCertification,
   RenderCertificationRuntimeOptions,
   runRenderCertification,
+  describeContractCertification,
 } from '../engine/renderCertification';
 import { getSceneCaptionDiagnostics } from '../engine/captionEngine';
 import { calculateQualityScore } from '../engine/creativeQualityGate';
@@ -87,12 +88,16 @@ import type {
 } from './export/types';
 
 function prepareRenderProject(project: AlcoEditingProject, targetDuration?: number, preserveSourceDuration = false): AlcoEditingProject {
-  const initialScenes = project.scenes.map((scene, idx) =>
-    attachFinalSceneRenderContract(scene, idx, scene.finalRenderContract?.source));
+  const initialScenes = resolveProjectVisualContracts(project.scenes, project.user_proof_assets);
   const reconciliation = targetDuration === undefined ? undefined :
     reconcileScenesToSourceDuration(initialScenes, targetDuration);
-  const scenes = reconciliation ? reconciliation.reconciledScenes.map((scene, idx) =>
-    attachFinalSceneRenderContract(scene, idx, scene.finalRenderContract?.source || 'legacy_fallback')) : initialScenes;
+  const originalByContract = new Map(initialScenes.map((scene) => [scene.finalRenderContract, scene]));
+  const reconciledScenes = reconciliation?.reconciledScenes.map((scene) => {
+    const original = originalByContract.get(scene.finalRenderContract);
+    // Reconciliation clears full-span estimated anchors. Reuse the normalized input when the bounds are unchanged.
+    return original && original.start === scene.start && original.end === scene.end ? original : scene;
+  });
+  const scenes = reconciledScenes ? resolveProjectVisualContracts(reconciledScenes, project.user_proof_assets) : initialScenes;
   return {
     ...project,
     scenes,
@@ -1001,18 +1006,9 @@ export function evaluateFinalExportReadiness(
   }
 
   // 16. Project Contract Certification check (isolated from stale prior-attempt runtime errors)
-  let renderCertPass = true;
-  const contractCert = project?.render_certification?.contractCertification;
-  if (contractCert) {
-    if (contractCert.status === 'NOT_CERTIFIED' || (contractCert.blockingIssueCount ?? 0) > 0) {
-      renderCertPass = false;
-      failureReasons.push(`Contract Certification failed (${contractCert.blockingIssueCount || 'blocking'} issue(s) detected)`);
-    }
-  } else if (project?.render_certification) {
-    if (project.render_certification.status === 'NOT_CERTIFIED' || (project.render_certification.blockingIssueCount ?? 0) > 0) {
-      renderCertPass = false;
-      failureReasons.push(`Render Certification failed (${project.render_certification.blockingIssueCount || 'blocking'} issue(s) detected)`);
-    }
+  const renderCertPass = canStartPreRenderCertification(project?.render_certification);
+  if (!renderCertPass && project?.render_certification) {
+    failureReasons.push(describeContractCertification(project.render_certification));
   }
 
   // 17. Include specific structured QA failures if present
@@ -1763,7 +1759,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       mp4RuntimeVerification: 'NOT_VERIFIED',
     });
     if (!canStartPreRenderCertification(cleanCert)) {
-      setRenderError('Contract Certification memiliki blocking issue pada snapshot render.');
+      setRenderError(describeContractCertification(cleanCert));
       setRenderStatusText('Render dibatalkan pada preflight contract.');
       return null;
     }
@@ -2423,6 +2419,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const serverTargetDuration = selectedTier === 'server_mp4'
     ? (renderDurationMode === 'test_15s' ? Math.min(preflightDuration, 15) : preflightDuration)
     : undefined;
+  const preflightInput = projectRenderContractInputKey(currentProject.scenes, currentProject.user_proof_assets);
   const preflight = useMemo(() => {
     const prepared = prepareRenderProject(currentProject, serverTargetDuration, renderDurationMode === 'test_15s');
     return {
@@ -2432,7 +2429,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         { mp4RuntimeVerification: 'NOT_VERIFIED' }
       ),
     };
-  }, [currentProject, serverTargetDuration, renderDurationMode]);
+  }, [currentProject, preflightInput, serverTargetDuration, renderDurationMode]);
 
   if (!isOpen) return null;
 
@@ -4631,36 +4628,11 @@ echo "Render Selesai: output_alco_24fps.mp4"
     detail: creativeQualityDetail,
   };
 
-  let renderCertificationStatus: 'PASS' | 'WARNING' | 'FAIL' | 'BELUM DICEK' = 'PASS';
-  let renderCertificationDetail = 'Contract siap render';
-
-  const contractCert = preflight.certification.contractCertification;
-  if (contractCert) {
-    if (contractCert.status === 'NOT_CERTIFIED' || (contractCert.blockingIssueCount ?? 0) > 0) {
-      renderCertificationStatus = 'FAIL';
-      renderCertificationDetail = `${contractCert.blockingIssueCount} blocking contract issue`;
-    } else if (contractCert.status === 'CERTIFIED_WITH_WARNINGS') {
-      renderCertificationStatus = 'WARNING';
-      renderCertificationDetail = `${contractCert.warningCount ?? 0} warning kontrak`;
-    } else {
-      renderCertificationStatus = 'PASS';
-      renderCertificationDetail = `Contract ${contractCert.score}/100 (Runtime: ${currentProject.render_certification?.runtimeCertification?.status || 'NOT_VERIFIED'})`;
-    }
-  } else if (currentProject.render_certification) {
-    if (currentProject.render_certification.status === 'NOT_CERTIFIED' || (currentProject.render_certification.blockingIssueCount ?? 0) > 0) {
-      renderCertificationStatus = 'FAIL';
-      renderCertificationDetail = `${currentProject.render_certification.blockingIssueCount} blocking issue render`;
-    } else if (currentProject.render_certification.status === 'CERTIFIED_WITH_WARNINGS') {
-      renderCertificationStatus = 'WARNING';
-      renderCertificationDetail = `${currentProject.render_certification.warningCount ?? 0} warning parity`;
-    } else {
-      renderCertificationStatus = 'PASS';
-      renderCertificationDetail = `Skor ${currentProject.render_certification.score}/100`;
-    }
-  } else {
-    renderCertificationStatus = 'BELUM DICEK';
-    renderCertificationDetail = 'Belum disertifikasi';
-  }
+  const canStartPreRender = canStartPreRenderCertification(preflight.certification);
+  const contractCert = preflight.certification.contractCertification ?? preflight.certification;
+  const renderCertificationStatus = !canStartPreRender ? 'FAIL' as const
+    : contractCert.status === 'CERTIFIED_WITH_WARNINGS' ? 'WARNING' as const : 'PASS' as const;
+  const [renderCertificationDetail, ...contractIssueDetails] = describeContractCertification(preflight.certification).split('\n');
 
   const renderCertificationCheck = {
     label: 'Contract Certification',
@@ -4673,8 +4645,6 @@ echo "Render Selesai: output_alco_24fps.mp4"
     ? 'Pre-render siap (output diverifikasi setelah render)'
     : 'Siap render WebM/MP4';
 
-  const canStartPreRender = canStartPreRenderCertification(preflight.certification);
-
   if (!sourceVideoValid) {
     exportReadyStatus = 'FAIL';
     exportReadyDetail = 'Video input belum diunggah';
@@ -4683,7 +4653,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
     exportReadyDetail = 'Ada blocking issue pada Quality Gate';
   } else if (!canStartPreRender) {
     exportReadyStatus = 'FAIL';
-    exportReadyDetail = 'Contract Certification memiliki blocking issue';
+    exportReadyDetail = renderCertificationDetail;
   } else if (selectedTier === 'server_mp4' && backendMode !== 'available' && backendMode !== 'checking') {
     exportReadyStatus = 'FAIL';
     exportReadyDetail = backendMode === 'missing' ? 'Backend Server Off' : 'FFmpeg Server Missing';
@@ -4812,6 +4782,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
             detectedSourceDuration={detectedSourceDuration}
             envDiag={envDiag}
             preRenderChecklist={preRenderChecklist}
+            contractIssueDetails={contractIssueDetails}
             hasFailCheck={hasFailCheck}
             audioWarningMessage={audioWarningMessage}
             isRendering={isRendering}
