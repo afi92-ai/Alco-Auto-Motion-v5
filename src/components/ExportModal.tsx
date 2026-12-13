@@ -1,3 +1,4 @@
+import { InternalRemotionExport, useInternalRemotionAvailable } from './InternalRemotion';
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   AlcoEditingProject,
@@ -1644,6 +1645,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   videoFile,
   onUpdateProject,
 }) => {
+  const remotionAvailable = useInternalRemotionAvailable();
   const [currentProject, setCurrentProject] = useState<AlcoEditingProject>(project);
   const [isRendering, setIsRendering] = useState(false);
   const [renderProgress, setRenderProgress] = useState(0);
@@ -4717,6 +4719,7 @@ echo "Render Selesai: output_alco_24fps.mp4"
         <div ref={videoHolderRef} className="hidden" aria-hidden="true" />
 
         {/* 1. Header */}
+        {remotionAvailable && <InternalRemotionExport project={currentProject} videoFile={videoFile} videoUrl={videoUrl} />}
         <ExportHeader
           title={currentProject.title}
           videoType={project.video_type}

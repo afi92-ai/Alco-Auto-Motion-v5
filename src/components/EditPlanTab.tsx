@@ -1,3 +1,4 @@
+import { InternalRemotionPreview, useInternalRemotionAvailable } from './InternalRemotion';
 import React, { useState, useEffect, useCallback } from 'react';
 import { AlcoEditingProject, SceneEditPlan, CaptionPreset } from '../types';
 import { PreviewPlayer } from './PreviewPlayer';
@@ -41,6 +42,8 @@ export const EditPlanTab: React.FC<EditPlanTabProps> = ({
   onOpenProposalModal,
   isProcessing,
 }) => {
+  const remotionAvailable = useInternalRemotionAvailable();
+  const [useRemotion, setUseRemotion] = useState(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [activeSceneIndex, setActiveSceneIndex] = useState<number>(0);
@@ -374,7 +377,12 @@ export const EditPlanTab: React.FC<EditPlanTabProps> = ({
         {/* Left Column: Video Preview Player & Timeline Track beneath it (~62% width) */}
         <div className="lg:col-span-7 flex flex-col space-y-4 w-full">
           {/* Video Preview Player */}
-          <PreviewPlayer
+          {remotionAvailable && <button className="alco-btn alco-btn-secondary" type="button"
+            onClick={() => { setIsPlaying(false); setUseRemotion((active) => !active); }}>
+            {useRemotion ? 'Kembali ke preview lama' : 'Preview Remotion internal'}
+          </button>}
+          {remotionAvailable && useRemotion ? <InternalRemotionPreview
+            project={project} videoUrl={videoUrl} currentTime={currentTime} onTime={handleTimeUpdate} /> : <PreviewPlayer
             videoUrl={videoUrl}
             scenes={project.scenes}
             currentTime={currentTime}
@@ -388,7 +396,7 @@ export const EditPlanTab: React.FC<EditPlanTabProps> = ({
             viewMode={viewMode}
             setViewMode={setViewMode}
             contentType={project.video_type}
-          />
+          />}
 
           {/* Timeline Bar (Directly beneath preview) */}
           <TimelineView

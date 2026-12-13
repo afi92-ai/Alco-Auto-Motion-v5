@@ -1,5 +1,5 @@
 import React from 'react';
-import { AbsoluteFill, OffthreadVideo, useCurrentFrame, useVideoConfig } from 'remotion';
+import { AbsoluteFill, Audio, OffthreadVideo, Sequence, useCurrentFrame, useVideoConfig } from 'remotion';
 import type { NormalizedRect } from '../../src/types';
 import type { PrototypeProps } from './contract';
 
@@ -9,18 +9,29 @@ function box(anchor: NormalizedRect): React.CSSProperties {
     textAlign: 'center', overflow: 'hidden', boxSizing: 'border-box' };
 }
 
-export function AlcoPrototype({ sourceUrl, label, captions, headlines, treatments }: PrototypeProps) {
+export function AlcoPrototype({ sourceUrl, label, captions, headlines, treatments, spans, shots, cues, sfxBase }: PrototypeProps) {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
-  const time = frame / fps;
+  const shot = shots?.find(({ from, to }) => frame >= from && frame < to);
+  const time = (shot ? shot.sourceFrom + frame - shot.from : frame) / fps;
+  const videoStyle: React.CSSProperties = { width: '100%', height: '100%', objectFit: 'cover',
+    transform: shot ? 'scale(' + shot.scale + ')' : undefined };
   const active = ({ start, end }: { start: number; end: number }) => time >= start && time < end;
   const caption = captions.find(active);
   const headline = headlines.find(active);
   const treatment = treatments.find(active);
   const reveal = treatment ? Math.min(1, (time - treatment.start) * 5 + 0.15) : 0;
 
+  const activeWord = caption?.words.find(active)?.index;
+
   return <AbsoluteFill style={{ background: '#141824', color: 'white', fontFamily: 'Arial, sans-serif' }}>
-    <OffthreadVideo src={sourceUrl} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+    {spans ? spans.map((span) => <Sequence key={span.from} from={span.from} durationInFrames={span.to - span.from}>
+      <OffthreadVideo src={sourceUrl} trimBefore={span.sourceFrom}
+        trimAfter={span.sourceFrom + span.to - span.from} style={videoStyle} />
+    </Sequence>) : <OffthreadVideo src={sourceUrl} style={videoStyle} />}
+    {sfxBase && cues?.map((cue, index) => <Sequence key={index} from={cue.frame} durationInFrames={cue.frames} layout="none">
+      <Audio src={sfxBase + cue.name + '.wav'} volume={cue.volume} />
+    </Sequence>)}
     {label.startsWith('TEST FIXTURE') && <div style={{ position: 'absolute', bottom: 16, left: 16,
       background: '#111827', padding: '6px 10px', fontSize: 19 }}>TEST FIXTURE · R1.1</div>}
     {headline && <div data-layer="headline" data-placement={headline.placement} style={{ ...box(headline.anchor),
@@ -55,7 +66,9 @@ export function AlcoPrototype({ sourceUrl, label, captions, headlines, treatment
     </div>}
     {caption && <div data-layer="caption" data-placement={caption.placement} style={{ ...box(caption.anchor),
       fontWeight: 800, fontSize: 39, textShadow: '0 2px 6px #000, 0 3px 12px #000' }}>
-      <div>{caption.lines.map((line, index) => <div key={index}>{line}</div>)}</div>
+      <div>{caption.lines.map((line, index) => <div key={index}>{line.map(({ word, globalIndex }, i) =>
+        <React.Fragment key={i}>{i > 0 && ' '}<span style={{ color: globalIndex === activeWord ? '#63ddd5' : undefined }}>{word}</span></React.Fragment>
+      )}</div>)}</div>
     </div>}
   </AbsoluteFill>;
 }

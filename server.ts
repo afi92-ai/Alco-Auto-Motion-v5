@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import express from 'express';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -2003,6 +2004,11 @@ export function resolveProductionResourcePaths(): {
 // Setup Vite middleware in development or static serving in production (ALCO APP STANDARD v2.9 Section 5)
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
+    if (process.env.ALCO_INTERNAL_REMOTION === '1') {
+      const entry = pathToFileURL(path.resolve('prototype/remotion/internal-server.ts')).href;
+      const { registerInternalRemotion } = await import(entry);
+      await registerInternalRemotion(app);
+    }
     // Dynamic import Vite ONLY when running in development mode
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

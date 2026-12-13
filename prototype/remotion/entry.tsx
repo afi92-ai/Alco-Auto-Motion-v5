@@ -5,4 +5,5 @@ import { video } from './contract';
 import type { PrototypeProps } from './contract';
 
 const defaults: PrototypeProps = { sourceUrl: '', label: '', captions: [], headlines: [], treatments: [] };
-registerRoot(() => <Composition {...video} component={AlcoPrototype} defaultProps={defaults} />);
+registerRoot(() => <Composition {...video} component={AlcoPrototype} defaultProps={defaults}
+  calculateMetadata={({ props }) => ({ durationInFrames: props.durationInFrames ?? video.durationInFrames })} />);
