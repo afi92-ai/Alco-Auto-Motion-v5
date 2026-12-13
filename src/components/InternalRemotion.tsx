@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { AlcoEditingProject, SceneEditPlan } from '../types';
 
+import { prepareRemotionAssets } from '../utils/remotionAssets';
+import type { AssetMap, LayerDiagnostic } from '../../prototype/remotion/visualTypes';
+
 const route = '/api/internal-remotion';
 function scenesForRemotion(scenes: SceneEditPlan[]) {
-  return scenes.map(({ id, start, end, role, caption, finalRenderContract, word_timings, word_timings_source, word_timing_origin, speech_timing_source }) =>
-    ({ id, start, end, role, caption, finalRenderContract, word_timings, word_timings_source, word_timing_origin, speech_timing_source }));
+  return scenes.map(({ id, start, end, role, caption, finalRenderContract, word_timings, word_timings_source, word_timing_origin, speech_timing_source, adRole, composition_profile, editing_rhythm_plan, talking_head_framing, camera_dynamics, visual_correction, transition, editing_intensity }) =>
+    ({ id, start, end, role, caption, finalRenderContract, word_timings, word_timings_source, word_timing_origin, speech_timing_source, adRole, composition_profile, editing_rhythm_plan, talking_head_framing, camera_dynamics, visual_correction, transition, editing_intensity }));
 }
 
 export function useInternalRemotionAvailable() {
@@ -30,10 +33,27 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
   const latest = useRef({ project, videoUrl, currentTime, onTime });
   const emitted = useRef<number | undefined>(undefined);
   latest.current = { project, videoUrl, currentTime, onTime };
+  const previewAssets = useRef<{ project: AlcoEditingProject; map: AssetMap; urls: string[] } | undefined>(undefined);
+  const pending = useRef(0);
   function sendProject() {
     const current = latest.current;
-    frame.current?.contentWindow?.postMessage({ type: 'alco-remotion-project', sourceUrl: current.videoUrl,
-      time: current.currentTime, scenes: scenesForRemotion(current.project.scenes) }, location.origin);
+    const call = ++pending.current;
+    void prepareRemotionAssets(current.project).then((prepared) => {
+      if (pending.current !== call || !frame.current || latest.current.project !== current.project) return;
+      if (previewAssets.current?.project !== current.project) {
+        previewAssets.current?.urls.forEach((url) => URL.revokeObjectURL(url));
+        const urls: string[] = [];
+        const map: AssetMap = Object.fromEntries(prepared.map(({ ref, data, kind, duration, identity, width, height }) => {
+          const url = URL.createObjectURL(data);
+          urls.push(url);
+          return [ref, { url, kind, duration, identity, width, height }];
+        }));
+        previewAssets.current = { project: current.project, map, urls };
+      }
+      frame.current.contentWindow?.postMessage({ type: 'alco-remotion-project', sourceUrl: current.videoUrl,
+        time: latest.current.currentTime, assets: previewAssets.current.map,
+        scenes: scenesForRemotion(current.project.scenes) }, location.origin);
+    });
   }
   useEffect(() => {
     const receive = (event: MessageEvent) => {
@@ -45,7 +65,12 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
       }
     };
     window.addEventListener('message', receive);
-    return () => window.removeEventListener('message', receive);
+    return () => {
+      window.removeEventListener('message', receive);
+      pending.current++;
+      previewAssets.current?.urls.forEach((url) => URL.revokeObjectURL(url));
+      previewAssets.current = undefined;
+    };
   }, []);
   useEffect(sendProject, [project, videoUrl]);
   useEffect(() => {
@@ -61,7 +86,8 @@ type RenderJob = {
   id: string; state: 'running' | 'ready' | 'failed' | 'cancelled'; phase: string;
   execution: string; validation: string; error?: string; bundleReused?: boolean;
   renderedFrames: number; encodedFrames: number; totalFrames: number;
-  timingsMs: Record<string, number>; warnings: string[];
+  timingsMs: Record<string, number>; warnings: string[]; diagnostics: LayerDiagnostic[];
+  visualCompleteness: 'INCOMPLETE' | 'SCHEDULED_NOT_VERIFIED';
   evidence?: { ffprobeSucceeded: boolean; outputFileExists: boolean; outputFileReadable: boolean;
     outputFileSizeBytes: number; frameCount: number };
 };
@@ -121,6 +147,14 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
       const upload = new FormData();
       upload.set('video', media, 'source.mp4');
       upload.set('scenes', JSON.stringify(scenesForRemotion(project.scenes)));
+      const prepared = await prepareRemotionAssets(project);
+      if (signal.aborted) return;
+      const assets = prepared.map(({ ref, data, kind, identity, duration, width, height }, index) => {
+        const field = 'asset_' + index;
+        upload.set(field, data, field);
+        return { field, ref, kind, identity, duration, width, height };
+      });
+      upload.set('assets', JSON.stringify(assets));
       const accepted = await jsonResponse<{ id: string }>(await fetch(route + '/jobs',
         { method: 'POST', headers: writeHeaders, body: upload, signal }));
       run.id = accepted.id;
@@ -163,6 +197,11 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
       <p>Eksekusi {job.execution} · Validasi teknis {job.validation} · Fase {job.phase}</p>
       <p>Frame visual {job.renderedFrames}/{job.totalFrames} · Frame encoding {job.encodedFrames}/{job.totalFrames}</p>
       <p>Bundle {job.bundleReused ? 'dipakai ulang' : 'baru'} · {Object.entries(job.timingsMs).map(([phase, ms]) => phase + ' ' + ms + ' ms').join(' · ')}</p>
+      <p>Eksekusi visual: {job.visualCompleteness === 'INCOMPLETE' ? 'INCOMPLETE' : 'Terjadwal, piksel belum diverifikasi'}.</p>
+      <details><summary>Diagnostics per scene dan layer</summary><ul>{job.diagnostics.map((item, i) =>
+        <li key={i}>Scene {item.sceneId} · {item.layer} · {item.states.join(' / ')} · runtime {item.runtime}
+          {item.reason && ' · ' + item.reason}{item.assetIdentity && ' · ' + item.assetIdentity}
+          {item.outputFrames?.length ? ' · frames [start,end) ' + item.outputFrames.map(r => r.from + '–' + r.to).join(', ') : ''}</li>)}</ul></details>
       {job.error && <p>{job.error}</p>}
       {download && <details><summary>Bukti validasi teknis</summary><pre>{JSON.stringify(evidence, null, 2)}</pre></details>}
       {!!job.warnings.length && <ul>{job.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>}

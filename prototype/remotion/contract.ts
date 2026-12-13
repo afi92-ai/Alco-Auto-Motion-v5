@@ -1,35 +1,30 @@
 import { buildCaptionChunks, resolveSceneCaptionTiming, validateSceneCaptionTiming } from '../../src/engine/captionEngine';
 import { SFX_CONFIGS } from '../../src/utils/sharedMediaMapping';
 import type { FinalSceneRenderContract, NormalizedRect, SceneEditPlan, SoundEffectType } from '../../src/types';
-import type { IconNetworkParams, ProcessStepsParams } from '../../src/visualTreatments/types';
+import { mapVisuals, validAnchor } from './visualAdapter';
+import type { VisualScene } from './visualAdapter';
+import { cameraPresets } from './camera';
+import { getRhythmAdjustedTransition } from '../../src/engine/editingRhythmRuntime';
+import type { AssetMap, ExternalLayer, InternalLayer, LayerDiagnostic, Treatment } from './visualTypes';
 
 export const video = { id: 'AlcoR11', width: 720, height: 1280, fps: 24, durationInFrames: 576 };
 export const duration = video.durationInFrames / video.fps;
-export type SnapshotScene = Pick<SceneEditPlan, 'id' | 'start' | 'end' | 'role' | 'finalRenderContract'> & Partial<Pick<SceneEditPlan, 'word_timings' | 'word_timings_source' | 'word_timing_origin' | 'speech_timing_source' | 'caption'>>;
+export type SnapshotScene = VisualScene & Partial<Pick<SceneEditPlan, 'word_timings' | 'word_timings_source' | 'word_timing_origin' | 'speech_timing_source' | 'caption'>>;
 type Layer = { start: number; end: number; anchor: NormalizedRect; placement: string };
 type Caption = Layer & { lines: { word: string; globalIndex: number }[][]; words: { index: number; start: number; end: number }[] };
-type Headline = Layer & { text: string };
-type Treatment = Layer & { params: IconNetworkParams | ProcessStepsParams };
+type Headline = Layer & { text: string; style?: SceneEditPlan['hook_style']; layout?: SceneEditPlan['hook_layout']; maxAnimationScale?: number };
 type MediaSpan = { from: number; to: number; sourceFrom: number };
-type Shot = MediaSpan & { scale: number };
+type Shot = MediaSpan & { scene: VisualScene };
 type Cue = { name: SoundEffectType; frame: number; frames: number; volume: number };
-export type PrototypeProps = { [key: string]: unknown; sourceUrl: string; label: string; captions: Caption[]; headlines: Headline[]; treatments: Treatment[]; durationInFrames?: number; spans?: MediaSpan[]; shots?: Shot[]; cues?: Cue[]; sfxBase?: string; warnings?: string[] };
+export type PrototypeProps = { [key: string]: unknown; sourceUrl: string; label: string; captions: Caption[]; headlines: Headline[]; treatments: Treatment[]; internal?: InternalLayer[]; external?: ExternalLayer[]; diagnostics?: LayerDiagnostic[]; durationInFrames?: number; spans?: MediaSpan[]; shots?: Shot[]; cues?: Cue[]; sfxBase?: string; warnings?: string[] };
 
-function requireAnchor(anchor: NormalizedRect | undefined, label: string): NormalizedRect {
-  if (!anchor || ![anchor.x, anchor.y, anchor.width, anchor.height].every(Number.isFinite) ||
-      anchor.x < 0 || anchor.y < 0 || anchor.width <= 0 || anchor.height <= 0 ||
-      anchor.x + anchor.width > 100.000001 || anchor.y + anchor.height > 100.000001) {
-    throw new Error(label + ' has no valid approved anchor.');
-  }
-  return anchor;
-}
-
-export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label: string, activeProject = false): PrototypeProps {
+export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label: string, activeProject = false, assets: AssetMap = {}): PrototypeProps {
   const props: PrototypeProps = { sourceUrl, label, captions: [], headlines: [], treatments: [] };
   const spans: MediaSpan[] = [];
   const shots: Shot[] = [];
   const cues: Cue[] = [];
   const warnings: string[] = [];
+  const coreDiagnostics: LayerDiagnostic[] = [];
   const sourceFrame = (time: number) => Math.ceil(time * video.fps - 1e-7);
   let previousEnd = 0;
   let outputFrame = 0;
@@ -54,10 +49,24 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
       if (sourceTo <= sourceFrom) throw new Error('Scene ' + scene.id + ' has no output frame at 24 FPS.');
       const from = outputFrame;
       outputFrame += sourceTo - sourceFrom;
-      const scale = contract.motion?.scale;
       if (contract.spatialValidation?.passed === false) warnings.push('Scene ' + scene.id + ': existing spatial QA warning.');
-      if (contract.motion?.preset !== 'normal') warnings.push('Scene ' + scene.id + ': only approved static scale is implemented for this camera motion.');
-      shots.push({ from, to: outputFrame, sourceFrom, scale: Number.isFinite(scale) && scale > 0 ? scale : 1 });
+      const motion = contract.motion;
+      const supported = !!motion && cameraPresets.has(motion.preset) && Number.isFinite(motion.scale) && motion.scale > 0;
+      coreDiagnostics.push({ sceneId: scene.id, layer: 'Camera:' + (motion?.preset ?? 'unknown'),
+        runtime: 'NOT_VERIFIED', states: supported ? ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED'] : ['APPROVED', 'UNSUPPORTED'],
+        reason: supported ? undefined : 'Approved camera settings are invalid.', sourceFrames: { from: sourceFrom, to: sourceTo } });
+      const { transition } = getRhythmAdjustedTransition(scene);
+      if (transition === 'whip_pan' || transition === 'zoom_cut') {
+        coreDiagnostics.push({ sceneId: scene.id, layer: 'Transition:' + transition, runtime: 'NOT_VERIFIED',
+          states: ['APPROVED', 'UNSUPPORTED'], reason: 'Transition has no shared frame execution in this path.' });
+      }
+      shots.push({ from, to: outputFrame, sourceFrom, scene: {
+        id: scene.id, role: scene.role, adRole: scene.adRole, start, end,
+        finalRenderContract: { ...contract, captions: undefined, evidence: undefined, visualTreatment: undefined },
+        camera_dynamics: scene.camera_dynamics, talking_head_framing: scene.talking_head_framing,
+        transition: scene.transition, visual_correction: scene.visual_correction,
+        editing_rhythm_plan: scene.editing_rhythm_plan, composition_profile: scene.composition_profile, editing_intensity: scene.editing_intensity,
+      } });
       const last = spans[spans.length - 1];
       if (last && last.sourceFrom + last.to - last.from === sourceFrom) last.to = outputFrame;
       else spans.push({ from, to: outputFrame, sourceFrom });
@@ -80,11 +89,9 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
         }
       }
 
-      const report = (layer: string) => warnings.push('Scene ' + scene.id + ': ' + layer + ' uses the legacy renderer.');
-      if (contract.internalVisualLayer?.render && !contract.internalVisualLayer.suppressionReason &&
-          contract.internalVisualLayer.spatialPlacement !== 'suppressed') report(contract.internalVisualLayer.brollFormat ?? 'internal layer');
-      if (contract.evidence?.broll || contract.evidence?.visualEvidence) report('external B-roll / evidence');
     }
+    const trace = (layer: string, state: LayerDiagnostic['states'], reason?: string) =>
+      coreDiagnostics.push({ sceneId: scene.id, layer, states: state, reason, runtime: 'NOT_VERIFIED' });
     const caption = contract.captions;
     const captionText = activeProject ? scene.caption ?? caption?.caption : caption?.caption;
     if (scene.role !== 'continuation' && caption && caption.render !== false && captionText?.trim()) {
@@ -106,8 +113,14 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
         throw new Error('Invalid caption timing in scene ' + scene.id + ': ' +
           (resolved.conflict?.reason ?? (checked.recommendations.join(' ') || 'stale speech timing')));
       }
-      const anchor = requireAnchor(caption.reservedRegion, 'Caption in scene ' + scene.id);
-      props.captions.push(...chunks.map((chunk) => ({
+      const anchor = caption.reservedRegion;
+      if (!validAnchor(anchor)) trace('Caption', ['APPROVED', 'SUPPORTED'], 'Missing approved caption anchor.');
+      else if (!chunks.length || !chunks.some(chunk => sourceFrame(resolved.speechStart + chunk.endOffset) >
+          sourceFrame(resolved.speechStart + chunk.startOffset))) {
+        trace('Caption', ['APPROVED', 'SUPPORTED'], 'Caption has no output frame.');
+      } else {
+        trace('Caption', ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED']);
+        props.captions.push(...chunks.map((chunk) => ({
         start: resolved.speechStart + chunk.startOffset,
         end: resolved.speechStart + chunk.endOffset,
         lines: chunk.wrappedLines.map((line) => line.words.map(({ word, globalIndex }) => ({ word, globalIndex }))), anchor,
@@ -116,41 +129,41 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
             start: resolved.speechStart + word.startOffset, end: resolved.speechStart + word.endOffset })),
         placement: caption.adaptivePosition ?? 'LOWER',
       })));
-    }
+      }
+    } else if (caption && (caption.render === false || scene.role === 'continuation')) trace('Caption', ['SUPPRESSED']);
 
     const headline = contract.headline;
     if (headline?.render && !headline.suppressionReason && headline.spatialPlacement !== 'suppressed' &&
         headline.duplicationGuard !== 'SUPPRESSED' && headline.duplicationGuard !== 'DOWNGRADED_TO_CAPTION_ONLY' &&
         headline.mode !== 'CAPTION_ONLY' && headline.mode !== 'NONE' && headline.text?.trim()) {
-      // The current contract has no separate headline end. Use the existing MP4 display window.
-      props.headlines.push({ start, end: Math.min(end, start + 2.8), text: headline.text,
-        anchor: requireAnchor(headline.spatialAnchor, 'Headline in scene ' + scene.id),
-        placement: headline.spatialPlacement ?? 'upper' });
-    }
-
-    const treatment = contract.visualTreatment;
-    const plan = treatment?.plan;
-    if (activeProject && treatment?.render && !treatment.suppressionReason &&
-        treatment.spatialPlacement !== 'suppressed' && plan &&
-        plan.template !== 'ICON_NETWORK' && plan.template !== 'PROCESS_STEPS' && plan.template !== 'TALKING_HEAD_FOCUS') {
-      warnings.push('Scene ' + scene.id + ': ' + plan.template + ' uses the legacy renderer.');
-    }
-    if (treatment?.render && !treatment.suppressionReason && treatment.spatialPlacement !== 'suppressed' &&
-        plan && (plan.template === 'ICON_NETWORK' || plan.template === 'PROCESS_STEPS')) {
-      const params = plan.params;
-      if ((params.type !== 'ICON_NETWORK' && params.type !== 'PROCESS_STEPS') || params.type !== plan.template) {
-        throw new Error('Treatment payload does not match the approved template in scene ' + scene.id + '.');
+      const headlineEnd = Math.min(end, start + 2.8);
+      if (!validAnchor(headline.spatialAnchor) || sourceFrame(headlineEnd) <= sourceFrame(start)) {
+        trace('Headline', ['APPROVED', 'SUPPORTED'], 'Missing approved headline anchor or frame.');
+      } else {
+        props.headlines.push({ start, end: headlineEnd, text: headline.text, anchor: headline.spatialAnchor,
+          placement: headline.spatialPlacement ?? 'upper', style: headline.style, layout: headline.layout,
+          maxAnimationScale: headline.maxAnimationScale });
+        trace('Headline', ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED']);
       }
-      const layerStart = start + treatment.startAfterSec;
-      const layerEnd = Math.min(end, layerStart + plan.duration);
-      if (!Number.isFinite(layerStart) || !Number.isFinite(layerEnd) || layerStart < start || layerEnd <= layerStart) {
-        throw new Error('Invalid treatment timing in scene ' + scene.id + '.');
-      }
-      props.treatments.push({ start: layerStart, end: layerEnd, params,
-        anchor: requireAnchor(treatment.spatialAnchor, 'Treatment in scene ' + scene.id),
-        placement: treatment.spatialPlacement ?? treatment.placement ?? plan.placement });
+    } else if (headline) {
+      if (headline.render && !headline.suppressionReason && headline.spatialPlacement !== 'suppressed' &&
+          headline.duplicationGuard !== 'SUPPRESSED' && headline.duplicationGuard !== 'DOWNGRADED_TO_CAPTION_ONLY' &&
+          headline.mode !== 'CAPTION_ONLY' && headline.mode !== 'NONE') trace('Headline', ['APPROVED', 'SUPPORTED'], 'Approved text is missing.');
+      else trace('Headline', ['SUPPRESSED'], headline.suppressionReason);
     }
   }
+  const visual = mapVisuals(scenes, assets);
+  const diagnostics = [...coreDiagnostics, ...visual.diagnostics].map((layer) => {
+    const frames = layer.sourceFrames;
+    if (!frames) return layer;
+    const timeline = activeProject ? spans : [{ from: 0, to: video.durationInFrames, sourceFrom: 0 }];
+    return { ...layer, outputFrames: timeline.flatMap((span) => {
+      const first = Math.max(frames.from, span.sourceFrom);
+      const last = Math.min(frames.to, span.sourceFrom + span.to - span.from);
+      return first < last ? [{ from: span.from + first - span.sourceFrom, to: span.from + last - span.sourceFrom }] : [];
+    }) };
+  });
+  Object.assign(props, visual, { diagnostics });
   if (activeProject) {
     if (!outputFrame) throw new Error('Project has no renderable scenes.');
     const clippedCues = cues.filter((cue) => cue.frame < outputFrame)

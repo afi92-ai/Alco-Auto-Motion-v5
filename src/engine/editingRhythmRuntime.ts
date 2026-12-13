@@ -525,7 +525,7 @@ export function canCarryEvidenceHoldIntoScene(
  */
 export function getEvidenceHoldWindow(
   scene: Partial<SceneEditPlan>,
-  allScenes?: SceneEditPlan[],
+  allScenes?: readonly (Partial<SceneEditPlan> & Pick<SceneEditPlan, 'start' | 'end'>)[],
   sceneIndex?: number,
   totalDuration?: number
 ): EvidenceHoldWindow {

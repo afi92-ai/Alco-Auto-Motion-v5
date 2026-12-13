@@ -2,7 +2,7 @@ import type { Express, Request } from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,8 @@ import { getSfxSynthesisSource } from '../../src/server/sfxSynthesis';
 import { SFX_CONFIGS } from '../../src/utils/sharedMediaMapping';
 import { adaptSnapshot, video } from './contract';
 import { exec, probe, validateOutput } from './media';
+import { remotionAssetRefs } from '../../src/utils/remotionAssetRefs';
+import type { AssetMap, LayerDiagnostic } from './visualTypes';
 
 const directory = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(directory, '../..');
@@ -25,9 +27,26 @@ type Job = {
   validation: 'pending' | 'passed' | 'failed';
   renderedFrames: number; encodedFrames: number; totalFrames: number;
   timingsMs: Partial<Record<Phase, number>>; bundleReused?: boolean;
-  warnings: string[]; evidence?: Awaited<ReturnType<typeof validateOutput>>; error?: string;
+  warnings: string[]; diagnostics: LayerDiagnostic[]; visualCompleteness: 'INCOMPLETE' | 'SCHEDULED_NOT_VERIFIED'; evidence?: Awaited<ReturnType<typeof validateOutput>>; error?: string;
 };
-type Attempt = { job: Job; input: string; output: string; signal: ReturnType<typeof makeCancelSignal>; cancelled: boolean };
+type Attempt = { job: Job; input: string; output: string; assets: Map<string, Express.Multer.File>; signal: ReturnType<typeof makeCancelSignal>; cancelled: boolean };
+
+type AssetUpload = { field: string; ref: string; kind: 'image' | 'video'; identity: string; duration?: number; width: number; height: number };
+
+async function recognizedAsset(file: Express.Multer.File, kind: AssetUpload['kind']) {
+  const handle = await open(file.path);
+  const header = Buffer.alloc(16);
+  try { await handle.read(header, 0, header.length, 0); }
+  finally { await handle.close(); }
+  const isMp4 = header.toString('ascii', 4, 8) === 'ftyp';
+  const isWebm = header.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+  if (kind === 'video') return (isMp4 && /^(video\/mp4|video\/quicktime)$/.test(file.mimetype)) ||
+    (isWebm && file.mimetype === 'video/webm');
+  return (file.mimetype === 'image/png' && header.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) ||
+    (file.mimetype === 'image/jpeg' && header[0] === 255 && header[1] === 216 && header[2] === 255) ||
+    (file.mimetype === 'image/gif' && /^GIF8[79]a$/.test(header.toString('ascii', 0, 6))) ||
+    (file.mimetype === 'image/webp' && header.toString('ascii', 0, 4) === 'RIFF' && header.toString('ascii', 8, 12) === 'WEBP');
+}
 
 async function hashSources(root: string, hash: ReturnType<typeof createHash>) {
   for (const entry of (await readdir(root, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -63,7 +82,9 @@ export async function registerInternalRemotion(app: Express) {
     if (!localRequest(req)) { res.sendStatus(403); return; }
     previewVite.middlewares(req, res, next);
   });
-  const upload = multer({ dest: workspace, limits: { files: 1, fields: 1, fileSize: 512 * 1024 * 1024, fieldSize: 8 * 1024 * 1024 } }).single('video');
+  const upload = multer({ dest: workspace, limits: { files: 65, fields: 2, fileSize: 512 * 1024 * 1024, fieldSize: 8 * 1024 * 1024 },
+    fileFilter: (_req, file, callback) => callback(null, file.fieldname === 'video' || /^asset_\d+$/.test(file.fieldname)),
+  }).any();
   const attempts = new Map<string, Attempt>();
   const samples = new Map<string, Promise<string>>();
   let reservation: symbol | undefined;
@@ -105,6 +126,12 @@ export async function registerInternalRemotion(app: Express) {
     if (!attempt || attempt.job.state !== 'running') { res.sendStatus(404); return; }
     res.set('Access-Control-Allow-Origin', '*').type('video/mp4').sendFile(attempt.input);
   });
+  app.get(route + '/job/:id/asset/:slot', (req, res) => {
+    const attempt = attempts.get(req.params.id);
+    const file = attempt?.assets.get(req.params.slot);
+    if (!file || attempt?.job.state !== 'running') { res.sendStatus(404); return; }
+    res.set('Access-Control-Allow-Origin', '*').set('X-Content-Type-Options', 'nosniff').type(file.mimetype).sendFile(file.path);
+  });
   app.get(route + '/job/:id/download', (req, res) => {
     const attempt = attempts.get(req.params.id);
     if (!attempt || attempt.job.state !== 'ready' || attempt.job.validation !== 'passed' || !attempt.job.evidence) {
@@ -130,8 +157,12 @@ export async function registerInternalRemotion(app: Express) {
     const releaseUpload = () => { if (!uploaded) release(); };
     res.once('close', releaseUpload);
     upload(req, res, async (uploadError) => {
-      if (uploadError || !req.file || res.destroyed || reservation !== owner) {
-        if (req.file) await rm(req.file.path, { force: true }).catch(() => {});
+      const files = Array.isArray(req.files) ? req.files : [];
+      const source = files.find((file) => file.fieldname === 'video');
+      const cleanupFiles = () => Promise.all(files.map((file) => rm(file.path, { force: true }).catch(() => {})));
+      if (uploadError || !source || files.filter((file) => file.fieldname === 'video').length !== 1 ||
+          new Set(files.map((file) => file.fieldname)).size !== files.length || res.destroyed || reservation !== owner) {
+        await cleanupFiles();
         release();
         if (!res.destroyed) res.status(400).json({ error: uploadError?.message || 'Source MP4 is required.' });
         return;
@@ -139,13 +170,42 @@ export async function registerInternalRemotion(app: Express) {
       uploaded = true;
       let props: ReturnType<typeof adaptSnapshot>;
       const id = randomUUID();
+      const staged = new Map<string, Express.Multer.File>();
       const base = 'http://127.0.0.1:' + req.socket.localPort + route;
       try {
         const scenes = JSON.parse(req.body.scenes);
         if (!Array.isArray(scenes)) throw new Error('Missing scene contracts.');
-        props = adaptSnapshot(scenes, base + '/job/' + id + '/source.mp4', 'ALCO internal', true);
+        const manifest: AssetUpload[] = JSON.parse(req.body.assets ?? '[]');
+        if (!Array.isArray(manifest)) throw new Error('Invalid asset manifest.');
+        const refs = new Set(remotionAssetRefs(scenes));
+        const mapped: AssetMap = Object.create(null);
+        for (const item of manifest) {
+          if (!item || !refs.has(item.ref) || (item.kind !== 'video' && item.kind !== 'image') ||
+              typeof item.identity !== 'string' || !/^asset_\d+$/.test(item.field) ||
+              Object.hasOwn(mapped, item.ref) || staged.has(item.field)) continue;
+          const file = files.find((entry) => entry.fieldname === item.field);
+          if (!file) continue;
+          try {
+            if (!await recognizedAsset(file, item.kind)) continue;
+            const metadata = await probe(file.path);
+            const stream = metadata.streams?.find((stream) => stream.codec_type === 'video');
+            if (!stream?.codec_name || !stream.width || !stream.height ||
+                !((stream.width === item.width && stream.height === item.height) ||
+                  (stream.width === item.height && stream.height === item.width))) continue;
+            const measured = Number(metadata.format?.duration ?? stream.duration);
+            const duration = item.kind === 'video' ? item.duration : undefined;
+            if (item.kind === 'video' && (typeof duration !== 'number' || !Number.isFinite(duration) ||
+                duration <= 0 || !Number.isFinite(measured) || Math.abs(measured - duration) > 0.25)) continue;
+            staged.set(item.field, file);
+            mapped[item.ref] = { url: base + '/job/' + id + '/asset/' + item.field,
+              identity: item.identity, kind: item.kind, duration, width: item.width, height: item.height };
+          } catch {
+            // Failed assets remain unavailable. The shared adapter reports affected layers.
+          }
+        }
+        props = adaptSnapshot(scenes, base + '/job/' + id + '/source.mp4', 'ALCO internal', true, mapped);
         props.sfxBase = base + '/sfx/';
-        const input = await probe(req.file.path);
+        const input = await probe(source.path);
         const sourceDuration = Number(input.format?.duration);
         const lastFrame = Math.max(...(props.spans ?? []).map((span) => span.sourceFrom + span.to - span.from));
         if (!Number.isFinite(sourceDuration) || lastFrame - 1 >= sourceDuration * video.fps ||
@@ -155,15 +215,18 @@ export async function registerInternalRemotion(app: Express) {
         }
         if (res.destroyed) throw new Error('Upload attempt disconnected.');
       } catch (error) {
-        await rm(req.file.path, { force: true }).catch(() => {});
+        await cleanupFiles();
         release();
         if (!res.destroyed) res.status(422).json({ error: error instanceof Error ? error.message : String(error) });
         return;
       }
       const totalFrames = props.durationInFrames!;
+      const diagnostics = props.diagnostics ?? [];
+      const incomplete = diagnostics.some((layer) => layer.states.includes('APPROVED') && !layer.states.includes('SCHEDULED'));
       const job: Job = { id, state: 'running', phase: 'bundle', execution: 'running', validation: 'pending',
-        renderedFrames: 0, encodedFrames: 0, totalFrames, timingsMs: {}, warnings: props.warnings ?? [] };
-      const attempt: Attempt = { job, input: req.file.path, output: join(workspace, id + '.mp4'),
+        renderedFrames: 0, encodedFrames: 0, totalFrames, timingsMs: {}, warnings: props.warnings ?? [], diagnostics,
+        visualCompleteness: incomplete ? 'INCOMPLETE' : 'SCHEDULED_NOT_VERIFIED' };
+      const attempt: Attempt = { job, input: source.path, assets: staged, output: join(workspace, id + '.mp4'),
         signal: makeCancelSignal(), cancelled: false };
       attempts.set(id, attempt);
       res.status(202).json({ id });
@@ -239,7 +302,7 @@ export async function registerInternalRemotion(app: Express) {
         } finally {
           job.timingsMs[job.phase] = Math.round(performance.now() - phaseStart);
           await browser?.close({ silent: true }).catch(() => {});
-          await rm(attempt.input, { force: true }).catch(() => {});
+          await cleanupFiles();
           release();
           setTimeout(() => {
             attempts.delete(id);
