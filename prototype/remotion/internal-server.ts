@@ -74,7 +74,7 @@ export async function registerInternalRemotion(app: Express) {
     root: directory, base: previewBase, configFile: false, publicDir: false, appType: 'mpa',
     cacheDir: join(workspace, 'vite-cache'), optimizeDeps: { entries: ['internal.html'] },
     esbuild: { jsx: 'automatic' }, resolve: { dedupe: ['react', 'react-dom'] },
-    server: { middlewareMode: true, hmr: false,
+    server: { middlewareMode: true, hmr: false, ws: false,
       fs: { allow: [directory, join(repo, 'src'), join(repo, 'node_modules')] } },
   });
   app.use((req, res, next) => {

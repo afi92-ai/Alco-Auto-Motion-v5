@@ -1889,26 +1889,6 @@ app.get('/api/rendered-video/:id', (req, res) => {
   }
 });
 
-// API 404 handler - strictly ensures /api/* never falls through to Vite SPA HTML
-app.all('/api/*', (req, res) => {
-  res.status(404).json({
-    success: false,
-    error: `API endpoint tidak ditemukan: ${req.method} ${req.originalUrl}`,
-  });
-});
-
-// Global API error handler - strictly returns JSON for any /api/* error
-app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-  if (req.path?.startsWith('/api/') || req.originalUrl?.startsWith('/api/')) {
-    console.error(`[API Server Error] ${req.method} ${req.originalUrl}:`, err);
-    return res.status(err.status || err.statusCode || 500).json({
-      success: false,
-      error: err.message || 'Terjadi kesalahan internal server saat memproses permintaan API.',
-    });
-  }
-  next(err);
-});
-
 /**
  * ALCO APP STANDARD v2.9 — Production Resource Path Resolution
  * Resolves the production UI dist directory and index.html across all execution contexts:
@@ -2013,6 +1993,29 @@ async function startServer() {
         console.warn('[Remotion] Internal renderer unavailable. Legacy renderer remains available.', error);
       }
     }
+  }
+
+  // API 404 handler - strictly ensures /api/* never falls through to Vite SPA HTML
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      success: false,
+      error: `API endpoint tidak ditemukan: ${req.method} ${req.originalUrl}`,
+    });
+  });
+
+  // Global API error handler - strictly returns JSON for any /api/* error
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path?.startsWith('/api/') || req.originalUrl?.startsWith('/api/')) {
+      console.error(`[API Server Error] ${req.method} ${req.originalUrl}:`, err);
+      return res.status(err.status || err.statusCode || 500).json({
+        success: false,
+        error: err.message || 'Terjadi kesalahan internal server saat memproses permintaan API.',
+      });
+    }
+    next(err);
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
     // Dynamic import Vite ONLY when running in development mode
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
