@@ -2004,10 +2004,14 @@ export function resolveProductionResourcePaths(): {
 // Setup Vite middleware in development or static serving in production (ALCO APP STANDARD v2.9 Section 5)
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
-    if (process.env.ALCO_INTERNAL_REMOTION === '1') {
-      const entry = pathToFileURL(path.resolve('prototype/remotion/internal-server.ts')).href;
-      const { registerInternalRemotion } = await import(entry);
-      await registerInternalRemotion(app);
+    if (process.env.ALCO_INTERNAL_REMOTION !== '0') {
+      try {
+        const entry = pathToFileURL(path.resolve('prototype/remotion/internal-server.ts')).href;
+        const { registerInternalRemotion } = await import(entry);
+        await registerInternalRemotion(app);
+      } catch (error) {
+        console.warn('[Remotion] Internal renderer unavailable. Legacy renderer remains available.', error);
+      }
     }
     // Dynamic import Vite ONLY when running in development mode
     const { createServer: createViteServer } = await import('vite');

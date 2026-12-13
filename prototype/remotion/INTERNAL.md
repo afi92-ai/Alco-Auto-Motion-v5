@@ -1,13 +1,13 @@
 # R1.2 — pengujian internal
 
-Dari root repo dengan dependency R1.1 terpasang, jalankan dari PowerShell:
+Dari root repo dengan dependency Remotion terpasang, pilih salah satu perintah PowerShell:
 
 ```powershell
-$env:ALCO_INTERNAL_REMOTION = '1'
-$env:NODE_ENV = 'development'
-$env:HOST = '127.0.0.1'
-node --import tsx .\server.ts
+npm.cmd run dev
+npm.cmd run desktop:dev
 ```
+
+Remotion internal aktif secara default pada development melalui loopback. Untuk memakai renderer lama saja selama sesi development, set `$env:ALCO_INTERNAL_REMOTION = '0'` sebelum startup.
 
 Buka alamat loopback yang dicetak server dan gunakan project aktual yang sudah dianalisis bersama video sumber H.264 dengan audio. Jika perlu, set `REMOTION_BROWSER_EXECUTABLE` ke Chromium yang kompatibel. Konfigurasi FFmpeg/FFprobe yang dipakai adalah resource repo Windows atau `FFMPEG_PATH`/`FFPROBE_PATH`.
 
