@@ -1,8 +1,5 @@
 import type { NormalizedRect, SceneEditPlan } from '../../src/types';
 import { TREATMENT_REGISTRY } from '../../src/visualTreatments/registry';
-import { isEvidenceHoldActive, getEvidenceHoldWindow } from '../../src/engine/editingRhythmRuntime';
-import { shouldRenderEvidenceLayer } from '../../src/engine/sceneCompositionEngine';
-import { getLayerTiming } from '../../src/utils/sharedMediaMapping';
 import type { AssetMap, ExternalLayer, InternalLayer, LayerDiagnostic, Treatment, VisualState, VisualLayer } from './visualTypes';
 
 export type VisualScene = Pick<SceneEditPlan, 'id' | 'start' | 'end' | 'role' | 'finalRenderContract'> &
@@ -12,7 +9,6 @@ const full: NormalizedRect = { x: 0, y: 0, width: 100, height: 100 };
 const pip: NormalizedRect = { x: 62.5, y: 10.15625, width: 33.33333, height: 10.546875 };
 const split: NormalizedRect = { x: 50, y: 0, width: 50, height: 100 };
 const evidenceAnchor: NormalizedRect = { x: 7, y: 9, width: 86, height: 22 };
-const externalDecisions = ['BROLL', 'PRODUCT_DEMO', 'SCREENSHOT', 'GRAPH', 'SPLIT_SCREEN'];
 
 export function validAnchor(a: NormalizedRect | undefined): a is NormalizedRect {
   return !!a && [a.x, a.y, a.width, a.height].every(Number.isFinite) &&
@@ -24,10 +20,7 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
   const internal: InternalLayer[] = [];
   const external: ExternalLayer[] = [];
   const diagnostics: LayerDiagnostic[] = [];
-  const total = scenes.at(-1)?.end ?? 0;
-  const timeline = scenes.map((scene) => ({ ...scene, visual_evidence: scene.finalRenderContract?.evidence?.visualEvidence,
-    broll: scene.finalRenderContract?.evidence?.broll, visualDecision: scene.finalRenderContract?.visualDecision }));
-  for (const [index, scene] of scenes.entries()) {
+  for (const scene of scenes) {
     const c = scene.finalRenderContract;
     if (!c) continue;
     const { start, end } = scene;
@@ -52,7 +45,6 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
     const vtLayer = decision('visual_treatment');
     const overlaySuppressed = (item?: { render: boolean; spatialPlacement?: string; suppressionReason?: string }) =>
       !!item && (!item.render || item.spatialPlacement === 'suppressed' || !!item.suppressionReason);
-    let representedRef: string | undefined;
 
     if (plan || vt?.render) {
       const identity = plan?.template ?? 'visual_treatment';
@@ -80,7 +72,6 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
           } else if (!window) {
             diagnostic(identity, ['APPROVED', 'SUPPORTED'], 'Approved treatment anchor/window is incomplete.');
           } else {
-            representedRef = ref;
             treatments.push({ ...window, params, asset, variant: vtLayer?.variant ?? vt.variant ?? plan.variant,
               maxAnimationScale: vtLayer?.maxAnimationScale ?? vt.maxAnimationScale });
             mapped(identity, window, asset?.identity);
@@ -99,9 +90,8 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
       } else if (!inner || (format !== 'typography' && format !== 'motion_graphic' && format !== 'data_card')) {
         diagnostic(identity, ['APPROVED', 'UNSUPPORTED'], 'Unsupported internal format.');
       } else {
-        const fallback = getLayerTiming(start, end, format);
-        const layerStart = innerLayer?.startTimeSec ?? (inner.startAfterSec === undefined ? fallback.start : start + inner.startAfterSec);
-        const layerEnd = Math.min(end, innerLayer?.endTimeSec ?? (inner.durationSec ? layerStart + inner.durationSec : fallback.end));
+        const layerStart = innerLayer?.startTimeSec ?? (inner.startAfterSec === undefined ? NaN : start + inner.startAfterSec);
+        const layerEnd = innerLayer?.endTimeSec ?? layerStart + (inner.durationSec ?? NaN);
         const window = makeWindow(layerStart, layerEnd, innerLayer?.spatialAnchor ?? inner.spatialAnchor,
           innerLayer?.spatialPlacement ?? inner.spatialPlacement ?? '', innerLayer?.priority);
         if (!window || !inner.content?.trim()) diagnostic(identity, ['APPROVED', 'SUPPORTED'], 'Approved internal content, anchor or timing is missing.');
@@ -114,64 +104,40 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
 
     const broll = c.evidence?.broll;
     const evidence = c.evidence?.visualEvidence;
-    const profile = scene.composition_profile;
-    const rhythmScene = timeline[index];
-    const startAfterLock = profile?.hookFocalLockActive && profile.suppressedElements?.includes('SECONDARY_CARDS_IN_HOOK_WINDOW')
-      ? start + (profile.hookFocalLockDurationSec || 1.2) : start;
-    const allowed = externalDecisions.includes(c.visualDecision ?? '') || (!!evidence && isEvidenceHoldActive(rhythmScene, start));
-    const candidates = [broll?.previewUrl, broll?.sourceUrl];
-    const brollRef = candidates.find((ref) => {
-      const candidate = assetAt(ref);
-      return candidate && (!broll?.mediaType || candidate.kind === broll.mediaType);
-    });
-    const evidenceRef = evidence?.userAssetUrl;
-    const isRepresented = (ref?: string) => !!ref && (ref === representedRef ||
-      (!!representedRef && assetAt(ref)?.identity === assetAt(representedRef)?.identity && !!assetAt(ref)));
-    const hold = evidence ? getEvidenceHoldWindow(rhythmScene, timeline, index, total) : undefined;
-    const holdEnd = hold?.holdRequired && hold.canExtendWithinTimeline ? Math.min(total, hold.holdUntilSec) : end;
-
-    let scheduledBrollIdentity: string | undefined;
-    if (broll) {
-      const isGenericSuppressed = profile?.suppressedElements?.includes('GENERIC_BROLL') && !evidence;
-      if (!allowed || isGenericSuppressed || isRepresented(brollRef)) {
-        diagnostic('B-roll', ['SUPPRESSED'], isRepresented(brollRef) ? 'Same asset is represented by the approved treatment.' : 'Existing external-layer policy.');
-      } else {
-        const asset = assetAt(brollRef);
-        if (!asset) diagnostic('B-roll', ['APPROVED', 'SUPPORTED', 'MISSING_ASSET'], 'Approved B-roll asset is unavailable or its media type differs.');
-        else {
-          const style = broll.overlay_style ?? (c.visualDecision === 'SPLIT_SCREEN' ? 'split' : 'pip');
-          const layerStart = Math.max(startAfterLock, start + Math.max(0, broll.startOffset ?? 0));
-          const faceCap = style === 'full' && scene.talking_head_framing?.is_talking_head &&
-            scene.talking_head_framing.protection_status !== 'SAFE_FALLBACK' ? layerStart + 1.5 : Infinity;
-          const layerEnd = Math.min(holdEnd, faceCap,
-            broll.duration && broll.duration > 0 ? start + Math.max(0, broll.startOffset ?? 0) + broll.duration : Infinity);
-          const window = makeWindow(layerStart, layerEnd, style === 'full' ? full : style === 'split' ? split : pip, style, 0);
-          if (!window) diagnostic('B-roll', ['APPROVED', 'SUPPORTED'], 'B-roll interval cannot be scheduled.');
-          else {
-            external.push({ ...window, asset, fit: 'cover', opacity: Math.max(0, Math.min(1, broll.opacity ?? 1)),
-              transition: broll.entryTransition, badge: broll.badgeTag });
-            mapped('B-roll', window, asset.identity);
-            scheduledBrollIdentity = asset.identity;
-          }
-        }
+    for (const layer of c.evidence?.externalLayers ?? []) {
+      const isBroll = layer.source === 'broll';
+      const name = isBroll ? 'B-roll' : 'Evidence:' + (evidence?.type ?? 'unknown');
+      if (!layer.render) {
+        diagnostic(name, ['SUPPRESSED'], layer.suppressionReason);
+        continue;
       }
-    }
-    if (evidence && evidence.type !== 'NONE') {
-      if ((!allowed && !shouldRenderEvidenceLayer(rhythmScene, startAfterLock)) ||
-          isRepresented(evidenceRef) || (!!scheduledBrollIdentity && scheduledBrollIdentity === assetAt(evidenceRef)?.identity)) {
-        diagnostic('Evidence:' + evidence.type, ['SUPPRESSED'], 'Existing suppression or asset already represented by an approved layer.');
+      if (isBroll ? !broll : !evidence) {
+        diagnostic(name, ['APPROVED', 'UNSUPPORTED'], 'External decision conflicts with the approved visual payload.');
+        continue;
+      }
+      const placements = isBroll ? ['full', 'pip', 'split'] : ['evidence'];
+      if (!placements.includes(layer.placement) || !Array.isArray(layer.assetRefs)) {
+        diagnostic(name, ['APPROVED', 'UNSUPPORTED'], 'Approved external placement or asset mapping is unsupported.');
+        continue;
+      }
+      const asset = layer.assetRefs.map(assetAt).find((candidate) =>
+        candidate && (!isBroll || !broll?.mediaType || candidate.kind === broll.mediaType));
+      const window = makeWindow(layer.startTimeSec, layer.endTimeSec, layer.spatialAnchor, layer.placement, layer.priority);
+      if (!asset) {
+        diagnostic(name, ['APPROVED', 'SUPPORTED', 'MISSING_ASSET'], 'Approved asset is unavailable or its media type differs.');
+      } else if (!window) {
+        diagnostic(name, ['APPROVED', 'SUPPORTED'], 'Approved external anchor or interval cannot be scheduled.', asset.identity);
       } else {
-        const identity = 'Evidence:' + evidence.type;
-        const asset = assetAt(evidenceRef);
-        const window = makeWindow(startAfterLock, holdEnd, evidenceAnchor, 'evidence', 1);
-        if (!asset) diagnostic(identity, ['APPROVED', 'SUPPORTED', 'MISSING_ASSET'], 'Approved evidence asset is unavailable.');
-        else if (!window) diagnostic(identity, ['APPROVED', 'SUPPORTED'], 'Evidence interval cannot be scheduled.');
-        else {
-          external.push({ ...window, asset, fit: 'contain', opacity: 1, title: evidence.title,
-            subtitle: [evidence.subtitle, evidence.calloutPoint, evidence.comparisonLabels?.before, evidence.comparisonLabels?.after].filter(Boolean).join(' · '),
-            badge: evidence.badgeTag, metric: evidence.metricValue });
-          mapped(identity, window, asset.identity);
-        }
+        external.push(isBroll ? {
+          ...window, asset, fit: 'cover', opacity: Math.max(0, Math.min(1, broll?.opacity ?? 1)),
+          transition: broll?.entryTransition, badge: broll?.badgeTag,
+        } : {
+          ...window, asset, fit: 'contain', opacity: 1, title: evidence?.title, badge: evidence?.badgeTag,
+          metric: evidence?.metricValue,
+          subtitle: [evidence?.subtitle, evidence?.calloutPoint, evidence?.comparisonLabels?.before, evidence?.comparisonLabels?.after]
+            .filter(Boolean).join(' · '),
+        });
+        mapped(name, window, asset.identity);
       }
     }
   }

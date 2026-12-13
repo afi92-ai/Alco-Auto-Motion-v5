@@ -1,3 +1,4 @@
+import { applyFinalEvidenceDecision } from './renderContract';
 import { AlcoEditingProject, SceneEditPlan } from '../types';
 import {
   getActiveCaptionChunk,
@@ -814,9 +815,10 @@ export function renderFrameToCanvas(
   targetH: number = 1280,
   isSafeMode: boolean = false
 ) {
-  const sceneIdx = project.scenes.findIndex((s) => currentTime >= s.start && currentTime < s.end);
+  const visualScenes = project.scenes.map(applyFinalEvidenceDecision);
+  const sceneIdx = visualScenes.findIndex((s) => currentTime >= s.start && currentTime < s.end);
   const activeIdx = sceneIdx !== -1 ? sceneIdx : 0;
-  const scene = project.scenes[activeIdx] || project.scenes[0];
+  const scene = visualScenes[activeIdx] || visualScenes[0];
 
   const scaleRatio = targetW / 720;
 
@@ -865,7 +867,7 @@ export function renderFrameToCanvas(
   drawBrollOverlay(ctx, scene, preloadedAssets?.brollImages, isSafeMode, currentTime);
 
   // 5. Draw Visual Evidence Overlay Cards (zero shadowBlur in Safe Mode)
-  const evidenceRes = resolveEvidenceSceneForTime(project.scenes, activeIdx, currentTime);
+  const evidenceRes = resolveEvidenceSceneForTime(visualScenes, activeIdx, currentTime);
   if (evidenceRes.scene) {
     drawVisualEvidenceOverlay(
       ctx,
@@ -882,7 +884,8 @@ export function renderFrameToCanvas(
   drawInternalVisualLayerOnCanvas(ctx, scene, sceneElapsed, isSafeMode);
 
   // 5.5 Draw Visual Treatment Overlay (ALCO Auto Motion V5 Visual Treatment Library)
-  const visualTreatmentPlan = scene?.finalRenderContract?.visualTreatment?.plan || scene?.visual_treatment;
+  const approvedTreatmentPlan = scene?.finalRenderContract?.visualTreatment?.plan;
+  const visualTreatmentPlan = approvedTreatmentPlan === undefined ? scene?.visual_treatment : approvedTreatmentPlan ?? undefined;
   const visualTreatmentDecision = scene?.finalRenderContract?.visualTreatment
     ? scene.finalRenderContract.visualTreatment
     : visualTreatmentPlan

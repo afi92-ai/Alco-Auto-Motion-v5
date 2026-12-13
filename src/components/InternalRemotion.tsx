@@ -1,10 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { AlcoEditingProject, SceneEditPlan } from '../types';
 
+import { resolveProjectVisualContracts } from '../engine/renderContract';
 import { prepareRemotionAssets } from '../utils/remotionAssets';
 import type { AssetMap, LayerDiagnostic } from '../../prototype/remotion/visualTypes';
 
 const route = '/api/internal-remotion';
+const snapshots = new WeakMap<AlcoEditingProject, AlcoEditingProject>();
+
+function renderSnapshot(project: AlcoEditingProject): AlcoEditingProject {
+  let snapshot = snapshots.get(project);
+  if (!snapshot) {
+    snapshot = { ...project, scenes: resolveProjectVisualContracts(project.scenes, project.user_proof_assets) };
+    snapshots.set(project, snapshot);
+  }
+  return snapshot;
+}
 function scenesForRemotion(scenes: SceneEditPlan[]) {
   return scenes.map(({ id, start, end, role, caption, finalRenderContract, word_timings, word_timings_source, word_timing_origin, speech_timing_source, adRole, composition_profile, editing_rhythm_plan, talking_head_framing, camera_dynamics, visual_correction, transition, editing_intensity }) =>
     ({ id, start, end, role, caption, finalRenderContract, word_timings, word_timings_source, word_timing_origin, speech_timing_source, adRole, composition_profile, editing_rhythm_plan, talking_head_framing, camera_dynamics, visual_correction, transition, editing_intensity }));
@@ -38,7 +49,8 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
   function sendProject() {
     const current = latest.current;
     const call = ++pending.current;
-    void prepareRemotionAssets(current.project).then((prepared) => {
+    const snapshot = renderSnapshot(current.project);
+    void prepareRemotionAssets(snapshot).then((prepared) => {
       if (pending.current !== call || !frame.current || latest.current.project !== current.project) return;
       if (previewAssets.current?.project !== current.project) {
         previewAssets.current?.urls.forEach((url) => URL.revokeObjectURL(url));
@@ -52,7 +64,7 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
       }
       frame.current.contentWindow?.postMessage({ type: 'alco-remotion-project', sourceUrl: current.videoUrl,
         time: latest.current.currentTime, assets: previewAssets.current.map,
-        scenes: scenesForRemotion(current.project.scenes) }, location.origin);
+        scenes: scenesForRemotion(snapshot.scenes) }, location.origin);
     });
   }
   useEffect(() => {
@@ -146,8 +158,9 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
       if (!media?.size) throw new Error('Video source unavailable.');
       const upload = new FormData();
       upload.set('video', media, 'source.mp4');
-      upload.set('scenes', JSON.stringify(scenesForRemotion(project.scenes)));
-      const prepared = await prepareRemotionAssets(project);
+      const snapshot = renderSnapshot(run.project);
+      upload.set('scenes', JSON.stringify(scenesForRemotion(snapshot.scenes)));
+      const prepared = await prepareRemotionAssets(snapshot);
       if (signal.aborted) return;
       const assets = prepared.map(({ ref, data, kind, identity, duration, width, height }, index) => {
         const field = 'asset_' + index;

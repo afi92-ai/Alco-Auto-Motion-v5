@@ -1,7 +1,6 @@
 import type { CSSProperties } from 'react';
 import type { MotionPreset } from '../../src/types';
-import { resolveTalkingHeadMotionProfile } from '../../src/config/talkingHeadMotionConfig';
-import { getRuntimeRhythmDirective, getRhythmAdjustedTransition } from '../../src/engine/editingRhythmRuntime';
+import { getRuntimeRhythmDirective } from '../../src/engine/editingRhythmRuntime';
 import type { VisualScene } from './visualAdapter';
 
 export const cameraPresets = new Set<MotionPreset>(['normal', 'slow_zoom_in', 'slow_zoom_out', 'punch_zoom', 'pan_left', 'pan_right']);
@@ -9,12 +8,11 @@ const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(mi
 
 export function cameraStyle(scene: VisualScene, time: number, focus?: { start: number; end: number }): CSSProperties {
   const motion = scene.finalRenderContract?.motion;
-  if (!motion || !cameraPresets.has(motion.preset) || !Number.isFinite(motion.scale) || motion.scale <= 0) return {};
+  const profile = motion?.cameraProfile;
+  if (!motion || !profile || !cameraPresets.has(motion.preset) || !Number.isFinite(motion.scale) || motion.scale <= 0) return {};
   const { talking_head_framing: framing } = scene;
   const protectedFallback = framing?.protection_status === 'SAFE_FALLBACK';
   const isTalkingHead = framing?.is_talking_head !== false && !protectedFallback;
-  const profile = resolveTalkingHeadMotionProfile({ ...scene, motion: motion.preset, motion_scale: motion.scale,
-    talking_head_framing: protectedFallback ? undefined : framing }, scene.adRole, isTalkingHead, scene.finalRenderContract?.sceneIndex);
   const elapsed = Math.max(0, time - scene.start);
   const duration = scene.end - scene.start;
   const progress = clamp(elapsed / duration, 0, 1);
@@ -52,7 +50,7 @@ export function cameraStyle(scene: VisualScene, time: number, focus?: { start: n
   const x = clamp((protectedFallback ? 0 : crop?.x ?? profile.cropXStart) + pan + (dynamic ? rhythm.effectiveCropXOffset : 0), -room, room);
   const y = clamp((protectedFallback ? 0 : crop?.y ?? profile.cropY) + (dynamic ? rhythm.effectiveCropYOffset : 0), -room, room);
   const correction = scene.visual_correction;
-  const flash = getRhythmAdjustedTransition(scene).transition === 'flash' ? 0.35 * Math.max(0, 1 - elapsed / 0.18) : 0;
+  const flash = motion.transition === 'flash' ? 0.35 * Math.max(0, 1 - elapsed / 0.18) : 0;
   return { transform: 'scale(' + scale + ') translate(' + x + '%,' + y + '%)',
     filter: correction || flash ? 'brightness(' + ((correction?.brightness ?? 100) / 100 + flash) +
       ') contrast(' + (correction?.contrast ?? 100) / 100 + ') saturate(' + (correction?.saturate ?? 100) / 100 + ')' : undefined };

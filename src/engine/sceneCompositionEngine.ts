@@ -26,6 +26,7 @@ import {
   UnifiedVisualLayerDecision,
   VisualAdaptationStrategy,
   VisualAlternativeEvaluation,
+  ExternalVisualLayerDecision,
 } from '../types';
 import type { VisualTreatmentPlan, TreatmentPlacement, VisualVariant } from '../visualTreatments/types';
 import {
@@ -856,6 +857,63 @@ export function shouldRenderEvidenceLayer(
   }
 
   return true;
+}
+
+const externalAnchors = {
+  full: { x: 0, y: 0, width: 100, height: 100 },
+  pip: { x: 62.5, y: 10.15625, width: 33.33333, height: 10.546875 },
+  split: { x: 50, y: 0, width: 50, height: 100 },
+  evidence: { x: 7, y: 9, width: 86, height: 22 },
+};
+
+export function resolveExternalVisualLayers(
+  scene: SceneEditPlan,
+  treatmentRef: string | undefined,
+  holdEnd: number,
+  evidenceHoldActive: boolean,
+  assetIdentities?: ReadonlyMap<string, string>,
+): ExternalVisualLayerDecision[] {
+  const layers: ExternalVisualLayerDecision[] = [];
+  const { broll, visual_evidence: evidence, start, visualDecision } = scene;
+  const profile = scene.composition_profile as SceneCompositionProfile | undefined;
+  const startAfterLock = profile?.hookFocalLockActive && profile.suppressedElements?.includes('SECONDARY_CARDS_IN_HOOK_WINDOW')
+    ? start + (profile.hookFocalLockDurationSec || 1.2) : start;
+  const allowed = ['BROLL', 'PRODUCT_DEMO', 'SCREENSHOT', 'GRAPH', 'SPLIT_SCREEN'].includes(visualDecision ?? '') ||
+    (!!evidence && evidenceHoldActive);
+  const identity = (ref: string) => assetIdentities?.get(ref) ?? ref;
+  const sameAsset = (refs: string[], ref?: string) => !!ref && refs.some((candidate) => identity(candidate) === identity(ref));
+  const add = (source: ExternalVisualLayerDecision['source'], assetRefs: string[], placement: ExternalVisualLayerDecision['placement'],
+    startTimeSec: number, endTimeSec: number, priority: number, suppressionReason?: string) => {
+    const layer = { source, assetRefs, placement, spatialAnchor: externalAnchors[placement], startTimeSec, endTimeSec,
+      priority, render: !suppressionReason, suppressionReason };
+    layers.push(layer);
+    return layer;
+  };
+
+  const brollRefs = [broll?.previewUrl, broll?.sourceUrl].filter((ref): ref is string => !!ref);
+  let brollRepresentsEvidence = false;
+  if (broll) {
+    const placement = broll.overlay_style ?? (visualDecision === 'SPLIT_SCREEN' ? 'split' : 'pip');
+    const offset = Math.max(0, broll.startOffset ?? 0);
+    const layerStart = Math.max(startAfterLock, start + offset);
+    const faceCap = placement === 'full' && scene.talking_head_framing?.is_talking_head &&
+      scene.talking_head_framing.protection_status !== 'SAFE_FALLBACK' ? layerStart + 1.5 : Infinity;
+    const layerEnd = Math.min(holdEnd, faceCap, broll.duration && broll.duration > 0 ? start + offset + broll.duration : Infinity);
+    let reason: string | undefined;
+    if (!allowed) reason = 'Existing external-layer policy.';
+    else if (!evidence && profile?.suppressedElements?.includes('GENERIC_BROLL')) reason = 'Generic B-roll suppressed by composition profile.';
+    else if (sameAsset(brollRefs, treatmentRef)) reason = 'Same asset is represented by the approved treatment.';
+    const decision = add('broll', brollRefs, placement, layerStart, layerEnd, 0, reason);
+    brollRepresentsEvidence = decision.render && layerEnd > layerStart && sameAsset(brollRefs, evidence?.userAssetUrl);
+  }
+  if (evidence && evidence.type !== 'NONE') {
+    const refs = evidence.userAssetUrl ? [evidence.userAssetUrl] : [];
+    let reason: string | undefined;
+    if (!allowed && !shouldRenderEvidenceLayer(scene, startAfterLock)) reason = 'Evidence suppressed by composition profile.';
+    else if (sameAsset(refs, treatmentRef) || brollRepresentsEvidence) reason = 'Same asset is represented by an approved layer.';
+    add('evidence', refs, 'evidence', startAfterLock, holdEnd, 1, reason);
+  }
+  return layers;
 }
 
 function getSceneElapsed(scene: Partial<SceneEditPlan> | any, currentTime?: number): number | undefined {

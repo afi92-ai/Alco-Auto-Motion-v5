@@ -1,3 +1,4 @@
+import type { TalkingHeadMotionProfile } from './config/talkingHeadMotionConfig';
 import type {
   TreatmentTemplateType,
   VisualEvidenceResolution,
@@ -691,8 +692,23 @@ export interface UnifiedVisualLayerDecision {
   alternativesEvaluated?: VisualAlternativeEvaluation[];
 }
 
+export interface ExternalVisualLayerDecision {
+  source: 'broll' | 'evidence';
+  render: boolean;
+  suppressionReason?: string;
+  assetRefs: string[];
+  startTimeSec: number;
+  endTimeSec: number;
+  spatialAnchor: NormalizedRect;
+  placement: 'full' | 'pip' | 'split' | 'evidence';
+  priority: number;
+}
+
 export interface FinalSceneRenderContract {
   contractVersion: 'final-scene-render-contract/v1';
+  visualCapabilityVersion?: number;
+  visualInputFingerprint?: string;
+  visualContextFingerprint?: string;
   source: 'approved_scene_plan' | 'legacy_fallback';
   sceneId: number;
   sceneIndex?: number;
@@ -708,7 +724,7 @@ export interface FinalSceneRenderContract {
   visualDecision?: VisualDecision;
   visualLayers?: UnifiedVisualLayerDecision[];
   visualTreatment?: {
-    plan?: VisualTreatmentPlan;
+    plan?: VisualTreatmentPlan | null;
     render: boolean;
     startAfterSec: number;
     placement?: VisualTreatmentPlan['placement'];
@@ -725,6 +741,8 @@ export interface FinalSceneRenderContract {
   motion: {
     preset: MotionPreset;
     scale: number;
+    cameraProfile?: TalkingHeadMotionProfile;
+    transition?: TransitionType;
   };
   internalVisualLayer?: {
     layerId?: string;
@@ -747,9 +765,12 @@ export interface FinalSceneRenderContract {
     visualEvidence?: VisualEvidenceCard | null;
     visualIntent?: VisualIntent;
     broll?: BRollItem | null;
+    externalLayers?: ExternalVisualLayerDecision[];
   };
   headline?: {
     render: boolean;
+    startTimeSec?: number;
+    endTimeSec?: number;
     text?: string;
     mode?: TypographyIntentMode;
     semanticPurpose?: string;

@@ -4,7 +4,6 @@ import type { FinalSceneRenderContract, NormalizedRect, SceneEditPlan, SoundEffe
 import { mapVisuals, validAnchor } from './visualAdapter';
 import type { VisualScene } from './visualAdapter';
 import { cameraPresets } from './camera';
-import { getRhythmAdjustedTransition } from '../../src/engine/editingRhythmRuntime';
 import type { AssetMap, ExternalLayer, InternalLayer, LayerDiagnostic, Treatment } from './visualTypes';
 
 export const video = { id: 'AlcoR11', width: 720, height: 1280, fps: 24, durationInFrames: 576 };
@@ -32,7 +31,8 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
     const contract = scene.finalRenderContract;
     const timing = contract?.timing;
     if (!contract || contract.contractVersion !== 'final-scene-render-contract/v1' ||
-        contract.sceneId !== scene.id || contract.renderSafety?.status === 'REJECTED_FOR_RENDER_SAFETY' ||
+        contract.sceneId !== scene.id || (activeProject && (!contract.visualContextFingerprint || !Array.isArray(contract.evidence?.externalLayers))) ||
+        contract.renderSafety?.status === 'REJECTED_FOR_RENDER_SAFETY' ||
         (!activeProject && contract.spatialValidation?.passed === false) ||
         !timing || !Number.isFinite(timing.start) || !Number.isFinite(timing.end) ||
         timing.start !== scene.start || timing.end !== scene.end ||
@@ -51,11 +51,11 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
       outputFrame += sourceTo - sourceFrom;
       if (contract.spatialValidation?.passed === false) warnings.push('Scene ' + scene.id + ': existing spatial QA warning.');
       const motion = contract.motion;
-      const supported = !!motion && cameraPresets.has(motion.preset) && Number.isFinite(motion.scale) && motion.scale > 0;
+      const supported = !!motion?.cameraProfile && cameraPresets.has(motion.preset) && Number.isFinite(motion.scale) && motion.scale > 0;
       coreDiagnostics.push({ sceneId: scene.id, layer: 'Camera:' + (motion?.preset ?? 'unknown'),
         runtime: 'NOT_VERIFIED', states: supported ? ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED'] : ['APPROVED', 'UNSUPPORTED'],
         reason: supported ? undefined : 'Approved camera settings are invalid.', sourceFrames: { from: sourceFrom, to: sourceTo } });
-      const { transition } = getRhythmAdjustedTransition(scene);
+      const transition = motion?.transition;
       if (transition === 'whip_pan' || transition === 'zoom_cut') {
         coreDiagnostics.push({ sceneId: scene.id, layer: 'Transition:' + transition, runtime: 'NOT_VERIFIED',
           states: ['APPROVED', 'UNSUPPORTED'], reason: 'Transition has no shared frame execution in this path.' });
@@ -133,24 +133,21 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
     } else if (caption && (caption.render === false || scene.role === 'continuation')) trace('Caption', ['SUPPRESSED']);
 
     const headline = contract.headline;
-    if (headline?.render && !headline.suppressionReason && headline.spatialPlacement !== 'suppressed' &&
-        headline.duplicationGuard !== 'SUPPRESSED' && headline.duplicationGuard !== 'DOWNGRADED_TO_CAPTION_ONLY' &&
-        headline.mode !== 'CAPTION_ONLY' && headline.mode !== 'NONE' && headline.text?.trim()) {
-      const headlineEnd = Math.min(end, start + 2.8);
-      if (!validAnchor(headline.spatialAnchor) || sourceFrame(headlineEnd) <= sourceFrame(start)) {
-        trace('Headline', ['APPROVED', 'SUPPORTED'], 'Missing approved headline anchor or frame.');
+    if (headline?.render) {
+      const headlineStart = headline.startTimeSec;
+      const headlineEnd = headline.endTimeSec;
+      if (!headline.text?.trim() || !validAnchor(headline.spatialAnchor) ||
+          headlineStart === undefined || headlineEnd === undefined ||
+          !Number.isFinite(headlineStart) || !Number.isFinite(headlineEnd) ||
+          headlineStart < start || headlineEnd > end || sourceFrame(headlineEnd) <= sourceFrame(headlineStart)) {
+        trace('Headline', ['APPROVED', 'SUPPORTED'], 'Approved headline text, anchor or frame is unavailable.');
       } else {
-        props.headlines.push({ start, end: headlineEnd, text: headline.text, anchor: headline.spatialAnchor,
+        props.headlines.push({ start: headlineStart, end: headlineEnd, text: headline.text, anchor: headline.spatialAnchor,
           placement: headline.spatialPlacement ?? 'upper', style: headline.style, layout: headline.layout,
           maxAnimationScale: headline.maxAnimationScale });
         trace('Headline', ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED']);
       }
-    } else if (headline) {
-      if (headline.render && !headline.suppressionReason && headline.spatialPlacement !== 'suppressed' &&
-          headline.duplicationGuard !== 'SUPPRESSED' && headline.duplicationGuard !== 'DOWNGRADED_TO_CAPTION_ONLY' &&
-          headline.mode !== 'CAPTION_ONLY' && headline.mode !== 'NONE') trace('Headline', ['APPROVED', 'SUPPORTED'], 'Approved text is missing.');
-      else trace('Headline', ['SUPPRESSED'], headline.suppressionReason);
-    }
+    } else if (headline) trace('Headline', ['SUPPRESSED'], headline.suppressionReason);
   }
   const visual = mapVisuals(scenes, assets);
   const diagnostics = [...coreDiagnostics, ...visual.diagnostics].map((layer) => {
@@ -202,7 +199,7 @@ export function makeTestFixture(): SnapshotScene[] {
         reservedRegion: { x: 8, y: 78, width: 84, height: 12 } },
     };
     if (index === 0) {
-      contract.headline = { render: true, text: 'ATUR ALUR KERJA', mode: 'SHORT_HEADLINE',
+      contract.headline = { render: true, startTimeSec: start, endTimeSec: start + 2.8, text: 'ATUR ALUR KERJA', mode: 'SHORT_HEADLINE',
         semanticPurpose: 'Test fixture only', spatialPlacement: 'upper',
         spatialAnchor: { x: 8, y: 7, width: 84, height: 12 } };
     } else {

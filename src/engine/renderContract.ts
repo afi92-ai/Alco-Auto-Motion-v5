@@ -9,7 +9,10 @@ import {
   expandRectByScale,
   isWithinPlatformSafeZone,
   resolveUnifiedVisualLayersDecision,
+  resolveExternalVisualLayers,
 } from './sceneCompositionEngine';
+import { resolveTalkingHeadMotionProfile } from '../config/talkingHeadMotionConfig';
+import { getEvidenceHoldWindow, isEvidenceHoldActive, getRhythmAdjustedTransition } from './editingRhythmRuntime';
 import {
   analyzeSubjectSpatialLayout,
   buildReservedCaptionRegion,
@@ -183,10 +186,57 @@ function validateApprovedSpatialBounds(
   };
 }
 
+const visualCapabilityVersion = 1;
+
+function fingerprint(value: unknown): string {
+  const canonical = JSON.stringify(value, (_key, item) => {
+    if (typeof item === 'number' && !Number.isFinite(item)) return { nonFinite: String(item) };
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    return Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]]));
+  });
+  let left = 2166136261;
+  let right = 5381;
+  for (let i = 0; i < canonical.length; i++) {
+    const code = canonical.charCodeAt(i);
+    left = Math.imul(left ^ code, 16777619);
+    right = Math.imul(right, 33) ^ code;
+  }
+  return (left >>> 0).toString(16) + ':' + (right >>> 0).toString(16);
+}
+
+function visualInputFingerprint(scene: Partial<SceneEditPlan>): string {
+  const { finalRenderContract, caption_timing_validation, spatial_validation, ...inputs } = scene;
+  return fingerprint(inputs);
+}
+
+function approvedValue<T>(value: T | undefined, fallback: T): T {
+  return value === undefined ? fallback : value;
+}
+
+export function applyFinalEvidenceDecision(scene: SceneEditPlan): SceneEditPlan {
+  const evidence = scene.finalRenderContract?.evidence;
+  const visualEvidence = approvedValue(evidence?.visualEvidence, scene.visual_evidence);
+  const broll = approvedValue(evidence?.broll, scene.broll);
+  return visualEvidence === scene.visual_evidence && broll === scene.broll
+    ? scene : { ...scene, visual_evidence: visualEvidence, broll };
+}
+
+function externalInputs(scene: SceneEditPlan): SceneEditPlan {
+  return {
+    ...scene,
+    broll: scene.finalRenderContract?.evidence?.broll === null
+      ? null : approvedValue(scene.broll, scene.finalRenderContract?.evidence?.broll ?? null),
+    visual_evidence: scene.finalRenderContract?.evidence?.visualEvidence === null
+      ? null : approvedValue(scene.visual_evidence, scene.finalRenderContract?.evidence?.visualEvidence),
+  };
+}
+
 export function buildFinalSceneRenderContract(
   scene: SceneEditPlan,
   sceneIndex: number,
-  source: FinalSceneRenderContract['source'] = 'approved_scene_plan'
+  source: FinalSceneRenderContract['source'] = 'approved_scene_plan',
+  timeline?: readonly SceneEditPlan[],
+  assetIdentities?: ReadonlyMap<string, string>,
 ): FinalSceneRenderContract {
   // Strip any previous finalRenderContract and any post-hoc/spatial suppression so rebuilds remain idempotent
   const semanticSuppression =
@@ -194,7 +244,8 @@ export function buildFinalSceneRenderContract(
       ? scene.typographySuppressionReason
       : undefined;
   const cleanScene: SceneEditPlan = {
-    ...scene,
+    ...externalInputs(scene),
+    visual_treatment: scene.finalRenderContract?.visualTreatment?.plan === null ? undefined : scene.visual_treatment,
     typographySuppressionReason: semanticSuppression,
     finalRenderContract: undefined,
   };
@@ -246,7 +297,11 @@ export function buildFinalSceneRenderContract(
   });
 
   const headlineDecision = unified.headline;
-  const headlineRender = Boolean(headlineDecision.render && headlineDecision.spatialAnchor);
+  const headlineMode = headlineDecision.mode || cleanScene.typographyMode || cleanScene.aiCreativeIntent?.typographyIntent?.mode;
+  const headlineRender = Boolean(headlineDecision.render && headlineDecision.spatialAnchor &&
+    cleanScene.typographyDuplicationGuard !== 'SUPPRESSED' &&
+    cleanScene.typographyDuplicationGuard !== 'DOWNGRADED_TO_CAPTION_ONLY' &&
+    headlineMode !== 'CAPTION_ONLY' && headlineMode !== 'NONE');
 
   const visualTreatmentDecision = unified.visualTreatment;
   const treatmentRender = Boolean(visualTreatmentDecision.render && visualTreatmentDecision.spatialAnchor);
@@ -306,8 +361,22 @@ export function buildFinalSceneRenderContract(
     ? undefined
     : (headlineDecision.suppressionReason || semanticSuppression || 'SPATIAL_NO_SAFE_CORRIDOR');
 
+  const framing = cleanScene.talking_head_framing;
+  const protectedFallback = framing?.protection_status === 'SAFE_FALLBACK';
+  const cameraProfile = resolveTalkingHeadMotionProfile({
+    role: cleanScene.role, motion: cleanScene.motion, motion_scale: cleanScene.motion_scale,
+    talking_head_framing: protectedFallback ? undefined : framing,
+  }, cleanScene.adRole, framing?.is_talking_head !== false && !protectedFallback, sceneIndex);
+  const timelineEnd = timeline?.at(-1)?.end ?? cleanScene.end;
+  const evidenceHold = cleanScene.visual_evidence
+    ? getEvidenceHoldWindow(evaluationScene, timeline, sceneIndex, timelineEnd) : undefined;
+  const holdEnd = evidenceHold?.holdRequired && evidenceHold.canExtendWithinTimeline
+    ? Math.min(timelineEnd, evidenceHold.holdUntilSec) : cleanScene.end;
+
   return {
     contractVersion: 'final-scene-render-contract/v1',
+    visualCapabilityVersion,
+    visualInputFingerprint: visualInputFingerprint(scene),
     source,
     sceneId: cleanScene.id,
     sceneIndex,
@@ -322,7 +391,7 @@ export function buildFinalSceneRenderContract(
     visualDecision: cleanScene.visualDecision,
     visualLayers: unified.visualLayers,
     visualTreatment: {
-      plan: cleanScene.visual_treatment,
+      plan: scene.finalRenderContract?.visualTreatment?.plan === null ? null : cleanScene.visual_treatment,
       render: treatmentRender,
       startAfterSec: visualTreatmentDecision.startAfterSec,
       placement: visualTreatmentDecision.placement,
@@ -346,6 +415,8 @@ export function buildFinalSceneRenderContract(
     motion: {
       preset: cleanScene.motion,
       scale: cleanScene.motion_scale,
+      cameraProfile,
+      transition: getRhythmAdjustedTransition(cleanScene).transition,
     },
     internalVisualLayer: {
       layerId: internalDecision.layerId,
@@ -365,14 +436,23 @@ export function buildFinalSceneRenderContract(
       alternativesEvaluated: internalDecision.alternativesEvaluated,
     },
     evidence: {
-      visualEvidence: cleanScene.visual_evidence || null,
+      visualEvidence: cleanScene.visual_evidence === null && scene.finalRenderContract?.evidence?.visualEvidence !== null
+        ? undefined : cleanScene.visual_evidence,
       visualIntent: cleanScene.visual_intent,
-      broll: cleanScene.broll || null,
+      broll: cleanScene.broll ?? (scene.finalRenderContract?.evidence?.broll === null ? null : undefined),
+      externalLayers: resolveExternalVisualLayers(
+        evaluationScene,
+        treatmentRender && cleanScene.visual_treatment && 'assetUrl' in cleanScene.visual_treatment.params
+          ? cleanScene.visual_treatment.params.assetUrl : undefined,
+        holdEnd, isEvidenceHoldActive(evaluationScene, cleanScene.start), assetIdentities,
+      ),
     },
     headline: {
       render: headlineRender,
+      startTimeSec: cleanScene.start,
+      endTimeSec: Math.min(cleanScene.end, cleanScene.start + 2.8),
       text: headlineRender ? (headlineDecision.text || headlineCandidateText) : (headlineDecision.text || headlineCandidateText),
-      mode: headlineDecision.mode || cleanScene.typographyMode || cleanScene.aiCreativeIntent?.typographyIntent?.mode,
+      mode: headlineMode,
       semanticPurpose: headlineDecision.semanticPurpose || cleanScene.typographySemanticPurpose || cleanScene.aiCreativeIntent?.typographyIntent?.semanticPurpose,
       suppressionReason: resolvedHeadlineSuppressionReason,
       duplicationSimilarity: cleanScene.typographyDuplicationSimilarity,
@@ -432,9 +512,11 @@ export function buildFinalSceneRenderContract(
 export function attachFinalSceneRenderContract(
   scene: SceneEditPlan,
   sceneIndex: number,
-  source: FinalSceneRenderContract['source'] = 'approved_scene_plan'
+  source: FinalSceneRenderContract['source'] = 'approved_scene_plan',
+  timeline?: readonly SceneEditPlan[],
+  assetIdentities?: ReadonlyMap<string, string>,
 ): SceneEditPlan {
-  const contract = buildFinalSceneRenderContract(scene, sceneIndex, source);
+  const contract = buildFinalSceneRenderContract(scene, sceneIndex, source, timeline, assetIdentities);
   const semanticSuppression =
     contract.headline?.suppressionReason && !isSpatialOrPostHocHeadlineSuppression(contract.headline.suppressionReason)
       ? contract.headline.suppressionReason
@@ -442,7 +524,7 @@ export function attachFinalSceneRenderContract(
         ? scene.typographySuppressionReason
         : undefined);
 
-  return {
+  const attached: SceneEditPlan = {
     ...scene,
     speech_start: contract.timing.timingSource === 'estimated' ? contract.timing.speechStart : scene.speech_start,
     speech_end: contract.timing.timingSource === 'estimated' ? contract.timing.speechEnd : scene.speech_end,
@@ -459,11 +541,38 @@ export function attachFinalSceneRenderContract(
     aiIntentFallbackReason: contract.aiIntentStatus?.fallbackReason ?? scene.aiIntentFallbackReason,
     finalRenderContract: contract,
   };
+  contract.visualInputFingerprint = visualInputFingerprint(attached);
+  return attached;
+}
+
+/** Resolve project-wide hold windows and asset aliases before either Remotion consumer receives the contract. */
+export function resolveProjectVisualContracts(scenes: SceneEditPlan[], assets: readonly { url: string; id: string }[] = []): SceneEditPlan[] {
+  const identities = new Map(assets.map(({ url, id }) => [url, id]));
+  const timeline = scenes.map(externalInputs);
+  const context = fingerprint({
+    timeline: timeline.map(({ start, end, role, adRole, visual_evidence, broll, composition_profile }) => ({
+      start, end, role, adRole, visual_evidence, broll,
+      primaryAttention: composition_profile?.primaryAttention,
+      hookFocalLockActive: composition_profile?.hookFocalLockActive,
+    })),
+    identities: Object.fromEntries(identities),
+  });
+  return scenes.map((scene, index) => {
+    const previous = scene.finalRenderContract;
+    if (previous?.sceneIndex === index && previous.visualContextFingerprint === context &&
+        hasValidFinalSceneRenderContract(scene)) return scene;
+    const attached = attachFinalSceneRenderContract(scene, index, previous?.source ?? 'legacy_fallback', timeline, identities);
+    attached.finalRenderContract!.visualContextFingerprint = context;
+    return attached;
+  });
 }
 
 export function hasValidFinalSceneRenderContract(scene: Partial<SceneEditPlan> | undefined): boolean {
   const contract = scene?.finalRenderContract;
   if (!scene || contract?.contractVersion !== 'final-scene-render-contract/v1' ||
+      contract.visualCapabilityVersion !== visualCapabilityVersion ||
+      !Array.isArray(contract.evidence?.externalLayers) ||
+      contract.visualInputFingerprint !== visualInputFingerprint(scene) ||
       contract.timing.start !== scene.start || contract.timing.end !== scene.end ||
       !contract.captions?.wordTimingTimebase || contract.captions.timingValidation?.passed !== true) return false;
 
@@ -522,13 +631,13 @@ export function applyFinalSceneRenderContract(scene: SceneEditPlan): SceneEditPl
     spatial_analysis: contract.spatialAnalysis ?? scene.spatial_analysis,
     spatial_validation: contract.spatialValidation ?? scene.spatial_validation,
     visualDecision: contract.visualDecision ?? scene.visualDecision,
-    visual_treatment: contract.visualTreatment?.plan ?? scene.visual_treatment,
+    visual_treatment: approvedValue(contract.visualTreatment?.plan, scene.visual_treatment) ?? undefined,
     motion: contract.motion?.preset ?? scene.motion,
     motion_scale: safeMotionScale,
     brollFormat: contract.internalVisualLayer?.brollFormat ?? scene.brollFormat,
-    visual_evidence: contract.evidence?.visualEvidence ?? scene.visual_evidence,
+    visual_evidence: approvedValue(contract.evidence?.visualEvidence, scene.visual_evidence),
     visual_intent: contract.evidence?.visualIntent ?? scene.visual_intent,
-    broll: contract.evidence?.broll ?? scene.broll,
+    broll: approvedValue(contract.evidence?.broll, scene.broll),
     headline: preservedHeadline,
     typographyMode: contract.headline?.mode ?? scene.typographyMode,
     typographyEmphasisText: contract.headline?.text || scene.typographyEmphasisText,

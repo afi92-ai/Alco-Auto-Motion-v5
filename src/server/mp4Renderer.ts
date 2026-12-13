@@ -1829,9 +1829,9 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       const rawScene = rawScenes[idx];
       if (rawScene.finalRenderContract?.contractVersion === 'final-scene-render-contract/v1') {
         scenes.push(
-          hasValidFinalSceneRenderContract(rawScene)
-            ? applyFinalSceneRenderContract(rawScene)
-            : attachFinalSceneRenderContract(rawScene, idx, rawScene.finalRenderContract.source)
+          applyFinalSceneRenderContract(hasValidFinalSceneRenderContract(rawScene)
+            ? rawScene
+            : attachFinalSceneRenderContract(rawScene, idx, rawScene.finalRenderContract.source))
         );
         continue;
       }

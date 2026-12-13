@@ -1,6 +1,7 @@
-import React, { useRef, useEffect, useState } from 'react';
+import React, { useRef, useEffect, useMemo, useState } from 'react';
 import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Eye, SplitSquareVertical, Activity, Flame, ShieldAlert, Zap, Layers, UserCheck, Sun } from 'lucide-react';
 import { SceneEditPlan, ContentType } from '../types';
+import { applyFinalEvidenceDecision } from '../engine/renderContract';
 import { playSoundEffect } from '../utils/audioEffects';
 import { SFX_CONFIGS, INTERNAL_LAYER_CONFIGS } from '../utils/sharedMediaMapping';
 import { getPublicHeadline, resolveHookStyle, resolveHookLayout, getHookFontConfig, shouldRenderUpperHeadline, shouldRenderInternalLayer } from '../utils/headlineSanitizer';
@@ -93,9 +94,11 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   const playTimerRef = useRef<number | null>(null);
   const lastTimeUpdateTimestampRef = useRef<number>(Date.now());
 
-  const currentScene = scenes[activeSceneIndex] || scenes[0];
+  const visualScenes = useMemo(() => scenes.map(applyFinalEvidenceDecision), [scenes]);
+  const currentScene = visualScenes[activeSceneIndex] || visualScenes[0];
   const finalRenderContract = currentScene?.finalRenderContract;
-  const visualTreatmentPlan = finalRenderContract?.visualTreatment?.plan || currentScene?.visual_treatment;
+  const approvedTreatmentPlan = finalRenderContract?.visualTreatment?.plan;
+  const visualTreatmentPlan = approvedTreatmentPlan === undefined ? currentScene?.visual_treatment : approvedTreatmentPlan ?? undefined;
   const visualTreatmentDecision = finalRenderContract?.visualTreatment
     ? finalRenderContract.visualTreatment
     : visualTreatmentPlan
@@ -426,7 +429,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
 
     // Render Visual Evidence Overlay Cards (Sleek, Compact & Non-Intrusive)
     const renderVisualEvidenceOverlay = () => {
-      const evidenceRes = resolveEvidenceSceneForTime(scenes, activeSceneIndex, currentTime);
+      const evidenceRes = resolveEvidenceSceneForTime(visualScenes, activeSceneIndex, currentTime);
       const activeEvidenceScene = evidenceRes.scene;
       if (viewMode === 'raw' || !activeEvidenceScene?.visual_evidence || !activeEvidenceScene.visual_evidence.userAssetUrl) return null;
 

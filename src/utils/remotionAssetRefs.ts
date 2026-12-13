@@ -9,7 +9,10 @@ export function remotionAssetRefs(scenes: Pick<SceneEditPlan, 'finalRenderContra
     const treatment = contract?.visualTreatment;
     const params = treatment?.render && !treatment.suppressionReason && treatment.spatialPlacement !== 'suppressed'
       ? treatment.plan?.params : undefined;
-    for (const url of [broll?.previewUrl, broll?.sourceUrl, evidence?.userAssetUrl,
+    const externalRefs = contract?.evidence?.externalLayers
+      ?.filter((layer) => layer.render).flatMap((layer) => layer.assetRefs) ??
+      [broll?.previewUrl, broll?.sourceUrl, evidence?.userAssetUrl];
+    for (const url of [...externalRefs,
       params && 'assetUrl' in params ? params.assetUrl : undefined]) {
       if (typeof url === 'string' && url) urls.add(url);
     }
