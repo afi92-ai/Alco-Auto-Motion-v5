@@ -882,6 +882,7 @@ export function resolveExternalVisualLayers(
   holdEnd: number,
   evidenceHoldActive: boolean,
   assetIdentities?: ReadonlyMap<string, string>,
+  headlineReservation?: { bounds: NormalizedRect; endTimeSec: number },
 ): ExternalVisualLayerDecision[] {
   const layers: ExternalVisualLayerDecision[] = [];
   const { broll, visual_evidence: evidence, start, visualDecision } = scene;
@@ -894,7 +895,7 @@ export function resolveExternalVisualLayers(
   const sameAsset = (refs: string[], ref?: string) => !!ref && refs.some((candidate) => identity(candidate) === identity(ref));
   const add = (source: ExternalVisualLayerDecision['source'], assetRefs: string[], placement: ExternalVisualLayerDecision['placement'],
     startTimeSec: number, endTimeSec: number, priority: number, suppressionReason?: string) => {
-    const layer = { source, assetRefs, placement, spatialAnchor: externalAnchors[placement], startTimeSec, endTimeSec,
+    const layer: ExternalVisualLayerDecision = { source, assetRefs, placement, spatialAnchor: externalAnchors[placement], startTimeSec, endTimeSec,
       priority, render: !suppressionReason, suppressionReason };
     layers.push(layer);
     return layer;
@@ -903,7 +904,14 @@ export function resolveExternalVisualLayers(
   const brollRefs = [broll?.previewUrl, broll?.sourceUrl].filter((ref): ref is string => !!ref);
   let brollRepresentsEvidence = false;
   if (broll) {
-    const placement = broll.overlay_style ?? (visualDecision === 'SPLIT_SCREEN' ? 'split' : 'pip');
+    const style = broll.overlay_style;
+    const validStyle = style === 'pip' || style === 'split' || style === 'full';
+    const legacy = validStyle && !broll.overlay_style_source;
+    const explicit = validStyle && broll.overlay_style_source === 'explicit';
+    const compositionSplit = !explicit && !legacy && visualDecision === 'SPLIT_SCREEN';
+    const placement = explicit || legacy ? style : compositionSplit ? 'split' : 'pip';
+    const layoutSource = explicit ? 'explicit' : legacy ? 'legacy' : compositionSplit ? 'composition'
+      : broll.overlay_style_source === 'director_default' && style === 'pip' ? 'director_default' : 'safe_default';
     const offset = Math.max(0, broll.startOffset ?? 0);
     const layerStart = Math.max(startAfterLock, start + offset);
     const faceCap = placement === 'full' && scene.talking_head_framing?.is_talking_head &&
@@ -914,6 +922,23 @@ export function resolveExternalVisualLayers(
     else if (!evidence && profile?.suppressedElements?.includes('GENERIC_BROLL')) reason = 'Generic B-roll suppressed by composition profile.';
     else if (sameAsset(brollRefs, treatmentRef)) reason = 'Same asset is represented by the approved treatment.';
     const decision = add('broll', brollRefs, placement, layerStart, layerEnd, 0, reason);
+    decision.layoutSource = layoutSource;
+    if (decision.render && placement === 'split' && !legacy) {
+      const caption = scene.spatial_analysis?.reservedCaptionRegion;
+      const headline = headlineReservation && layerStart < headlineReservation.endTimeSec ? headlineReservation.bounds : undefined;
+      const top = headline && headline.height > 0 ? headline.y + headline.height : 0;
+      const bottom = caption && caption.height > 0 ? caption.y : 100;
+      if (!Number.isFinite(top) || !Number.isFinite(bottom) || top < 0 || bottom > 100 || bottom <= top ||
+          !Number.isFinite(layerStart) || !Number.isFinite(layerEnd) || layerEnd <= layerStart || layerEnd > scene.end) {
+        decision.render = false;
+        decision.suppressionReason = 'EXTERNAL_SPLIT_NO_SAFE_BOUNDS';
+      } else {
+        const presenterBounds = { x: 0, y: top, width: 50, height: bottom - top };
+        const mediaBounds = { ...presenterBounds, x: 50 };
+        decision.splitLayout = { presenterBounds, mediaBounds };
+        decision.spatialAnchor = mediaBounds;
+      }
+    }
     brollRepresentsEvidence = decision.render && layerEnd > layerStart && sameAsset(brollRefs, evidence?.userAssetUrl);
   }
   if (evidence && evidence.type !== 'NONE') {

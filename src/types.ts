@@ -255,6 +255,7 @@ export interface BRollItem {
   mediaType?: 'video' | 'image';
   visual_intent?: VisualIntent;
   overlay_style?: 'full' | 'pip' | 'split';
+  overlay_style_source?: 'explicit' | 'director_default';
   opacity?: number;
   startOffset?: number;
   duration?: number;
@@ -728,7 +729,14 @@ export interface UnifiedVisualLayerDecision {
   alternativesEvaluated?: VisualAlternativeEvaluation[];
 }
 
+export interface ExternalSplitLayout {
+  presenterBounds: NormalizedRect;
+  mediaBounds: NormalizedRect;
+}
+
 export interface ExternalVisualLayerDecision {
+  layoutSource?: 'explicit' | 'composition' | 'director_default' | 'safe_default' | 'legacy';
+  splitLayout?: ExternalSplitLayout;
   source: 'broll' | 'evidence';
   render: boolean;
   suppressionReason?: string;

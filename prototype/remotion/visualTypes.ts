@@ -20,6 +20,7 @@ export type VisualLayer = {
 export type Treatment = VisualLayer & { params: AnyTreatmentParams; layout?: ProgrammaticVisualLayout; asset?: Asset; variant?: VisualVariant; maxAnimationScale?: number };
 export type InternalLayer = VisualLayer & { format: 'typography' | 'motion_graphic' | 'data_card'; text: string; maxAnimationScale?: number };
 export type ExternalLayer = VisualLayer & {
+  splitLayout?: import('../../src/types').ExternalSplitLayout;
   asset: Asset; fit: 'cover' | 'contain'; opacity: number; transition?: 'fade' | 'zoom_in' | 'slide_left';
   title?: string; subtitle?: string; badge?: string; metric?: string; mediaStart?: number;
 };

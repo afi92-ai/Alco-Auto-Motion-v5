@@ -497,6 +497,10 @@ export function buildFinalSceneRenderContract(
         treatmentRender && unified.selectedTreatment && 'assetUrl' in unified.selectedTreatment.params
           ? unified.selectedTreatment.params.assetUrl : undefined,
         holdEnd, isEvidenceHoldActive(evaluationScene, cleanScene.start), assetIdentities,
+        headlineRender && headlineDecision.spatialAnchor ? {
+          bounds: expandRectByScale(headlineDecision.spatialAnchor, headlineDecision.maxAnimationScale || 1.18),
+          endTimeSec: Math.min(cleanScene.end, cleanScene.start + 2.8),
+        } : undefined,
       ),
     },
     headline: {

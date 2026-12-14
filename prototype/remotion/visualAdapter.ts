@@ -141,16 +141,28 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
         diagnostic(name, ['APPROVED', 'UNSUPPORTED'], 'Approved external placement or asset mapping is unsupported.');
         continue;
       }
+      const pair = layer.splitLayout;
+      const requiresPair = layer.placement === 'split' && layer.layoutSource !== undefined && layer.layoutSource !== 'legacy';
+      if ((requiresPair && !pair) || (pair && (layer.placement !== 'split' ||
+          !validAnchor(pair.presenterBounds) || !validAnchor(pair.mediaBounds) ||
+          pair.presenterBounds.x !== 0 || pair.presenterBounds.width !== 50 ||
+          pair.mediaBounds.x !== 50 || pair.mediaBounds.width !== 50 ||
+          pair.presenterBounds.y !== pair.mediaBounds.y || pair.presenterBounds.height !== pair.mediaBounds.height ||
+          !validAnchor(layer.spatialAnchor) || layer.spatialAnchor.x !== pair.mediaBounds.x || layer.spatialAnchor.y !== pair.mediaBounds.y ||
+          layer.spatialAnchor.width !== pair.mediaBounds.width || layer.spatialAnchor.height !== pair.mediaBounds.height))) {
+        diagnostic(name, ['APPROVED', 'UNSUPPORTED'], 'EXTERNAL_SPLIT_INVALID_BOUNDS');
+        continue;
+      }
       const asset = layer.assetRefs.map(assetAt).find((candidate) =>
         candidate && (!isBroll || !broll?.mediaType || candidate.kind === broll.mediaType));
-      const window = makeWindow(layer.startTimeSec, layer.endTimeSec, layer.spatialAnchor, layer.placement, layer.priority);
+      const window = makeWindow(layer.startTimeSec, layer.endTimeSec, pair?.mediaBounds ?? layer.spatialAnchor, layer.placement, layer.priority);
       if (!asset) {
         diagnostic(name, ['APPROVED', 'SUPPORTED', 'MISSING_ASSET'], 'Approved asset is unavailable or its media type differs.');
       } else if (!window) {
         diagnostic(name, ['APPROVED', 'SUPPORTED'], 'Approved external anchor or interval cannot be scheduled.', asset.identity);
       } else {
         external.push(isBroll ? {
-          ...window, asset, fit: 'cover', opacity: Math.max(0, Math.min(1, broll?.opacity ?? 1)),
+          ...window, asset, splitLayout: pair, fit: 'cover', opacity: Math.max(0, Math.min(1, broll?.opacity ?? 1)),
           transition: broll?.entryTransition, badge: broll?.badgeTag,
         } : {
           ...window, asset, fit: 'contain', opacity: 1, title: evidence?.title, badge: evidence?.badgeTag,

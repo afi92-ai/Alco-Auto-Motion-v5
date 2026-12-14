@@ -79,15 +79,18 @@ export function AlcoPrototype(props: PrototypeProps) {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const shot = shots?.find(({ from, to }) => frame >= from && frame < to);
-  const time = (shot ? shot.sourceFrom + frame - shot.from : frame) / fps;
+  const sourceIndex = shot ? shot.sourceFrom + frame - shot.from : frame;
+  const time = sourceIndex / fps;
   const focus = props.treatments.find((layer) => layer.params.type === 'TALKING_HEAD_FOCUS' &&
     layer.params.subtleZoom && time >= layer.start && time < layer.end);
   const activeLayout = props.treatments.find((layer) => layer.layout &&
     (layer.layout.mode === 'split' || layer.layout.mode === 'cutaway') && time >= layer.start && time < layer.end)?.layout;
-  const presenter = activeLayout?.presenterBounds;
+  const externalSplit = props.external?.find((layer) => layer.splitLayout &&
+    sourceIndex >= sourceFrame(layer.start, fps) && sourceIndex < sourceFrame(layer.end, fps))?.splitLayout;
+  const presenter = activeLayout ? activeLayout.presenterBounds : externalSplit?.presenterBounds;
   const videoStyle: React.CSSProperties = { width: '100%', height: '100%', objectFit: 'cover',
     ...(shot ? cameraStyle(shot.scene, time, focus) : {}) };
-  const sourceStyle: React.CSSProperties = activeLayout?.mode === 'split' && presenter
+  const sourceStyle: React.CSSProperties = presenter && (activeLayout?.mode === 'split' || !activeLayout && externalSplit)
     ? { ...box(presenter), objectFit: 'contain' }
     : activeLayout?.mode === 'cutaway' ? { ...videoStyle, opacity: 0 } : videoStyle;
   const active = ({ start, end }: { start: number; end: number }) => time >= start && time < end;

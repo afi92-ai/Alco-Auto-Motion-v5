@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import type { SceneEditPlan } from '../../src/types';
+import { attachFinalSceneRenderContract, resolveProjectVisualContracts } from '../../src/engine/renderContract';
+import { resolveExternalVisualLayers } from '../../src/engine/sceneCompositionEngine';
+import { adaptSnapshot } from './contract';
+import type { AssetMap } from './visualTypes';
+
+const scene = (visualDecision: SceneEditPlan['visualDecision'], broll: Partial<SceneEditPlan['broll'] & object> = {}) => ({
+  id: 1, start: 0, end: 2, role: 'explanation', motion: 'normal', motion_scale: 1,
+  caption: 'Caption fixture.', caption_mode: 'verbatim', typographyMode: 'NONE', visualDecision,
+  broll: { sourceUrl: 'fixture.mp4', mediaType: 'video', startOffset: 0.5, duration: 1, ...broll },
+} as SceneEditPlan);
+const resolve = (value: SceneEditPlan) => resolveExternalVisualLayers(value, undefined, 2, false)[0];
+assert.equal(resolve(scene('SPLIT_SCREEN', { overlay_style: 'pip', overlay_style_source: 'explicit' })).placement, 'pip');
+assert.equal(resolve(scene('BROLL', { overlay_style: 'split', overlay_style_source: 'explicit' })).placement, 'split');
+assert.equal(resolve(scene('SPLIT_SCREEN', { overlay_style: 'pip', overlay_style_source: 'director_default' })).placement, 'split');
+assert.equal(resolve(scene('BROLL')).placement, 'pip');
+assert.equal(resolve(scene('SPLIT_SCREEN', { overlay_style: 'pip' })).placement, 'pip');
+assert.equal(resolve(scene('BROLL', { overlay_style: 'split' })).placement, 'split');
+assert.equal(resolve(scene('BROLL', { overlay_style: 'split' })).splitLayout, undefined);
+assert.deepEqual(resolve(scene('BROLL', { overlay_style: 'full', overlay_style_source: 'explicit' })).spatialAnchor,
+  { x: 0, y: 0, width: 100, height: 100 });
+const broken = scene('SPLIT_SCREEN', { overlay_style: 'pip', overlay_style_source: 'director_default' });
+broken.spatial_analysis = { reservedCaptionRegion: { x: 0, y: 0, width: 100, height: 30 } } as SceneEditPlan['spatial_analysis'];
+assert.equal(resolve(broken).render, false);
+assert.equal(resolve(broken).suppressionReason, 'EXTERNAL_SPLIT_NO_SAFE_BOUNDS');
+
+export function layoutFixture(mode: 'pip' | 'split' | 'full' | 'cutaway', sourceUrl: string, assetUrl: string) {
+  const raw = scene(mode === 'split' ? 'SPLIT_SCREEN' : 'BROLL', {
+    overlay_style: mode === 'full' ? 'full' : 'pip',
+    overlay_style_source: mode === 'pip' || mode === 'full' ? 'explicit' : 'director_default',
+  });
+  if (mode === 'cutaway') raw.broll = null;
+  const [attached] = resolveProjectVisualContracts([raw]);
+  const contract = attached.finalRenderContract!;
+  const assets: AssetMap = { 'fixture.mp4': { url: assetUrl, identity: 'fixture', kind: 'video', width: 200, height: 200, duration: 2 } };
+  const props = adaptSnapshot([attached], sourceUrl, 'Layout fixture', true, assets);
+  if (mode === 'cutaway') {
+    props.treatments.push({
+      start: 0.5, end: 1.5, anchor: { x: 25, y: 20, width: 50, height: 40 }, placement: 'center',
+      params: { type: 'KEYWORD_POP', duration: 1, mainWord: 'CUTAWAY' },
+      layout: { mode: 'cutaway', presenterBounds: null, visualBounds: { x: 25, y: 20, width: 50, height: 40 },
+        metrics: { fontSize: 24, lineHeight: 30, padding: 8, minDurationSec: 0.8 } },
+    });
+  }
+  return { attached, contract, props, assets };
+}
+const { attached, contract, props, assets } = layoutFixture('split', 'source.mp4', 'asset.mp4');
+const paired = contract.evidence!.externalLayers![0];
+assert.equal(paired.layoutSource, 'composition');
+assert.ok(paired.splitLayout);
+assert.equal(paired.splitLayout.presenterBounds.x, 0);
+assert.equal(paired.splitLayout.presenterBounds.width, 50);
+assert.equal(paired.splitLayout.mediaBounds.x, 50);
+assert.equal(paired.splitLayout.mediaBounds.width, 50);
+assert.ok(paired.splitLayout.mediaBounds.y + paired.splitLayout.mediaBounds.height <= contract.captions!.reservedRegion!.y);
+assert.deepEqual(props.external?.[0]?.splitLayout, paired.splitLayout);
+assert.deepEqual(props.diagnostics?.find((entry) => entry.layer === 'B-roll')?.outputFrames, [{ from: 12, to: 36 }]);
+
+const legacy = attachFinalSceneRenderContract(scene('SPLIT_SCREEN', { overlay_style: 'pip' }), 0);
+const [loaded] = resolveProjectVisualContracts([legacy]);
+assert.equal(loaded.finalRenderContract?.evidence?.externalLayers?.[0]?.placement, 'pip');
+assert.equal(resolveProjectVisualContracts([loaded])[0], loaded);
+assert.equal(adaptSnapshot([loaded], 'source.mp4', 'legacy', true, assets).external?.[0]?.placement, 'pip');
+paired.splitLayout.presenterBounds.x = 20;
+const rejected = adaptSnapshot([attached], 'source.mp4', 'rejected', true, assets);
+assert.equal(rejected.external?.length, 0);
+const reason = rejected.diagnostics?.find((entry) => entry.layer === 'B-roll');
+assert.equal(reason?.reason, 'EXTERNAL_SPLIT_INVALID_BOUNDS');
+assert.ok(!reason?.states.includes('SCHEDULED'));
+console.log('External layout precedence, legacy loading, paired bounds and frame scheduling passed.');
