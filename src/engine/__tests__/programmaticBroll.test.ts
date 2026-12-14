@@ -80,7 +80,7 @@ console.log('Programmatic B-roll contract, scheduling, safety and asset classifi
 
 const trace = (scene: SceneEditPlan) => resolveUnifiedVisualLayersDecision(scene).visualLayers
   .find(layer => layer.source === 'internal_broll_format')?.diagnostics;
-const tooLong = { ...problem, caption: 'Tiap coba kok ujung-ujungnya malah buang waktu dan uang doang ya, frustrasi banget.',
+const tooLong = { ...problem, caption: 'Tiap coba kok ujung-ujungnya malah buang waktu dan uang doang ya sampai prosesnya berulang terus.',
   aiCreativeIntent: { restraintRecommended: true } };
 const empty = trace(tooLong);
 assert.equal(empty?.content.failure, 'VERBATIM_PHRASE_TOO_LONG');
@@ -94,7 +94,33 @@ assert.equal(duplicate.visualLayers.find(layer => layer.source === 'internal_bro
   'DUPLICATE_UPPER_TEXT_WITH_HEADLINE');
 assert.equal(trace(invalidSpatial)?.suppression?.stage, 'SPATIAL');
 assert.equal(trace({ ...problem, headline: 'Editorial headline' })?.content.source, 'EDITORIAL_HEADLINE');
-const suppressed = attachFinalSceneRenderContract(tooLong, 0);
+const sceneTwoCaption = 'Tiap coba kok ujung-ujungnya malah buang waktu dan uang doang ya, frustrasi banget.';
+const sceneTwo = { ...tooLong, caption: sceneTwoCaption };
+const extracted = resolveUnifiedVisualLayersDecision(sceneTwo);
+assert.equal(extracted.internalVisualLayer.content, 'Tiap coba kok ujung-ujungnya malah buang waktu dan uang doang ya');
+assert.ok(sceneTwoCaption.includes(extracted.internalVisualLayer.content!));
+assert.equal(trace(sceneTwo)?.content.source, 'VERBATIM_CAPTION');
+assert.equal(trace(sceneTwo)?.content.sourceRef, 'caption');
+assert.equal(trace(sceneTwo)?.content.status, 'RESOLVED');
+assert.equal(extracted.internalVisualLayer.render, false);
+assert.equal(extracted.internalVisualLayer.suppressionReason, 'CREATIVE_RESTRAINT');
+
+const shorter = 'Periksa hasilnya';
+const longer = 'Gunakan catatan untuk memeriksa alur kerja tim';
+for (const separator of [',', ';', '—', '–']) {
+  const caption = shorter + separator + ' ' + longer + separator + ' Ulangi proses dengan data lain.';
+  const result = resolveUnifiedVisualLayersDecision({ ...problem, caption });
+  assert.equal(result.internalVisualLayer.content, longer);
+  assert.equal(result.internalVisualLayer.render, true, result.internalVisualLayer.reason);
+}
+const nonVerbatim = { ...sceneTwo, caption_mode: 'punchy' as const };
+assert.equal(trace(nonVerbatim)?.content.status, 'EMPTY');
+const numericLong = fixture('proof', 'proof', 'Waktu turun 25%, dan catatan penggunaan sebelumnya masih perlu ditinjau oleh tim yang bertugas.');
+assert.equal(trace(numericLong)?.content.failure, 'VERBATIM_PHRASE_TOO_LONG');
+assert.equal(trace(fixture('proof', 'proof', 'Waktu turun 25%.'))?.content.status, 'RESOLVED');
+console.log('Verbatim clause fallback and guardrail regression passed.');
+
+const suppressed = attachFinalSceneRenderContract(sceneTwo, 0);
 suppressed.finalRenderContract!.visualContextFingerprint = 'fixture';
 const suppressedProps = adaptSnapshot([suppressed], 'source.mp4', 'test', true);
 const suppressedDiagnostic = suppressedProps.diagnostics?.find(layer => layer.layer === 'internal:motion_graphic');

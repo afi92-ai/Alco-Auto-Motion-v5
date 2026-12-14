@@ -1535,6 +1535,24 @@ export function getHeadlineCompositionDecision(
   };
 }
 
+function findVerbatimClause(caption: string): string {
+  let best = '';
+  for (const sentence of caption.trim().split(/(?<=[.!?])\s+/)) {
+    let start = 0;
+    for (const boundary of sentence.matchAll(/[,;—–]|$/g)) {
+      const end = boundary.index!;
+      // Keep grouped/decimal numbers and numeric ranges intact.
+      if (boundary[0] && boundary[0] !== ';' &&
+          /\d\s*$/.test(sentence.slice(0, end)) && /^\s*\d/.test(sentence.slice(end + 1))) continue;
+      const clause = sentence.slice(start, end).trim();
+      start = end + 1;
+      if (clause.length > best.length && clause.length <= 72 &&
+          (clause.match(/\p{L}+/gu)?.length ?? 0) >= 2) best = clause;
+    }
+  }
+  return best;
+}
+
 function getInternalLayerContent(scene: Partial<SceneEditPlan>, format: string) {
   const explicit = isContentBearingInternalBroll(format, scene);
   const caption = scene.caption ?? '';
@@ -1565,7 +1583,10 @@ function getInternalLayerContent(scene: Partial<SceneEditPlan>, format: string) 
     ? 'EDITORIAL_EMPHASIS' : 'EDITORIAL_HEADLINE', editorial?.ref);
   const text = explicit ? phrases.find((phrase) => phrase.length <= 72) ?? '' : '';
   if (text) return describe(text, 'VERBATIM_CAPTION', 'caption');
-  if (explicit && phrases.some((phrase) => phrase.length > 72)) return describe('', 'VERBATIM_CAPTION', 'caption', 'VERBATIM_PHRASE_TOO_LONG');
+  if (explicit && phrases.some((phrase) => phrase.length > 72)) {
+    const clause = format === 'data_card' ? '' : findVerbatimClause(caption);
+    return describe(clause, 'VERBATIM_CAPTION', 'caption', clause ? undefined : 'VERBATIM_PHRASE_TOO_LONG');
+  }
   return describe('', 'NONE', undefined, explicit ? 'NO_ELIGIBLE_SOURCE_TEXT' : 'NO_EDITORIAL_CONTENT');
 }
 
