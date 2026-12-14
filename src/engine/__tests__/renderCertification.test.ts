@@ -347,18 +347,25 @@ export function runTests() {
   }
 
   // -------------------------------------------------------------------------
-  // TEST 9: Invalid caption timing -> ERROR
+  // TEST 9: Actual word extends beyond the scene -> BLOCKING
   // -------------------------------------------------------------------------
-  console.log('\n--- Test 9: Invalid Caption Timing ---');
+  console.log('\n--- Test 9: Actual Word Timing Outside Scene ---');
   {
     const s1 = createMockScene({
       id: 1,
       start: 0,
       end: 2.0,
+      caption: 'Test',
+      word_timings_source: 'actual_word',
+      word_timing_origin: 0,
       word_timings: [
-        { word: 'Test', startOffset: 5.0, endOffset: 6.0, isHighlight: false }, // Exceeds 2s scene
+        { word: 'Test', startOffset: 1.5, endOffset: 2.1, isHighlight: false },
       ],
     });
+
+    delete s1.speech_start;
+    delete s1.speech_end;
+    delete s1.speech_duration;
 
     const project: Partial<AlcoEditingProject> = {
       total_duration: 2.0,
@@ -368,7 +375,10 @@ export function runTests() {
     const report = runRenderCertification(project);
     const captionIssue = report.issues.find((i) => i.code === 'CAPTION_TIMING_INVALID');
     assert(captionIssue !== undefined, 'TEST 9.1: Caption timing issue detected');
-    assert(captionIssue?.severity === 'ERROR', 'TEST 9.2: Issue severity is ERROR');
+    assert(captionIssue?.severity === 'BLOCKING', 'TEST 9.2: Issue severity is BLOCKING');
+    assert(captionIssue?.sceneId === s1.id, 'TEST 9.3: Issue belongs to the expected scene');
+    assert(captionIssue?.message.includes('Actual word timing conflicts with the scene boundary') === true,
+      'TEST 9.4: Issue identifies the actual word timing conflict with the scene boundary');
   }
 
   // -------------------------------------------------------------------------
