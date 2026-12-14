@@ -883,6 +883,7 @@ export function resolveExternalVisualLayers(
   evidenceHoldActive: boolean,
   assetIdentities?: ReadonlyMap<string, string>,
   headlineReservation?: { bounds: NormalizedRect; endTimeSec: number },
+  occupiedVisuals: readonly { startTimeSec: number; endTimeSec: number }[] = [],
 ): ExternalVisualLayerDecision[] {
   const layers: ExternalVisualLayerDecision[] = [];
   const { broll, visual_evidence: evidence, start, visualDecision } = scene;
@@ -928,10 +929,16 @@ export function resolveExternalVisualLayers(
       const headline = headlineReservation && layerStart < headlineReservation.endTimeSec ? headlineReservation.bounds : undefined;
       const top = headline && headline.height > 0 ? headline.y + headline.height : 0;
       const bottom = caption && caption.height > 0 ? caption.y : 100;
-      if (!Number.isFinite(top) || !Number.isFinite(bottom) || top < 0 || bottom > 100 || bottom <= top ||
+      const head = scene.spatial_analysis?.headProtectedRegion;
+      // With contain, the complete source stays visible. Do not squeeze it into a
+      // corridor shorter than the existing estimated head protection region.
+      const headFits = !head || (Number.isFinite(head.height) && bottom - top >= head.height);
+      const occupied = occupiedVisuals.some((window) => layerStart < window.endTimeSec && window.startTimeSec < layerEnd);
+      if (occupied || !headFits || !Number.isFinite(top) || !Number.isFinite(bottom) || top < 0 || bottom > 100 || bottom <= top ||
           !Number.isFinite(layerStart) || !Number.isFinite(layerEnd) || layerEnd <= layerStart || layerEnd > scene.end) {
         decision.render = false;
-        decision.suppressionReason = 'EXTERNAL_SPLIT_NO_SAFE_BOUNDS';
+        decision.suppressionReason = occupied ? 'EXTERNAL_SPLIT_VISUAL_OCCUPANCY' :
+          !headFits ? 'EXTERNAL_SPLIT_PRESENTER_CLEARANCE' : 'EXTERNAL_SPLIT_NO_SAFE_BOUNDS';
       } else {
         const presenterBounds = { x: 0, y: top, width: 50, height: bottom - top };
         const mediaBounds = { ...presenterBounds, x: 50 };

@@ -91,7 +91,7 @@ export function AlcoPrototype(props: PrototypeProps) {
   const videoStyle: React.CSSProperties = { width: '100%', height: '100%', objectFit: 'cover',
     ...(shot ? cameraStyle(shot.scene, time, focus) : {}) };
   const sourceStyle: React.CSSProperties = presenter && (activeLayout?.mode === 'split' || !activeLayout && externalSplit)
-    ? { ...box(presenter), objectFit: 'contain' }
+    ? { ...box(presenter), objectFit: 'contain', ...(externalSplit && !activeLayout ? { filter: videoStyle.filter } : {}) }
     : activeLayout?.mode === 'cutaway' ? { ...videoStyle, opacity: 0 } : videoStyle;
   const active = ({ start, end }: { start: number; end: number }) => time >= start && time < end;
   const caption = captions.find(active);

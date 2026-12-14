@@ -25,6 +25,18 @@ broken.spatial_analysis = { reservedCaptionRegion: { x: 0, y: 0, width: 100, hei
 assert.equal(resolve(broken).render, false);
 assert.equal(resolve(broken).suppressionReason, 'EXTERNAL_SPLIT_NO_SAFE_BOUNDS');
 
+const protectedSplit = scene('SPLIT_SCREEN', { overlay_style_source: 'director_default' });
+protectedSplit.spatial_analysis = {
+  reservedCaptionRegion: { x: 0, y: 30, width: 100, height: 20 },
+  headProtectedRegion: { x: 25, y: 10, width: 50, height: 40 },
+} as SceneEditPlan['spatial_analysis'];
+assert.equal(resolve(protectedSplit).suppressionReason, 'EXTERNAL_SPLIT_PRESENTER_CLEARANCE');
+const splitScene = scene('SPLIT_SCREEN', { overlay_style_source: 'director_default' });
+const withOccupancy = (startTimeSec: number, endTimeSec: number) =>
+  resolveExternalVisualLayers(splitScene, undefined, 2, false, undefined, undefined, [{ startTimeSec, endTimeSec }])[0];
+assert.equal(withOccupancy(1, 2).suppressionReason, 'EXTERNAL_SPLIT_VISUAL_OCCUPANCY');
+assert.equal(withOccupancy(1.5, 2).render, true);
+
 export function layoutFixture(mode: 'pip' | 'split' | 'full' | 'cutaway', sourceUrl: string, assetUrl: string) {
   const raw = scene(mode === 'split' ? 'SPLIT_SCREEN' : 'BROLL', {
     overlay_style: mode === 'full' ? 'full' : 'pip',

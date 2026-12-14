@@ -501,6 +501,9 @@ export function buildFinalSceneRenderContract(
           bounds: expandRectByScale(headlineDecision.spatialAnchor, headlineDecision.maxAnimationScale || 1.18),
           endTimeSec: Math.min(cleanScene.end, cleanScene.start + 2.8),
         } : undefined,
+        unified.visualLayers.filter((layer) => layer.render &&
+          ((treatmentRender && layer.id === unified.selectedTreatmentId) ||
+           (internalRender && layer.id === internalDecision.layerId))),
       ),
     },
     headline: {
