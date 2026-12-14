@@ -69,6 +69,29 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
   const aiIntent = ctx.aiCreativeIntent;
   const representation = aiIntent?.visualRepresentation;
   const aiFamily = aiIntent?.treatmentFamilySuggestion;
+  const keyword = textUpper.match(/\b(?:DISKON|PENAWARAN|HARGA|PRODUK|PROMO|PROMOSI|OFFER|BELI|INVESTASI)\b/)?.[0];
+  const branch = aiFamily === 'PRODUCT' ? 'AI_PRODUCT' : adRole === 'offer' || visualPurpose === 'OFFER' ? 'EXPLICIT_OFFER'
+    : keyword && role === 'solution' ? 'KEYWORD' : 'NONE';
+  const verifiedAsset = resolution.status === 'EXACT_EVIDENCE' && resolution.resolvedAsset?.type === 'product' &&
+    resolution.resolvedAsset.url ? resolution.resolvedAsset : undefined;
+  const verifiedName = verifiedAsset?.label?.trim() || verifiedAsset?.name?.trim();
+  const productName = productContent.productName || verifiedName;
+  const diagramOrDemo = aiFamily === 'DIAGRAM' || visualPurpose === 'DEMO' ||
+    ['PROCESS_ANIMATION', 'RELATIONSHIP_DIAGRAM', 'CONCEPTUAL_ILLUSTRATION'].includes(representation ?? '');
+  const concreteOffer = Boolean(verifiedName || productContent.offerPrice || productContent.badge?.startsWith('DISKON '));
+  const productReason = branch === 'NONE' ? 'NO_COMMERCIAL_SIGNAL'
+    : branch === 'KEYWORD' && (diagramOrDemo || !concreteOffer) ? 'WEAK_COMMERCIAL_KEYWORD'
+    : !productName ? 'UNSUPPORTED_PRODUCT_NAME' : undefined;
+  const reportProduct = (result: 'GENERATED' | 'REJECTED' | 'NOT_EVALUATED', reason?: string) => ctx.onProductRouting?.({
+    role, adRole, visualPurpose, treatmentFamilySuggestion: aiFamily, branch, keyword,
+    provenance: productContent.productName ? 'TRANSCRIPT' : verifiedName ? 'VERIFIED_ASSET' : 'NONE',
+    validProductContent: Boolean(productName),
+    confidence: { process: processContent.confidence, network: networkContent.confidence, timeline: timelineContent.confidence },
+    result, reason,
+  });
+  reportProduct(productReason ? 'REJECTED' : 'NOT_EVALUATED', productReason);
+  const productParams = () => buildProductCardParams(ctx, { ...productContent, productName: productName ?? null },
+    { assetUrl: verifiedAsset?.url });
   const aiVisualNeed = aiIntent?.visualNeed;
   const aiWantsCleanTalkingHead =
     representation === 'CLEAN_TALKING_HEAD' ||
@@ -217,15 +240,16 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
     };
   }
 
-  if (aiFamily === 'PRODUCT') {
+  if (branch === 'AI_PRODUCT' && !productReason) {
+    reportProduct('GENERATED');
     yield {
       family: 'PRODUCT_SHOWCASE',
       template: 'PRODUCT_CARD',
       duration: Math.min(duration, 3.2),
-      params: buildProductCardParams(ctx, productContent),
+      params: productParams(),
       rationale: `AI Creative Intent accepted as product focus: ${aiIntent?.rationale || 'AI requested product/showcase focus.'}`,
       sourceDirective: directive,
-      evidenceResolved: resolution.status === 'EXACT_EVIDENCE',
+      evidenceResolved: Boolean(verifiedAsset),
       requiresHold: true,
       placement: 'UPPER_THIRD',
     };
@@ -262,19 +286,16 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
   }
 
   // 3. COMMERCIAL OFFER / PRODUCT
-  if (
-    adRole === 'offer' ||
-    visualPurpose === 'OFFER' ||
-    (/DISKON|PENAWARAN|HARGA|PRODUK|PROMO|OFFER|BELI|INVESTASI/i.test(textUpper) && role === 'solution')
-  ) {
+  if ((branch === 'EXPLICIT_OFFER' || branch === 'KEYWORD') && !productReason) {
+    reportProduct('GENERATED');
     yield {
       family: 'PRODUCT_SHOWCASE',
       template: 'PRODUCT_CARD',
       duration: Math.min(duration, 3.2),
-      params: buildProductCardParams(ctx, productContent),
+      params: productParams(),
       rationale: 'Commercial offer moment detected: deploying structured product showcase card.',
       sourceDirective: directive,
-      evidenceResolved: resolution.status === 'EXACT_EVIDENCE',
+      evidenceResolved: Boolean(verifiedAsset),
       requiresHold: true,
       placement: 'UPPER_THIRD',
     };

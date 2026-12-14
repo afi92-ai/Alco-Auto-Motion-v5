@@ -14,7 +14,7 @@ import {
   extractClaimContent,
   extractNetworkContent,
 } from './contentExtractor';
-import { routeVisualTreatment } from './router';
+import { routeVisualTreatment, routeVisualTreatmentCandidates } from './router';
 import { RouteTreatmentContext, TreatmentTemplateType } from './types';
 import { getSafeArea, getPlacementRect, getResponsiveCardSize, PlacementType } from './layout';
 import { buildIntelligentEditPlan } from '../engine';
@@ -743,6 +743,35 @@ export function runVisualTreatmentTests() {
     'Test N3.2: Production pipeline history active - no card treatment repeats 3 consecutive times',
     sceneTreatments
   );
+
+  const diagram = createMockContext({
+    role: 'solution', adRole: 'solution', visualPurpose: 'DEMO', preferredVisual: 'DIAGRAM',
+    emphasisTarget: 'Solution', duration: 5,
+    transcript: 'ALCO ekosistem ini benar-benar anti bingung, ada panduan langkah demi langkah dari ide sampai promosi,',
+    aiCreativeIntent: { treatmentFamilySuggestion: 'DIAGRAM', visualNeed: 'STRUCTURED_VISUAL' },
+  });
+  const diagnostic: NonNullable<RouteTreatmentContext['onProductRouting']> = (result) => {
+    assert(result.keyword === 'PROMOSI' && result.reason === 'WEAK_COMMERCIAL_KEYWORD' &&
+      result.confidence.process === 0 && !result.validProductContent, 'Phase 2B: exact Scene 4 routing diagnostic');
+  };
+  const diagramPlans = routeVisualTreatmentCandidates({ ...diagram, onProductRouting: diagnostic });
+  assert(!diagramPlans.some(p => ['PRODUCT_CARD', 'ARROW_FLOW', 'PROCESS_STEPS', 'ICON_NETWORK', 'TIMELINE'].includes(p.template)),
+    'Phase 2B: process range produces neither a false offer nor invented steps');
+  const flow = routeVisualTreatmentCandidates({ ...diagram, transcript: 'Langkah 1: riset, langkah 2: desain, langkah 3: uji' });
+  assert(flow.some(p => ['ARROW_FLOW', 'PROCESS_STEPS'].includes(p.template)), 'Phase 2B: numbered steps produce a diagram');
+  const offer = createMockContext({ role: 'solution', adRole: 'offer', visualPurpose: 'OFFER',
+    transcript: 'Promo diskon 30% untuk produk X' });
+  const valid = routeVisualTreatment(offer);
+  assert(valid.params.type === 'PRODUCT_CARD' && valid.params.productName === 'X' && valid.params.badge === 'DISKON 30%',
+    'Phase 2B: actual offer preserves grounded product and discount');
+  assert(!routeVisualTreatmentCandidates({ ...offer, transcript: 'Promo hari ini', emphasisTarget: 'Solution' }).some(p => p.template === 'PRODUCT_CARD'),
+    'Phase 2B: explicit but unnamed offer does not fabricate a product');
+  const product = createMockContext({ transcript: 'Produk X tersedia.', aiCreativeIntent: { treatmentFamilySuggestion: 'PRODUCT' } });
+  assert(routeVisualTreatment(product).template === 'PRODUCT_CARD', 'Phase 2B: valid PRODUCT intent remains functional');
+  const authenticated = routeVisualTreatmentCandidates({ ...product, transcript: 'Lihat detailnya.',
+    resolution: { status: 'EXACT_EVIDENCE', resolvedAsset: { id: 'fixture', type: 'product', name: 'Produk X', url: 'asset.jpg' }, confidence: 1, reason: 'fixture' } })[0];
+  assert(authenticated?.params.type === 'PRODUCT_CARD' && authenticated.params.assetUrl === 'asset.jpg' && authenticated.evidenceResolved,
+    'Phase 2B: verified product evidence keeps its asset and priority');
 
   console.log(`\nTEST SUMMARY: ${passed} passed, ${failed} failed.`);
   return { passed, failed };

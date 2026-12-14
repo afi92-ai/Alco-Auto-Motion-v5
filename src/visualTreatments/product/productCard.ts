@@ -10,8 +10,8 @@ export function buildProductCardParams(
   return {
     type: 'PRODUCT_CARD',
     duration: Math.min(ctx.duration, 3.2),
-    productName: extracted?.productName || ctx.emphasisTarget || 'PRODUK REKOMENDASI',
-    badge: extracted?.badge || 'PENAWARAN',
+    productName: extracted?.productName ?? '',
+    badge: extracted?.badge ?? '',
     offerPrice: extracted?.offerPrice || undefined,
     originalPrice: extracted?.originalPrice || undefined,
     features: extracted?.features || [],

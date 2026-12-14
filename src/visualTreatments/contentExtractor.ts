@@ -651,7 +651,16 @@ export function extractCtaContent(transcript: string, emphasisTarget?: string | 
 
 export function extractProductContent(transcript: string, emphasisTarget?: string | null): ExtractedProductContent {
   const text = transcript || '';
-  const textUpper = text.toUpperCase();
+  const emphasis = emphasisTarget?.trim();
+  const normalize = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const named = text.match(/\b(?:produk\s+bernama|produk)\s+(?:"([^"\r\n]+)"|([\p{L}][\p{L}\p{N}-]*))/iu);
+  const bareName = named?.[2];
+  const name = named?.[1] ?? (bareName && (bareName[0] !== bareName[0].toLowerCase() || /\bproduk\s+bernama\b/i.test(named?.[0] ?? ''))
+    ? bareName : undefined);
+  const generic = /^(?:solution|solusi|produk|product|penawaran|promo|promosi|ini|itu|kami|yang|digital|baru|dengan|untuk|dan|dari)\b/i;
+  const grounded = emphasis && normalize(emphasis) && !generic.test(emphasis) &&
+    (' ' + normalize(text) + ' ').includes(' ' + normalize(emphasis) + ' ');
+  const productName = grounded ? emphasis : name && !generic.test(name) ? name : null;
 
   // Extract prices if present
   let offerPrice: string | null = null;
@@ -665,21 +674,21 @@ export function extractProductContent(transcript: string, emphasisTarget?: strin
   const discountMatch = text.match(/(?:diskon|potongan|hemat)\s*(\d+%)/i);
   if (discountMatch) {
     badge = `DISKON ${discountMatch[1]}`;
-  } else if (/PROMO|PENAWARAN/i.test(textUpper)) {
+  } else if (/\b(?:PROMO|PENAWARAN)\b/i.test(text)) {
     badge = 'PENAWARAN';
   }
 
   let urgencyText: string | undefined;
-  if (/HARI INI/i.test(textUpper)) urgencyText = 'Khusus Hari Ini';
+  if (/HARI INI/i.test(text)) urgencyText = 'Khusus Hari Ini';
 
   return {
-    productName: emphasisTarget || null,
+    productName,
     badge,
     offerPrice,
     originalPrice: null,
     features: [],
     urgencyText,
-    confidence: offerPrice || badge || emphasisTarget ? 0.75 : 0.2,
+    confidence: offerPrice || badge || productName ? 0.75 : 0.2,
   };
 }
 

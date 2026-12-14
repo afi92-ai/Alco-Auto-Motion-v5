@@ -384,7 +384,9 @@ export function buildIntelligentEditPlan(
     });
 
     // 1.7 Visual Treatment Router & Library (ALCO Auto Motion V5)
+    let productRoutingDiagnostic: SceneEditPlan['productRoutingDiagnostic'];
     const visualTreatmentCandidates = routeVisualTreatmentCandidates({
+      onProductRouting: (diagnostic) => { productRoutingDiagnostic = diagnostic; },
       role,
       adRole: ((analysis[i] as any)?.ad_role as AdRole) || (role as unknown as AdRole),
       visualPurpose: visualEvidenceDirective.visualPurpose,
@@ -572,6 +574,7 @@ export function buildIntelligentEditPlan(
       visual_evidence_resolution: visualEvidenceResolution,
       visual_treatment: visualTreatmentPlan,
       visual_treatment_candidates: visualTreatmentCandidates,
+      productRoutingDiagnostic,
     };
 
     const enrichedScene = enrichSceneWithDecisionEngine(rawScene, i, segments.length, !!(userAssets && userAssets.length > 0), scenes);

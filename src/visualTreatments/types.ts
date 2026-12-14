@@ -357,7 +357,21 @@ export interface VisualTreatmentPlan {
   variant?: VisualVariant;
 }
 
+export interface ProductRoutingDiagnostic {
+  role: ContentRole;
+  adRole?: AdRole;
+  visualPurpose: VisualPurpose;
+  treatmentFamilySuggestion?: AiCreativeIntent['treatmentFamilySuggestion'];
+  branch: 'AI_PRODUCT' | 'EXPLICIT_OFFER' | 'KEYWORD' | 'NONE';
+  keyword?: string;
+  provenance: 'TRANSCRIPT' | 'VERIFIED_ASSET' | 'NONE';
+  validProductContent: boolean;
+  confidence: { process: number; network: number; timeline: number };
+  result: 'GENERATED' | 'REJECTED' | 'NOT_EVALUATED';
+  reason?: string;
+}
 export interface RouteTreatmentContext {
+  onProductRouting?: (diagnostic: ProductRoutingDiagnostic) => void;
   role: ContentRole;
   adRole?: AdRole;
   visualPurpose: VisualPurpose;

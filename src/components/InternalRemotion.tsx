@@ -187,6 +187,7 @@ function captureAttempt(snapshot: AlcoEditingProject) {
       const contract = scene.finalRenderContract;
       return {
         id: scene.id, sourceWindow: { start: scene.start, end: scene.end }, creativeIntent: scene.aiCreativeIntent,
+        productRouting: scene.productRoutingDiagnostic,
         candidates: scene.visual_treatment_candidates ?? (scene.visual_treatment ? [scene.visual_treatment] : []),
         evaluatedAlternatives: contract?.visualLayers,
         selectedCandidate: contract?.visualTreatment,

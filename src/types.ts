@@ -984,6 +984,7 @@ export interface SceneEditPlan {
   // Visual Treatment Router & Library
   visual_treatment?: VisualTreatmentPlan;
   visual_treatment_candidates?: VisualTreatmentPlan[];
+  productRoutingDiagnostic?: import('./visualTreatments/types').ProductRoutingDiagnostic;
   finalRenderContract?: FinalSceneRenderContract;
 }
 
