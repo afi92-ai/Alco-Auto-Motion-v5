@@ -1,3 +1,4 @@
+import { VISUAL_OUTPUT } from '../../src/visualTreatments/layoutMetrics';
 import { buildCaptionChunks, resolveSceneCaptionTiming, validateSceneCaptionTiming } from '../../src/engine/captionEngine';
 import { SFX_CONFIGS } from '../../src/utils/sharedMediaMapping';
 import type { FinalSceneRenderContract, NormalizedRect, SceneEditPlan, SoundEffectType } from '../../src/types';
@@ -6,7 +7,7 @@ import type { VisualScene } from './visualAdapter';
 import { cameraPresets } from './camera';
 import type { AssetMap, ExternalLayer, InternalLayer, LayerDiagnostic, Treatment } from './visualTypes';
 
-export const video = { id: 'AlcoR11', width: 720, height: 1280, fps: 24, durationInFrames: 576 };
+export const video = { id: 'AlcoR11', ...VISUAL_OUTPUT, durationInFrames: 576 };
 export const duration = video.durationInFrames / video.fps;
 export type SnapshotScene = VisualScene & Partial<Pick<SceneEditPlan, 'word_timings' | 'word_timings_source' | 'word_timing_origin' | 'speech_timing_source' | 'caption'>>;
 type Layer = { start: number; end: number; anchor: NormalizedRect; placement: string };
@@ -14,7 +15,7 @@ type Caption = Layer & { lines: { word: string; globalIndex: number }[][]; words
 type Headline = Layer & { text: string; style?: SceneEditPlan['hook_style']; layout?: SceneEditPlan['hook_layout']; maxAnimationScale?: number };
 type MediaSpan = { from: number; to: number; sourceFrom: number };
 type Shot = MediaSpan & { scene: VisualScene };
-type Cue = { name: SoundEffectType; frame: number; frames: number; volume: number };
+type Cue = { name: SoundEffectType; frame: number; frames: number; volume: number; sceneId?: number; sourceFrame?: number };
 export type PrototypeProps = { [key: string]: unknown; sourceUrl: string; label: string; captions: Caption[]; headlines: Headline[]; treatments: Treatment[]; internal?: InternalLayer[]; external?: ExternalLayer[]; diagnostics?: LayerDiagnostic[]; durationInFrames?: number; spans?: MediaSpan[]; shots?: Shot[]; cues?: Cue[]; sfxBase?: string; warnings?: string[] };
 
 export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label: string, activeProject = false, assets: AssetMap = {}): PrototypeProps {
@@ -83,15 +84,15 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
           }
           const cueFrame = from + sourceFrame(cue.at) - sourceFrom;
           const frames = Math.ceil(config.durationMs * video.fps / 1000);
-          if (frames > 0) cues.push({ name: cue.name, frame: cueFrame, frames,
+          if (frames > 0) cues.push({ name: cue.name, frame: cueFrame, frames, sceneId: scene.id, sourceFrame: sourceFrame(cue.at),
             volume: Math.min(1, Math.max(0.35, ((cue.intensity || config.defaultIntensity || 0.45) / 0.75))) });
           else warnings.push('Scene ' + scene.id + ': SFX cue has no playable duration.');
         }
       }
 
     }
-    const trace = (layer: string, state: LayerDiagnostic['states'], reason?: string) =>
-      coreDiagnostics.push({ sceneId: scene.id, layer, states: state, reason, runtime: 'NOT_VERIFIED' });
+    const trace = (layer: string, state: LayerDiagnostic['states'], reason?: string, frames?: LayerDiagnostic['sourceFrames']) =>
+      coreDiagnostics.push({ sceneId: scene.id, layer, states: state, reason, sourceFrames: frames, runtime: 'NOT_VERIFIED' });
     const caption = contract.captions;
     const captionText = activeProject ? scene.caption ?? caption?.caption : caption?.caption;
     if (scene.role !== 'continuation' && caption && caption.render !== false && captionText?.trim()) {
@@ -119,7 +120,12 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
           sourceFrame(resolved.speechStart + chunk.startOffset))) {
         trace('Caption', ['APPROVED', 'SUPPORTED'], 'Caption has no output frame.');
       } else {
-        trace('Caption', ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED']);
+        chunks.forEach((chunk, index) => {
+          const from = sourceFrame(resolved.speechStart + chunk.startOffset);
+          const to = sourceFrame(resolved.speechStart + chunk.endOffset);
+          trace('Caption:' + (index + 1), to > from ? ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED'] : ['APPROVED', 'MAPPED'],
+            to > from ? undefined : 'Caption chunk does not occupy an output frame.', { from, to });
+        });
         props.captions.push(...chunks.map((chunk) => ({
         start: resolved.speechStart + chunk.startOffset,
         end: resolved.speechStart + chunk.endOffset,
@@ -131,6 +137,7 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
       })));
       }
     } else if (caption && (caption.render === false || scene.role === 'continuation')) trace('Caption', ['SUPPRESSED']);
+    else trace('Caption', ['NOT_REQUIRED']);
 
     const headline = contract.headline;
     if (headline?.render) {
@@ -145,7 +152,7 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
         props.headlines.push({ start: headlineStart, end: headlineEnd, text: headline.text, anchor: headline.spatialAnchor,
           placement: headline.spatialPlacement ?? 'upper', style: headline.style, layout: headline.layout,
           maxAnimationScale: headline.maxAnimationScale });
-        trace('Headline', ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED']);
+        trace('Headline', ['APPROVED', 'MAPPED', 'SUPPORTED', 'SCHEDULED'], undefined, { from: sourceFrame(headlineStart), to: sourceFrame(headlineEnd) });
       }
     } else if (headline) trace('Headline', ['SUPPRESSED'], headline.suppressionReason);
   }

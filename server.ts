@@ -1,3 +1,4 @@
+import { CREATIVE_VISUAL_REPRESENTATIONS } from './src/types';
 import { pathToFileURL } from 'node:url';
 import express from 'express';
 import path from 'path';
@@ -1046,6 +1047,8 @@ Your job is to decide creative intent:
 - WHAT deserves attention in each scene?
 - WHY does it deserve attention?
 - Does the scene need an additional visual treatment, or is clean talking-head stronger?
+- Choose visualRepresentation for the focal message: editorial typography, conceptual illustration, process animation, relationship diagram, data visualization, programmatic B-roll, authentic B-roll, evidence, or clean talking head.
+- Structured programmatic visuals may use transcript-supported content without a user asset. Use clean talking head for scenes that need no added visual.
 - What authentic evidence is needed before showing proof?
 - What general treatment family fits the scene?
 - What motion character and editing intensity fit the moment?
@@ -1196,6 +1199,10 @@ Generate the complete editing plan JSON.`;
                   type: Type.OBJECT,
                   properties: {
                     focalMessage: { type: Type.STRING },
+                    visualRepresentation: {
+                      type: Type.STRING,
+                      enum: [...CREATIVE_VISUAL_REPRESENTATIONS],
+                    },
                     typographyIntent: {
                       type: Type.OBJECT,
                       properties: {

@@ -379,7 +379,7 @@ export const EditPlanTab: React.FC<EditPlanTabProps> = ({
           {/* Video Preview Player */}
           {remotionAvailable && <button className="alco-btn alco-btn-secondary" type="button"
             onClick={() => { setIsPlaying(false); setUseRemotion((active) => !active); }}>
-            {useRemotion ? 'Kembali ke preview lama' : 'Preview Remotion internal'}
+            {useRemotion ? 'Tampilan standar' : 'Pratinjau video'}
           </button>}
           {remotionAvailable && useRemotion ? <InternalRemotionPreview
             project={project} videoUrl={videoUrl} currentTime={currentTime} onTime={handleTimeUpdate} /> : <PreviewPlayer

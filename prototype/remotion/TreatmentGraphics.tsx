@@ -2,13 +2,14 @@ import React from 'react';
 import type { AnyTreatmentParams } from '../../src/visualTreatments/types';
 import { AssetMedia } from './VisualMedia';
 import type { Treatment } from './visualTypes';
+import { treatmentLayoutMetrics, VISUAL_OUTPUT } from '../../src/visualTreatments/layoutMetrics';
 
 type MetricParams = Extract<AnyTreatmentParams, { type: 'NUMBER_COUNTER' | 'PERCENTAGE_GROWTH' | 'SIMPLE_BAR_CHART' }>;
 type FlowParams = Extract<AnyTreatmentParams, { type: 'ICON_NETWORK' | 'PROCESS_STEPS' | 'ANIMATED_LIST' | 'ARROW_FLOW' | 'TIMELINE' }>;
 type CopyParams = Extract<AnyTreatmentParams, { type: 'KEYWORD_POP' | 'CLAIM_CARD' | 'BEFORE_AFTER' | 'CTA_ACTION' }>;
 
 const unit = (value: number) => Math.max(0, Math.min(1, value));
-const panel: React.CSSProperties = { width: '92%', maxHeight: '96%', overflow: 'hidden', padding: 12, boxSizing: 'border-box' };
+const panel: React.CSSProperties = { width: '92%', maxHeight: '96%', overflow: 'hidden', padding: treatmentLayoutMetrics().padding, boxSizing: 'border-box' };
 
 function Metrics({ params: p, progress, accent }: { params: MetricParams; progress: number; accent: string }) {
   if (p.type === 'NUMBER_COUNTER') {
@@ -98,8 +99,8 @@ export function TreatmentGraphic({ layer, elapsed, frames, trim }: { layer: Trea
   const p = layer.params;
   const accent = ('accentColor' in p ? p.accentColor : undefined) ?? '#63ddd5';
   const progress = unit(elapsed / Math.min(0.85, (layer.end - layer.start) * 0.7));
-  const boundsW = layer.anchor.width * 7.2;
-  const boundsH = layer.anchor.height * 12.8;
+  const boundsW = layer.anchor.width * VISUAL_OUTPUT.width / 100;
+  const boundsH = layer.anchor.height * VISUAL_OUTPUT.height / 100;
   const mediaFit = layer.asset ? Math.min(boundsW / layer.asset.width, boundsH / layer.asset.height) : 1;
   const mediaW = layer.asset ? 100 * layer.asset.width * mediaFit / boundsW : 100;
   const mediaH = layer.asset ? 100 * layer.asset.height * mediaFit / boundsH : 100;

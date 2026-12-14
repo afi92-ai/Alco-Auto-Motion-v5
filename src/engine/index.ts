@@ -1,3 +1,4 @@
+import { CREATIVE_VISUAL_REPRESENTATIONS } from '../types';
 import {
   AlcoEditingProject,
   ContentAnalysisItem,
@@ -38,7 +39,7 @@ import { enrichSceneWithDecisionEngine } from './decisionEngine';
 import { recordAssetUsage } from './assetMatcher';
 import { directVisualEvidence } from './visualEvidenceDirector';
 import { resolveVisualEvidence } from '../visualTreatments/resolver';
-import { routeVisualTreatment } from '../visualTreatments/router';
+import { routeVisualTreatmentCandidates } from '../visualTreatments/router';
 import { TreatmentTemplateType, TreatmentFamily } from '../visualTreatments/types';
 import { attachFinalSceneRenderContract } from './renderContract';
 
@@ -189,10 +190,13 @@ export function normalizeAiCreativeIntent(raw: any): {
         }
       : undefined;
 
+  const representation = raw.visualRepresentation ?? raw.visual_representation;
   const normalized: AiCreativeIntent = {
-    focalMessage: raw.focalMessage ?? raw.focal_message,
+    focalMessage: typeof (raw.focalMessage ?? raw.focal_message) === 'string'
+      ? raw.focalMessage ?? raw.focal_message : undefined,
     typographyIntent: normalizedTypo,
     visualNeed: raw.visualNeed ?? raw.visual_need,
+    visualRepresentation: CREATIVE_VISUAL_REPRESENTATIONS.find((mode) => mode === representation),
     visualPurpose: raw.visualPurpose ?? raw.visual_purpose,
     restraintRecommended:
       typeof raw.restraintRecommended === 'boolean'
@@ -215,7 +219,7 @@ export function normalizeAiCreativeIntent(raw: any): {
   };
 
   const hasSubstantiveDirection = Boolean(
-    normalized.visualNeed ||
+    normalized.visualNeed || normalized.visualRepresentation ||
       normalized.typographyIntent ||
       normalized.treatmentFamilySuggestion ||
       normalized.motionIntent ||
@@ -380,7 +384,7 @@ export function buildIntelligentEditPlan(
     });
 
     // 1.7 Visual Treatment Router & Library (ALCO Auto Motion V5)
-    const visualTreatmentPlan = routeVisualTreatment({
+    const visualTreatmentCandidates = routeVisualTreatmentCandidates({
       role,
       adRole: ((analysis[i] as any)?.ad_role as AdRole) || (role as unknown as AdRole),
       visualPurpose: visualEvidenceDirective.visualPurpose,
@@ -398,6 +402,8 @@ export function buildIntelligentEditPlan(
       recentFamilies: recentFamilies.slice(-3),
       aiCreativeIntent,
     });
+
+    const visualTreatmentPlan = visualTreatmentCandidates[0];
 
     // Record to rolling visual treatment history
     recentTreatments.push(visualTreatmentPlan.template);
@@ -565,6 +571,7 @@ export function buildIntelligentEditPlan(
       visual_evidence_directive: visualEvidenceDirective,
       visual_evidence_resolution: visualEvidenceResolution,
       visual_treatment: visualTreatmentPlan,
+      visual_treatment_candidates: visualTreatmentCandidates,
     };
 
     const enrichedScene = enrichSceneWithDecisionEngine(rawScene, i, segments.length, !!(userAssets && userAssets.length > 0), scenes);

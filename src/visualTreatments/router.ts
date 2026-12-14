@@ -1,3 +1,4 @@
+import { hasRenderableTreatmentData, TREATMENT_REGISTRY } from './registry';
 import {
   RouteTreatmentContext,
   VisualTreatmentPlan,
@@ -41,7 +42,7 @@ import { buildIconNetworkParams } from './illustration/iconNetwork';
  * 4. Animated List requires structurally extractable items.
  * 5. Strict fallback hierarchy: Authentic Evidence -> Structured Motion -> Text Emphasis -> Talking Head.
  */
-export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmentPlan {
+function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternatives = false): Generator<VisualTreatmentPlan> {
   const {
     role,
     adRole,
@@ -66,9 +67,11 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
   const claimContent = extractClaimContent(transcript, ctx.emphasisTarget);
   const networkContent = extractNetworkContent(transcript, ctx.emphasisTarget);
   const aiIntent = ctx.aiCreativeIntent;
+  const representation = aiIntent?.visualRepresentation;
   const aiFamily = aiIntent?.treatmentFamilySuggestion;
   const aiVisualNeed = aiIntent?.visualNeed;
   const aiWantsCleanTalkingHead =
+    representation === 'CLEAN_TALKING_HEAD' ||
     aiIntent?.restraintRecommended === true ||
     aiVisualNeed === 'NONE' ||
     aiFamily === 'TALKING_HEAD' ||
@@ -76,8 +79,12 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     aiIntent?.coexistenceGuidance?.includes('PRESERVE_TALKING_HEAD') ||
     aiIntent?.coexistenceGuidance?.includes('KEEP_VISUALLY_CLEAN');
 
-  if (aiWantsCleanTalkingHead && role !== 'cta' && adRole !== 'cta') {
-    return {
+  const structuredIntent = representation === 'PROGRAMMATIC_BROLL' || representation === 'RELATIONSHIP_DIAGRAM' ||
+    representation === 'CONCEPTUAL_ILLUSTRATION' || representation === 'PROCESS_ANIMATION' || representation === 'DATA_VISUALIZATION';
+  const allowRestrainedAlternative = exploreAlternatives && structuredIntent && aiVisualNeed !== 'NONE' &&
+    aiFamily !== 'NONE' && aiFamily !== 'TALKING_HEAD';
+  if (aiWantsCleanTalkingHead && !allowRestrainedAlternative && role !== 'cta' && adRole !== 'cta') {
+    yield {
       family: 'TALKING_HEAD',
       template: 'TALKING_HEAD_FOCUS',
       duration: Math.min(duration, 2.5),
@@ -93,11 +100,12 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
       requiresHold: false,
       placement: 'FULL_SCREEN',
     };
+    return;
   }
 
-  if (aiFamily === 'METRIC' && metricContent.confidence >= 0.7) {
+  if ((aiFamily === 'METRIC' || representation === 'DATA_VISUALIZATION') && metricContent.confidence >= 0.7) {
     if (metricContent.isPercentageGrowth && metricContent.fromValue && metricContent.toValue) {
-      return {
+      yield {
         family: 'METRIC_ANIMATION',
         template: 'PERCENTAGE_GROWTH',
         duration: Math.max(2.2, Math.min(duration, 3.0)),
@@ -111,7 +119,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     }
 
     if (metricContent.isComparison && metricContent.fromValue && metricContent.toValue) {
-      return {
+      yield {
         family: 'METRIC_ANIMATION',
         template: 'SIMPLE_BAR_CHART',
         duration: Math.max(2.2, Math.min(duration, 3.0)),
@@ -124,7 +132,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
       };
     }
 
-    return {
+    yield {
       family: 'METRIC_ANIMATION',
       template: 'NUMBER_COUNTER',
       duration: Math.max(2.2, Math.min(duration, 3.0)),
@@ -138,7 +146,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
   }
 
   if (aiFamily === 'SCREENSHOT' && resolution.status === 'EXACT_EVIDENCE' && resolution.resolvedAsset) {
-    return {
+    yield {
       family: 'SCREENSHOT_HIGHLIGHT',
       template: directive?.motionIntent === 'HOLD_AND_HIGHLIGHT' ? 'HIGHLIGHT_BOX' : 'SCREENSHOT_ZOOM',
       duration: Math.max(2.4, Math.min(duration, 3.2)),
@@ -151,9 +159,10 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     };
   }
 
-  if (aiFamily === 'DIAGRAM') {
+  if (aiFamily === 'DIAGRAM' || representation === 'PROCESS_ANIMATION' || representation === 'RELATIONSHIP_DIAGRAM' ||
+      representation === 'CONCEPTUAL_ILLUSTRATION' || representation === 'PROGRAMMATIC_BROLL') {
     if (processContent.confidence >= 0.7) {
-      return {
+      yield {
         family: 'DIAGRAM_FLOW',
         template: 'ARROW_FLOW',
         duration: Math.min(duration, 3.0),
@@ -166,7 +175,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
       };
     }
     if (networkContent.confidence >= 0.7 && networkContent.nodes.length >= 3) {
-      return {
+      yield {
         family: 'ANIMATED_ILLUSTRATION',
         template: 'ICON_NETWORK',
         duration: Math.min(duration, 3.2),
@@ -180,8 +189,8 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     }
   }
 
-  if (aiFamily === 'KINETIC_TYPOGRAPHY' && ctx.emphasisTarget) {
-    return {
+  if ((aiFamily === 'KINETIC_TYPOGRAPHY' || representation === 'EDITORIAL_TYPOGRAPHY') && ctx.emphasisTarget) {
+    yield {
       family: 'KINETIC_TYPOGRAPHY',
       template: 'KEYWORD_POP',
       duration: Math.min(duration, 2.0),
@@ -195,7 +204,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
   }
 
   if (aiFamily === 'CTA' || aiVisualNeed === 'CTA_FOCUS') {
-    return {
+    yield {
       family: 'CTA',
       template: 'CTA_ACTION',
       duration: Math.min(duration, 2.8),
@@ -209,7 +218,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
   }
 
   if (aiFamily === 'PRODUCT') {
-    return {
+    yield {
       family: 'PRODUCT_SHOWCASE',
       template: 'PRODUCT_CARD',
       duration: Math.min(duration, 3.2),
@@ -224,7 +233,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
 
   // 2. HOOK MOMENT (0-3s)
   if (role === 'hook' || adRole === 'hook') {
-    return {
+    yield {
       family: 'KINETIC_TYPOGRAPHY',
       template: 'KEYWORD_POP',
       duration: Math.min(duration, 2.0),
@@ -239,7 +248,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
 
   // 2. CTA MOMENT
   if (role === 'cta' || adRole === 'cta' || visualPurpose === 'CTA') {
-    return {
+    yield {
       family: 'CTA',
       template: 'CTA_ACTION',
       duration: Math.min(duration, 2.8),
@@ -258,7 +267,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     visualPurpose === 'OFFER' ||
     (/DISKON|PENAWARAN|HARGA|PRODUK|PROMO|OFFER|BELI|INVESTASI/i.test(textUpper) && role === 'solution')
   ) {
-    return {
+    yield {
       family: 'PRODUCT_SHOWCASE',
       template: 'PRODUCT_CARD',
       duration: Math.min(duration, 3.2),
@@ -282,7 +291,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     (role === 'curiosity' && /BEDANYA|BANDINGKAN|VS|DARIPADA/i.test(textUpper))
   ) {
     if (beforeAfterContent.confidence >= 0.7) {
-      return {
+      yield {
         family: 'COMPARISON',
         template: 'BEFORE_AFTER',
         duration: Math.min(duration, 3.0),
@@ -295,7 +304,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
       };
     }
     // Contrast failed to extract -> fallback to Text Emphasis (Claim Card or Keyword Pop)
-    return {
+    yield {
       family: 'KINETIC_TYPOGRAPHY',
       template: 'CLAIM_CARD',
       duration: Math.min(duration, 2.8),
@@ -318,7 +327,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     // 5A. Exact authentic screenshot evidence exists (Tier 1 Fallback)
     if (resolution.status === 'EXACT_EVIDENCE' && resolution.resolvedAsset) {
       if (directive?.motionIntent === 'HOLD_AND_HIGHLIGHT') {
-        return {
+        yield {
           family: 'SCREENSHOT_HIGHLIGHT',
           template: 'HIGHLIGHT_BOX',
           duration: Math.max(2.4, Math.min(duration, 3.2)),
@@ -331,7 +340,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
         };
       }
 
-      return {
+      yield {
         family: 'SCREENSHOT_HIGHLIGHT',
         template: 'SCREENSHOT_ZOOM',
         duration: Math.max(2.4, Math.min(duration, 3.2)),
@@ -357,7 +366,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     if (hasRealNumeric) {
       // 5B.1. Percentage Growth: e.g. "naik dari 1% menjadi 3%"
       if (metricContent.isPercentageGrowth && metricContent.fromValue && metricContent.toValue) {
-        return {
+        yield {
           family: 'METRIC_ANIMATION',
           template: 'PERCENTAGE_GROWTH',
           duration: Math.max(2.2, Math.min(duration, 3.0)),
@@ -372,7 +381,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
 
       // 5B.2. Comparative Bar Chart: e.g. comparative multiplier
       if (metricContent.isComparison && metricContent.fromValue && metricContent.toValue) {
-        return {
+        yield {
           family: 'METRIC_ANIMATION',
           template: 'SIMPLE_BAR_CHART',
           duration: Math.max(2.2, Math.min(duration, 3.0)),
@@ -386,7 +395,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
       }
 
       // 5B.3. Single Achievement Number Counter
-      return {
+      yield {
         family: 'METRIC_ANIMATION',
         template: 'NUMBER_COUNTER',
         duration: Math.max(2.2, Math.min(duration, 3.0)),
@@ -403,7 +412,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     // Strictly forbid fake counters or fabricated metrics!
     // Fallback Tier 3: Text Emphasis (Claim Card or Keyword Pop)
     if (ctx.emphasisTarget) {
-      return {
+      yield {
         family: 'KINETIC_TYPOGRAPHY',
         template: 'KEYWORD_POP',
         duration: Math.min(duration, 2.0),
@@ -416,7 +425,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
       };
     }
 
-    return {
+    yield {
       family: 'KINETIC_TYPOGRAPHY',
       template: 'CLAIM_CARD',
       duration: Math.min(duration, 2.8),
@@ -432,7 +441,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
   // 6. UI DEMO MOMENTS
   if (visualPurpose === 'DEMO' || preferredVisual === 'UI_DEMO' || adRole === 'demo') {
     if (resolution.status === 'EXACT_EVIDENCE' && resolution.resolvedAsset) {
-      return {
+      yield {
         family: 'SCREENSHOT_HIGHLIGHT',
         template: 'SCREENSHOT_ZOOM',
         duration: Math.min(duration, 3.0),
@@ -446,7 +455,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     }
 
     if (processContent.confidence >= 0.7) {
-      return {
+      yield {
         family: 'DIAGRAM_FLOW',
         template: 'PROCESS_STEPS',
         duration: Math.min(duration, 3.2),
@@ -459,7 +468,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
       };
     }
 
-    return {
+    yield {
       family: 'KINETIC_TYPOGRAPHY',
       template: 'CLAIM_CARD',
       duration: Math.min(duration, 2.8),
@@ -474,14 +483,14 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
 
   // 7. PROCESS / FLOW / TIMELINE EXPLANATION
   if (
-    visualPurpose === 'EXPLANATION' ||
+    visualPurpose === 'EXPLANATION' || representation === 'PROGRAMMATIC_BROLL' ||
     role === 'explanation' ||
     adRole === 'insight' ||
     adRole === 'solution'
   ) {
     // 7A. Chronological / Timeline (requires valid milestones)
     if (timelineContent.confidence >= 0.7) {
-      return {
+      yield {
         family: 'TIMELINE',
         template: 'TIMELINE',
         duration: Math.min(duration, 3.0),
@@ -496,7 +505,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
 
     // 7B. Sequential Process (steps / workflow)
     if (processContent.confidence >= 0.7) {
-      return {
+      yield {
         family: 'DIAGRAM_FLOW',
         template: 'ARROW_FLOW',
         duration: Math.min(duration, 3.0),
@@ -511,7 +520,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
 
     // 7C. Ecosystem / Multi-feature Icon Network (>= 3 distinct components)
     if (networkContent.confidence >= 0.7 && networkContent.nodes.length >= 3) {
-      return {
+      yield {
         family: 'ANIMATED_ILLUSTRATION',
         template: 'ICON_NETWORK',
         duration: Math.min(duration, 3.2),
@@ -526,7 +535,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
 
     // 7D. Multiple points / Checklist / Errors (requires valid list extraction)
     if (listContent.confidence >= 0.7) {
-      return {
+      yield {
         family: 'CALLOUT',
         template: 'ANIMATED_LIST',
         duration: Math.min(duration, 3.0),
@@ -546,7 +555,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
 
     if (lastTreatment === 'CLAIM_CARD') {
       if (ctx.emphasisTarget) {
-        return {
+        yield {
           family: 'KINETIC_TYPOGRAPHY',
           template: 'KEYWORD_POP',
           duration: Math.min(duration, 2.0),
@@ -559,7 +568,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
         };
       }
 
-      return {
+      yield {
         family: 'TALKING_HEAD',
         template: 'TALKING_HEAD_FOCUS',
         duration: Math.min(duration, 2.5),
@@ -575,9 +584,10 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
         requiresHold: false,
         placement: 'FULL_SCREEN',
       };
+      return;
     }
 
-    return {
+    yield {
       family: 'KINETIC_TYPOGRAPHY',
       template: 'CLAIM_CARD',
       duration: Math.min(duration, 2.8),
@@ -591,7 +601,7 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
   }
 
   // 9. DEFAULT / NARRATIVE / EMOTION -> TALKING HEAD FOCUS (Tier 4 Fallback)
-  return {
+  yield {
     family: 'TALKING_HEAD',
     template: 'TALKING_HEAD_FOCUS',
     duration: Math.min(duration, 2.5),
@@ -607,4 +617,42 @@ export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmen
     requiresHold: false,
     placement: 'FULL_SCREEN',
   };
+}
+
+export function routeVisualTreatment(ctx: RouteTreatmentContext): VisualTreatmentPlan {
+  const primary = eligibleVisualTreatments(ctx).next();
+  if (primary.done) throw new Error('Missing talking-head fallback');
+  return primary.value;
+}
+
+/** Ranked alternatives from the same rules and validated content extractors as the legacy route. */
+export function routeVisualTreatmentCandidates(ctx: RouteTreatmentContext): VisualTreatmentPlan[] {
+  const plans = [...eligibleVisualTreatments(ctx, true)];
+  const fallback = plans.find((plan) => plan.family === 'TALKING_HEAD') ?? routeVisualTreatment(ctx);
+  const representation = ctx.aiCreativeIntent?.visualRepresentation;
+  const focalWords = new Set(String(ctx.aiCreativeIntent?.focalMessage ?? '').toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []);
+  const ranked = plans.flatMap((plan, index) => {
+    const meta = TREATMENT_REGISTRY[plan.template];
+    if (!meta || plan.family === 'TALKING_HEAD' || plan.duration < 0.6 || !hasRenderableTreatmentData(plan)) return [];
+    const words = new Set(JSON.stringify(plan.params).toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []);
+    const focalMatch = [...focalWords].filter((word) => words.has(word)).length;
+    const representationMatch =
+      (representation === 'PROCESS_ANIMATION' && ['ARROW_FLOW', 'PROCESS_STEPS', 'TIMELINE'].includes(plan.template)) ||
+      (['CONCEPTUAL_ILLUSTRATION', 'RELATIONSHIP_DIAGRAM'].includes(representation ?? '') && plan.template === 'ICON_NETWORK') ||
+      (representation === 'DATA_VISUALIZATION' && plan.family === 'METRIC_ANIMATION') ||
+      (representation === 'PROGRAMMATIC_BROLL' && meta.isProgrammaticGraphic) ||
+      ((representation === 'EVIDENCE' || representation === 'AUTHENTIC_BROLL') && plan.evidenceResolved);
+    const compact = plan.template === 'KEYWORD_POP' || plan.template === 'CLAIM_CARD';
+    const prioritizePresenter = ctx.aiCreativeIntent?.talkingHeadPriority === 'HIGH' || ctx.duration < 1.6;
+    const score = -index + Math.min(4, focalMatch) + (representationMatch ? 8 : 0) +
+      (plan.evidenceResolved ? 2 : 0) + (prioritizePresenter && compact ? 3 : 0);
+    const safePlan = plan.params.type === 'CLAIM_CARD' && plan.params.verifiedBadge === 'VERIFIED EVIDENCE'
+      ? { ...plan, params: { ...plan.params, verifiedBadge: 'INSIGHT', authorOrSource: undefined } }
+      : plan;
+    return [{ plan: safePlan, score }];
+  }).sort((a, b) => b.score - a.score);
+  const unique = new Map<VisualTreatmentPlan['template'], VisualTreatmentPlan>();
+  for (const { plan } of ranked) if (!unique.has(plan.template)) unique.set(plan.template, plan);
+  if (fallback.family === 'TALKING_HEAD') unique.set(fallback.template, fallback);
+  return [...unique.values()];
 }

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { AlcoEditingProject, SceneEditPlan } from '../types';
 
 import { projectRenderContractInputKey, resolveProjectVisualContracts } from '../engine/renderContract';
+import { runRenderCertification } from '../engine/renderCertification';
 import { prepareRemotionAssets } from '../utils/remotionAssets';
 import type { AssetMap, LayerDiagnostic } from '../../prototype/remotion/visualTypes';
 
@@ -21,7 +22,7 @@ function renderSnapshot(project: AlcoEditingProject): AlcoEditingProject {
 
   const snapshot = {
     ...project,
-    scenes: structuredClone(resolveProjectVisualContracts(project.scenes, assets)),
+    scenes: structuredClone(resolveProjectVisualContracts(project.scenes, assets, true)),
     user_proof_assets: assets?.map((asset) => ({ ...asset })),
   };
   snapshots.set(project, { input, files, project: snapshot });
@@ -101,8 +102,8 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
     if (emitted.current === currentTime) return;
     frame.current?.contentWindow?.postMessage({ type: 'alco-remotion-seek', time: currentTime }, location.origin);
   }, [currentTime]);
-  return <iframe ref={frame} title="Remotion internal preview" src="/prototype/remotion/internal.html"
-    onLoad={sendProject} style={{ width: 'min(100%, 375px)', height: 720, border: 0, alignSelf: 'center' }}
+  return <iframe ref={frame} title="Pratinjau video" src="/prototype/remotion/internal.html"
+    onLoad={sendProject} className="block mx-auto w-full max-w-[375px] aspect-[9/16] rounded-lg border-0"
     allow="autoplay; fullscreen" />;
 }
 
@@ -110,10 +111,13 @@ type RenderJob = {
   id: string; state: 'running' | 'ready' | 'failed' | 'cancelled'; phase: string;
   execution: string; validation: string; error?: string; bundleReused?: boolean;
   renderedFrames: number; encodedFrames: number; totalFrames: number;
+  sourceDuration: number; plannedDuration: number; buildIdentity?: string;
+  scheduledSfx: { name: string; frame: number; frames: number; volume: number; sceneId?: number; sourceFrame?: number }[];
   timingsMs: Record<string, number>; warnings: string[]; diagnostics: LayerDiagnostic[];
   visualCompleteness: 'INCOMPLETE' | 'SCHEDULED_NOT_VERIFIED';
   evidence?: { ffprobeSucceeded: boolean; outputFileExists: boolean; outputFileReadable: boolean;
-    outputFileSizeBytes: number; frameCount: number };
+    outputFileSizeBytes: number; frameCount: number; width: number; height: number; fps: number;
+    videoDuration: number; fileDuration: number; audioDuration: number; audioCodec: string };
 };
 const writeHeaders = { 'X-ALCO-Internal': 'remotion' };
 async function jsonResponse<T>(response: Response): Promise<T> {
@@ -123,15 +127,59 @@ async function jsonResponse<T>(response: Response): Promise<T> {
   return data;
 }
 
+function formatDiagnostics(report: unknown): string {
+  return JSON.stringify(report, (key, value) => {
+    if (/api.?key|token|secret|authorization|credential|cookie|password/i.test(key)) return undefined;
+    if (typeof value !== 'string') return value;
+    return value
+      .replace(/\b(?:https?:\/\/|blob:|file:\/\/)[^\s"'<>]+/gi, '[URL OMITTED]')
+      .replace(/\b(?:Bearer\s+|(?:api.?key|access.?token|password|secret)\s*[:=]\s*)[^\s,;"']+/gi, '[REDACTED]')
+      .replace(/\b(?:AIza[\w-]{30,}|sk-[\w-]{16,}|gh[pousr]_[\w-]{16,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, '[REDACTED]');
+  }, 2);
+}
+
+function captureAttempt(snapshot: AlcoEditingProject) {
+  const certification = runRenderCertification({ ...snapshot, output_audit: undefined }, { mp4RuntimeVerification: 'NOT_VERIFIED' });
+  return {
+    attemptId: crypto.randomUUID(),
+    sceneCount: snapshot.scenes.length,
+    certification: certification.contractCertification,
+    projectCreativeQualityAtPreparation: snapshot.creative_quality_report,
+    scenes: snapshot.scenes.map((scene) => {
+      const contract = scene.finalRenderContract;
+      return {
+        id: scene.id, sourceWindow: { start: scene.start, end: scene.end }, creativeIntent: scene.aiCreativeIntent,
+        candidates: scene.visual_treatment_candidates ?? (scene.visual_treatment ? [scene.visual_treatment] : []),
+        evaluatedAlternatives: contract?.visualLayers,
+        selectedCandidate: contract?.visualTreatment,
+        approvedExternalLayers: contract?.evidence?.externalLayers,
+        headline: contract?.headline,
+        caption: contract?.captions,
+        audio: contract?.timing,
+        sfx: contract?.sfx,
+      };
+    }),
+  };
+}
+
 export function InternalRemotionExport({ project, videoFile, videoUrl }: {
   project: AlcoEditingProject; videoFile?: File | null; videoUrl?: string | null;
 }) {
   type Attempt = { controller: AbortController; id?: string; poll?: ReturnType<typeof setTimeout>;
-    project: AlcoEditingProject; videoFile?: File | null; videoUrl?: string | null };
+    snapshot: AlcoEditingProject; videoFile?: File | null; videoUrl?: string | null };
+  const snapshot = renderSnapshot(project);
   const attempt = useRef<Attempt | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [job, setJob] = useState<RenderJob>();
   const [error, setError] = useState('');
+  const [cancelled, setCancelled] = useState(false);
+  const [diagnosticAttempt, setDiagnosticAttempt] = useState<{
+    snapshot: AlcoEditingProject;
+    report: ReturnType<typeof captureAttempt>;
+  }>();
+  const attemptDetails = diagnosticAttempt?.snapshot === snapshot ? diagnosticAttempt.report : undefined;
+  const [clipboardStatus, setClipboardStatus] = useState('');
+  const clipboardGeneration = useRef(0);
   function cancel() {
     const old = attempt.current;
     attempt.current = undefined;
@@ -143,17 +191,25 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
     setJob(undefined);
     setError('');
     setBusy(false);
+    setCancelled(false);
+    setDiagnosticAttempt(undefined);
+    clipboardGeneration.current++;
+    setClipboardStatus('');
     return cancel;
-  }, [project, videoFile, videoUrl]);
+  }, [snapshot, videoFile, videoUrl]);
 
   async function start() {
     cancel();
-    const run: Attempt = { controller: new AbortController(), project, videoFile, videoUrl };
+    const run: Attempt = { controller: new AbortController(), snapshot, videoFile, videoUrl };
     attempt.current = run;
     const signal = run.controller.signal;
     setBusy(true);
     setJob(undefined);
     setError('');
+    setCancelled(false);
+    setDiagnosticAttempt(undefined);
+    clipboardGeneration.current++;
+    setClipboardStatus('');
     function fail(err: unknown) {
       if (attempt.current !== run || signal.aborted) return;
       setError(err instanceof Error ? err.message : String(err));
@@ -161,6 +217,7 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
       cancel();
     }
     try {
+      setDiagnosticAttempt({ snapshot: run.snapshot, report: captureAttempt(run.snapshot) });
       let media: Blob | undefined = videoFile ?? undefined;
       if (!media && videoUrl) {
         const mediaResponse = await fetch(videoUrl, { signal });
@@ -170,9 +227,8 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
       if (!media?.size) throw new Error('Video source unavailable.');
       const upload = new FormData();
       upload.set('video', media, 'source.mp4');
-      const snapshot = renderSnapshot(run.project);
-      upload.set('scenes', JSON.stringify(scenesForRemotion(snapshot.scenes)));
-      const prepared = await prepareRemotionAssets(snapshot);
+      upload.set('scenes', JSON.stringify(scenesForRemotion(run.snapshot.scenes)));
+      const prepared = await prepareRemotionAssets(run.snapshot);
       if (signal.aborted) return;
       const assets = prepared.map(({ ref, data, kind, identity, duration, width, height }, index) => {
         const field = 'asset_' + index;
@@ -203,33 +259,75 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
 
   const evidence = job?.evidence;
   const current = attempt.current;
-  const download = current?.project === project && current.videoFile === videoFile && current.videoUrl === videoUrl &&
+  const download = current?.snapshot === snapshot && current.videoFile === videoFile && current.videoUrl === videoUrl &&
     current.id === job?.id && job?.state === 'ready' && job.execution === 'completed' && job.validation === 'passed' &&
     evidence?.ffprobeSucceeded && evidence.outputFileExists && evidence.outputFileReadable &&
     evidence.outputFileSizeBytes > 0 && evidence.frameCount === job.totalFrames;
-  const creative = project.creative_quality_report;
-  return <section className="space-y-2 p-3 border rounded" aria-label="Remotion internal export">
-    <h3 className="font-semibold">Remotion internal MP4</h3>
-    <div className="flex flex-wrap gap-2">
-      <button type="button" className="alco-btn alco-btn-secondary" onClick={start} disabled={busy}>Render dengan Remotion</button>
-      {busy && <button type="button" onClick={() => { cancel(); setBusy(false); setJob(undefined); }}>Batalkan</button>}
-      {download && job && <a className="alco-btn alco-btn-secondary" href={route + '/job/' + job.id + '/download'}>Unduh MP4 terverifikasi</a>}
+  const resultUrl = download && job ? route + '/job/' + job.id : undefined;
+  const phases = { bundle: 'Menyiapkan render', browser: 'Menyiapkan render', frames: 'Merender video',
+    encoding: 'Menyandi MP4', validation: 'Memvalidasi MP4' };
+  const status = cancelled || job?.state === 'cancelled' ? 'Render dibatalkan'
+    : error || job?.state === 'failed' ? 'Render gagal'
+    : resultUrl ? 'Render selesai'
+    : job?.phase ? phases[job.phase as keyof typeof phases] ?? 'Memproses video'
+    : busy ? 'Menyiapkan video' : 'Siap merender video';
+  const progress = job?.totalFrames && (job.phase === 'frames' || job.phase === 'encoding')
+    ? (job.phase === 'frames' ? job.renderedFrames : job.encodedFrames) / job.totalFrames
+    : undefined;
+
+  async function copyDiagnostics() {
+    const generation = ++clipboardGeneration.current;
+    setClipboardStatus('');
+    try {
+      await navigator.clipboard.writeText(formatDiagnostics({
+        repository: 'Alco-Auto-Motion-v5',
+        renderer: 'REMOTION',
+        ...attemptDetails,
+        state: status,
+        jobId: job?.id,
+        buildIdentity: job?.buildIdentity,
+        duration: { source: job?.sourceDuration ?? 'NOT_VERIFIED', planned: job?.plannedDuration ?? 'NOT_VERIFIED',
+          actual: evidence?.videoDuration ?? 'NOT_VERIFIED' },
+        job,
+        error: error || job?.error,
+        verification: {
+          pixelExecution: 'NOT_VERIFIED', technicalOutput: download ? 'VERIFIED' : 'NOT_VERIFIED',
+          sfx: !job ? 'NOT_VERIFIED' : job.scheduledSfx?.length ? 'SCHEDULED' : 'NOT_REQUIRED',
+          audioStream: evidence?.audioCodec ? 'VERIFIED' : 'NOT_VERIFIED',
+        },
+      }));
+      if (generation === clipboardGeneration.current) setClipboardStatus('Diagnostics disalin');
+    } catch {
+      if (generation === clipboardGeneration.current) setClipboardStatus('Diagnostics gagal disalin');
+    }
+  }
+
+  return <section className="alco-panel space-y-3" aria-label="Render video Remotion">
+    <h3 className="font-semibold">Render video</h3>
+    <div className="flex flex-wrap items-center gap-2">
+      <button type="button" className="alco-btn alco-btn-secondary" onClick={start} disabled={busy}>Render Video</button>
+      {busy && <button type="button" className="alco-btn alco-btn-secondary"
+        onClick={() => { cancel(); setBusy(false); setCancelled(true); }}>Batalkan</button>}
+      {resultUrl && <a className="alco-btn alco-btn-secondary" href={resultUrl + '/download'}>Unduh MP4</a>}
     </div>
-    {busy && !job && <p role="status">Menyiapkan dan mengunggah video sumber…</p>}
-    {error && <p role="alert">{error}</p>}
-    <p>Penilaian kreatif project {creative?.status ?? 'NOT_VERIFIED'}{creative ? ' · ' + creative.score + '/100' : ''}. Paritas kreatif MP4 Remotion belum diverifikasi.</p>
-    {job && <div role="status" className="space-y-1">
-      <p>Eksekusi {job.execution} · Validasi teknis {job.validation} · Fase {job.phase}</p>
-      <p>Frame visual {job.renderedFrames}/{job.totalFrames} · Frame encoding {job.encodedFrames}/{job.totalFrames}</p>
-      <p>Bundle {job.bundleReused ? 'dipakai ulang' : 'baru'} · {Object.entries(job.timingsMs).map(([phase, ms]) => phase + ' ' + ms + ' ms').join(' · ')}</p>
-      <p>Eksekusi visual: {job.visualCompleteness === 'INCOMPLETE' ? 'INCOMPLETE' : 'Terjadwal, piksel belum diverifikasi'}.</p>
-      <details><summary>Diagnostics per scene dan layer</summary><ul>{job.diagnostics.map((item, i) =>
-        <li key={i}>Scene {item.sceneId} · {item.layer} · {item.states.join(' / ')} · runtime {item.runtime}
-          {item.reason && ' · ' + item.reason}{item.assetIdentity && ' · ' + item.assetIdentity}
-          {item.outputFrames?.length ? ' · frames [start,end) ' + item.outputFrames.map(r => r.from + '–' + r.to).join(', ') : ''}</li>)}</ul></details>
-      {job.error && <p>{job.error}</p>}
-      {download && <details><summary>Bukti validasi teknis</summary><pre>{JSON.stringify(evidence, null, 2)}</pre></details>}
-      {!!job.warnings.length && <ul>{job.warnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>}
-    </div>}
+    <p role="status">{status}</p>
+    {busy && <progress className="w-full" aria-label={status} max={1} value={progress} />}
+    {(error || job?.error) && <p role="alert" className="text-[var(--error)]">{error || job?.error}</p>}
+    {resultUrl && evidence && <>
+      <p>{evidence.width} × {evidence.height} · {evidence.fps} FPS · {evidence.videoDuration.toFixed(2)} detik</p>
+      <video className="mx-auto max-h-[65vh] max-w-full rounded-lg" src={resultUrl + '/output.mp4'}
+        controls playsInline preload="metadata" aria-label="Pratinjau hasil MP4" />
+    </>}
+    <details className="border-t border-[var(--border)] pt-2">
+      <summary className="cursor-pointer font-medium">Advanced Diagnostics</summary>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <button type="button" className="alco-btn alco-btn-secondary" disabled={!attemptDetails && !error}
+          onClick={copyDiagnostics}>Salin Semua Diagnostics</button>
+        <span role="status">{clipboardStatus}</span>
+      </div>
+      {attemptDetails && <p className="mt-2 text-sm">{attemptDetails.sceneCount} scene
+        {attemptDetails.certification && ' · Sertifikasi ' + attemptDetails.certification.score + '/100'}
+        {job && ' · ' + job.visualCompleteness}</p>}
+    </details>
   </section>;
 }

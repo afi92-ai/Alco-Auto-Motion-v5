@@ -4689,12 +4689,13 @@ echo "Render Selesai: output_alco_24fps.mp4"
         <div ref={videoHolderRef} className="hidden" aria-hidden="true" />
 
         {/* 1. Header */}
-        {remotionAvailable && <InternalRemotionExport project={currentProject} videoFile={videoFile} videoUrl={videoUrl} />}
         <ExportHeader
           title={currentProject.title}
           videoType={project.video_type}
           onClose={onClose}
         />
+
+        {remotionAvailable && <InternalRemotionExport project={currentProject} videoFile={videoFile} videoUrl={videoUrl} />}
 
         {/* 2. Stage 2: Rendering Progress Telemetry */}
         {isRendering && (

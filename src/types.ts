@@ -558,6 +558,9 @@ export interface VisualEvidenceDirective {
   reason: string;
 }
 
+export const CREATIVE_VISUAL_REPRESENTATIONS = ["EDITORIAL_TYPOGRAPHY","CONCEPTUAL_ILLUSTRATION","PROCESS_ANIMATION","RELATIONSHIP_DIAGRAM","DATA_VISUALIZATION","PROGRAMMATIC_BROLL","AUTHENTIC_BROLL","EVIDENCE","CLEAN_TALKING_HEAD"] as const;
+export type CreativeVisualRepresentation = typeof CREATIVE_VISUAL_REPRESENTATIONS[number];
+
 export type AiVisualNeed = 'NONE' | 'TEXT_EMPHASIS' | 'STRUCTURED_VISUAL' | 'AUTHENTIC_EVIDENCE' | 'CTA_FOCUS';
 export type AiEvidenceNeed = 'NONE' | 'AUTHENTIC_SCREENSHOT' | 'AUTHENTIC_METRIC' | 'PRODUCT_DEMO' | 'USER_ASSET' | 'TRANSCRIPT_ONLY';
 export type AiTreatmentFamilySuggestion =
@@ -599,6 +602,7 @@ export interface AiCreativeIntent {
     rationale?: string;
   };
   visualNeed?: AiVisualNeed;
+  visualRepresentation?: CreativeVisualRepresentation;
   visualPurpose?: VisualPurpose;
   restraintRecommended?: boolean;
   evidenceNeed?: AiEvidenceNeed;
@@ -641,7 +645,19 @@ export type VisualAdaptationStrategy =
   | 'ALTERNATIVE_PLACEMENT'
   | 'COMPACT_VARIANT'
   | 'TEMPORAL_SEPARATION'
+  | 'SEMANTIC_COMPRESSION'
+  | 'ALTERNATIVE_REPRESENTATION'
+  | 'SPLIT_REFRAME'
+  | 'PROGRAMMATIC_CUTAWAY'
   | 'SUPPRESSED';
+
+export interface ProgrammaticVisualLayout {
+  mode: 'overlay' | 'pip' | 'split' | 'cutaway';
+  presenterBounds: NormalizedRect | null;
+  visualBounds: NormalizedRect;
+  captionBounds?: NormalizedRect;
+  metrics: import('./visualTreatments/layoutMetrics').TreatmentLayoutMetrics;
+}
 
 export interface VisualAlternativeEvaluation {
   strategy: VisualAdaptationStrategy;
@@ -708,6 +724,7 @@ export interface FinalSceneRenderContract {
   contractVersion: 'final-scene-render-contract/v1';
   visualCapabilityVersion?: number;
   visualInputFingerprint?: string;
+  treatmentInputFingerprint?: string;
   externalInputFingerprints?: { broll: string; visualEvidence: string };
   visualContextFingerprint?: string;
   source: 'approved_scene_plan' | 'legacy_fallback';
@@ -726,6 +743,11 @@ export interface FinalSceneRenderContract {
   visualLayers?: UnifiedVisualLayerDecision[];
   visualTreatment?: {
     plan?: VisualTreatmentPlan | null;
+    selectedCandidateId?: string;
+    fallback?: 'CLEAN_TALKING_HEAD' | 'NO_CANDIDATE';
+    contentProvenance?: 'programmatic' | 'authentic_asset';
+    candidates?: VisualLayerCandidate[];
+    layout?: ProgrammaticVisualLayout;
     render: boolean;
     startAfterSec: number;
     placement?: VisualTreatmentPlan['placement'];
@@ -941,6 +963,7 @@ export interface SceneEditPlan {
   visual_evidence_resolution?: VisualEvidenceResolution;
   // Visual Treatment Router & Library
   visual_treatment?: VisualTreatmentPlan;
+  visual_treatment_candidates?: VisualTreatmentPlan[];
   finalRenderContract?: FinalSceneRenderContract;
 }
 

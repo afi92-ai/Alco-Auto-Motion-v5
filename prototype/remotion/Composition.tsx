@@ -6,6 +6,7 @@ import type { ExternalLayer, VisualLayer } from './visualTypes';
 import { TreatmentGraphic } from './TreatmentGraphics';
 import { AssetMedia, InternalGraphic } from './VisualMedia';
 import { cameraStyle } from './camera';
+import { treatmentLayoutMetrics } from '../../src/visualTreatments/layoutMetrics';
 
 function box(anchor: NormalizedRect): React.CSSProperties {
   return { position: 'absolute', left: anchor.x + '%', top: anchor.y + '%',
@@ -57,14 +58,16 @@ function TimedGraphics({ props, sourceTime }: { props: PrototypeProps; sourceTim
     {clips(props.treatments.filter((layer) => layer.params.type !== 'TALKING_HEAD_FOCUS'), 'treatment', (layer, elapsed, frames, trim) => {
       const assetFull = layer.params.type === 'BROLL_CUTAWAY';
       const reveal = unit(elapsed / 0.18 + 0.15);
-      const cap = Math.max(1, Math.min(1.06, layer.maxAnimationScale ?? 1.06));
+      const metrics = layer.layout?.metrics ?? treatmentLayoutMetrics(layer.variant);
+      const cap = Math.max(1, layer.maxAnimationScale ?? 1.06);
+      const animatedKeyword = layer.params.type === 'KEYWORD_POP';
       return <div data-layer={layer.params.type} data-placement={layer.placement} style={{
         ...box(layer.anchor), zIndex: (assetFull ? 3 : 100) + (layer.priority ?? 0),
         background: assetFull ? undefined : '#101828ed', border: assetFull ? undefined : '2px solid #63ddd5',
-        borderRadius: assetFull ? 0 : 15, opacity: assetFull ? 1 : reveal,
-        fontSize: layer.variant === 'COMPACT' ? 19 : layer.variant === 'BOLD' ? 27 : 23,
-      }}><div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center',
-        transform: layer.params.type === 'KEYWORD_POP' ? 'scale(' + (1 + (cap - 1) * (1 - reveal)) + ')' : undefined }}>
+        borderRadius: assetFull ? 0 : layer.layout?.mode === 'pip' ? 10 : 15, opacity: assetFull ? 1 : reveal,
+        fontSize: metrics.fontSize, lineHeight: metrics.lineHeight + 'px', overflowWrap: 'anywhere',
+      }}><div style={{ position: 'absolute', inset: animatedKeyword && layer.layout ? (50 * (1 - 1 / cap)) + '%' : 0, display: 'grid', placeItems: 'center',
+        transform: animatedKeyword ? 'scale(' + (1 + (cap - 1) * (1 - reveal)) + ')' : undefined }}>
         <TreatmentGraphic layer={layer} elapsed={elapsed} frames={frames} trim={trim}/>
       </div></div>;
     })}
@@ -79,8 +82,14 @@ export function AlcoPrototype(props: PrototypeProps) {
   const time = (shot ? shot.sourceFrom + frame - shot.from : frame) / fps;
   const focus = props.treatments.find((layer) => layer.params.type === 'TALKING_HEAD_FOCUS' &&
     layer.params.subtleZoom && time >= layer.start && time < layer.end);
+  const activeLayout = props.treatments.find((layer) => layer.layout &&
+    (layer.layout.mode === 'split' || layer.layout.mode === 'cutaway') && time >= layer.start && time < layer.end)?.layout;
+  const presenter = activeLayout?.presenterBounds;
   const videoStyle: React.CSSProperties = { width: '100%', height: '100%', objectFit: 'cover',
     ...(shot ? cameraStyle(shot.scene, time, focus) : {}) };
+  const sourceStyle: React.CSSProperties = activeLayout?.mode === 'split' && presenter
+    ? { ...box(presenter), objectFit: 'contain' }
+    : activeLayout?.mode === 'cutaway' ? { ...videoStyle, opacity: 0 } : videoStyle;
   const active = ({ start, end }: { start: number; end: number }) => time >= start && time < end;
   const caption = captions.find(active);
   const headline = headlines.find(active);
@@ -89,8 +98,8 @@ export function AlcoPrototype(props: PrototypeProps) {
   return <AbsoluteFill style={{ overflow: 'hidden', background: '#141824', color: 'white', fontFamily: 'Arial, sans-serif' }}>
     {spans ? spans.map((span) => <Sequence key={span.from} from={span.from} durationInFrames={span.to - span.from}>
       <OffthreadVideo src={sourceUrl} trimBefore={span.sourceFrom}
-        trimAfter={span.sourceFrom + span.to - span.from} style={videoStyle} />
-    </Sequence>) : <OffthreadVideo src={sourceUrl} style={videoStyle} />}
+        trimAfter={span.sourceFrom + span.to - span.from} style={sourceStyle} />
+    </Sequence>) : <OffthreadVideo src={sourceUrl} style={sourceStyle} />}
     {sfxBase && cues?.map((cue, index) => <Sequence key={index} from={cue.frame} durationInFrames={cue.frames} layout="none">
       <Audio src={sfxBase + cue.name + '.wav'} volume={cue.volume} />
     </Sequence>)}

@@ -1,3 +1,6 @@
+import { hasRenderableTreatmentData, TREATMENT_REGISTRY } from '../visualTreatments/registry';
+import { estimateTreatmentHeight, READABLE_CARD_HEIGHT_PERCENT, treatmentLayoutMetrics, VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
+import type { ProgrammaticVisualLayout } from '../types';
 /**
  * ALCO AUTO MOTION V5 — SCENE COMPOSITION & ATTENTION HIERARCHY ENGINE (Step 9.4B)
  *
@@ -172,6 +175,10 @@ export interface UnifiedVisualAuthorityResult {
   headline: HeadlineCompositionDecision;
   visualLayers: UnifiedVisualLayerDecision[];
   visualTreatment: VisualTreatmentLayerDecision;
+  treatmentCandidates: VisualLayerCandidate[];
+  selectedTreatment?: VisualTreatmentPlan;
+  selectedTreatmentId?: string;
+  treatmentLayout?: ProgrammaticVisualLayout;
   internalVisualLayer: {
     layerId?: string;
     brollFormat: NonNullable<SceneEditPlan['brollFormat']>;
@@ -1047,6 +1054,9 @@ export interface SpatialFitValidationOptions {
   baseStartAfterSec?: number;
   sceneDurationSec?: number;
   minReadableDurationSec?: number;
+  treatmentParams?: VisualTreatmentPlan['params'];
+  programmaticLayouts?: boolean;
+  allowProgrammaticReframe?: boolean;
 }
 
 function estimateTextFit(
@@ -1086,7 +1096,7 @@ function estimateTextFit(
 
   // Enforce readable minimum bounds: never shrink text/cards below readable floor
   const minWidth = category === 'headline' ? 28 : 26;
-  const minHeight = category === 'headline' ? 7.5 : 7.5;
+  const minHeight = READABLE_CARD_HEIGHT_PERCENT;
   const headlineCompactTooLong = category === 'headline' && isCompact && clean.length > 28;
   const readableFloorPassed = anchor.width >= minWidth && anchor.height >= minHeight && !headlineCompactTooLong;
 
@@ -1099,9 +1109,12 @@ function estimateTextFit(
   const maxCharsPerLine = Math.max(8, Math.floor(anchor.width * charsFactor));
   const estimatedLines = clean ? Math.max(1, Math.ceil(clean.length / maxCharsPerLine)) : 1;
   const verticalPad = isCompact ? 2.2 : (category === 'large_card' ? 6 : 3.5);
-  const requiredHeight = clean ? estimatedLines * fontHeightPct + verticalPad : anchor.height;
-  const fitsWidth = !clean || clean.length <= maxCharsPerLine * (category === 'headline' ? 2 : 4);
-  const fitsHeight = requiredHeight <= anchor.height + 0.5;
+  const requiredHeight = options?.treatmentParams
+    ? 100 * estimateTreatmentHeight(options.treatmentParams, anchor.width * VISUAL_OUTPUT.width / (100 * maxScale), treatmentLayoutMetrics(options.variant)) * maxScale /
+      VISUAL_OUTPUT.height / 0.96
+    : clean ? estimatedLines * fontHeightPct + verticalPad : anchor.height;
+  const fitsWidth = Boolean(options?.treatmentParams) || !clean || clean.length <= maxCharsPerLine * (category === 'headline' ? 2 : 4);
+  const fitsHeight = requiredHeight <= anchor.height + (options?.treatmentParams ? 0 : 0.5);
 
   // Use conservative approved bounds inside candidate anchor
   const minBoundedH = isCompact ? 7.5 : 9;
@@ -1281,7 +1294,11 @@ function resolveAdaptiveSpatialFit(
       return null;
     }
 
-    const fit = estimateTextFit(text, region.bounds, category, spatial, {
+    const bounds = region.bounds.height < READABLE_CARD_HEIGHT_PERCENT
+      ? { ...region.bounds, height: READABLE_CARD_HEIGHT_PERCENT,
+          y: region.bounds.y - (READABLE_CARD_HEIGHT_PERCENT - region.bounds.height) / 2 }
+      : region.bounds;
+    const fit = estimateTextFit(text, bounds, category, spatial, {
       ...options,
       variant,
       maxAnimationScale: maxScale,
@@ -1526,11 +1543,21 @@ function evaluateSingleVisualTreatment(
   scene: Partial<SceneEditPlan> | any,
   plan: VisualTreatmentPlan,
   options?: SpatialFitValidationOptions
-): VisualTreatmentLayerDecision {
+): VisualTreatmentLayerDecision & { layout?: ProgrammaticVisualLayout } {
   const profile = scene.composition_profile as SceneCompositionProfile | undefined;
   const shared = profile ? (profile.sharedComposition || buildSharedCompositionContract(profile)) : undefined;
 
-  if (profile && shared && (!shared.treatmentAvailability.allowed || isElementSuppressed('VISUAL_TREATMENT', profile))) {
+  if (!hasRenderableTreatmentData(plan)) {
+    return { render: false, startAfterSec: 0, placement: plan.placement, spatialPlacement: 'suppressed',
+      strategy: 'SUPPRESSED', suppressionReason: 'INVALID_TREATMENT_DATA', reason: 'Treatment payload or required asset reference is invalid.' };
+  }
+  const programmatic = options?.programmaticLayouts && TREATMENT_REGISTRY[plan.template]?.isProgrammaticGraphic &&
+    !('assetUrl' in plan.params && plan.params.assetUrl);
+  // A missing corridor in the original frame can be addressed by a separately validated layout.
+  const corridorCanChange = programmatic && profile?.spatialAnalysis?.recommendedPlacement === 'suppressed' &&
+    profile.maxVisualLayers > 1 && profile.compositionDensity !== 'MINIMAL' && !shared?.ctaProtection.active &&
+    !isElementSuppressed('VISUAL_TREATMENT', profile);
+  if (profile && shared && (!shared.treatmentAvailability.allowed || isElementSuppressed('VISUAL_TREATMENT', profile)) && !corridorCanChange) {
     return {
       render: false,
       startAfterSec: shared.treatmentAvailability.startAfterSec,
@@ -1560,7 +1587,7 @@ function evaluateSingleVisualTreatment(
     spatial?.reservedCaptionRegion ||
     buildReservedCaptionRegion(scene, false, Boolean(scene?.visual_evidence), Boolean(scene?.broll));
 
-  if (spatial?.isCloseUpOrDominant && (plan.template === 'ANIMATED_LIST' || plan.template === 'ICON_NETWORK' || plan.template === 'BEFORE_AFTER')) {
+  if (!options?.programmaticLayouts && spatial?.isCloseUpOrDominant && (plan.template === 'ANIMATED_LIST' || plan.template === 'ICON_NETWORK' || plan.template === 'BEFORE_AFTER')) {
     return {
       render: false,
       startAfterSec: 0,
@@ -1578,7 +1605,8 @@ function evaluateSingleVisualTreatment(
     ? (profile.headlinePriority !== 'SUPPRESSED' && evaluateCandidateUpperHeadlineGate(scene).render)
     : evaluateCandidateUpperHeadlineGate(scene).render;
   const textHeavy = isTextHeavyTreatment(plan);
-  const duplicateText = hasDuplicateSemanticText(scene, plan);
+  const diagram = ['ICON_NETWORK', 'PROCESS_STEPS', 'ARROW_FLOW', 'TIMELINE'].includes(plan.template);
+  const duplicateText = hasDuplicateSemanticText(scene, plan) && !(options?.programmaticLayouts && diagram);
 
   if (duplicateText && hasUpperHeadline && profile?.talkingHeadPriority === 'PRIMARY') {
     return {
@@ -1594,7 +1622,11 @@ function evaluateSingleVisualTreatment(
     };
   }
 
-  if (duplicateText && textHeavy) {
+  const conciseEmphasis = options?.programmaticLayouts && plan.params.type === 'KEYWORD_POP' &&
+    !plan.params.supportingText && plan.params.mainWord.trim().split(/\s+/).length <= 3 && !hasUpperHeadline &&
+    String(scene.caption ?? '').toLowerCase().includes(plan.params.mainWord.toLowerCase()) &&
+    !areVisualMessagesDuplicate(String(scene.caption ?? ''), plan.params.mainWord);
+  if (duplicateText && textHeavy && !conciseEmphasis) {
     return {
       render: false,
       startAfterSec: 0,
@@ -1609,20 +1641,23 @@ function evaluateSingleVisualTreatment(
   }
 
   const sceneDur = Math.max(0.1, Number(scene?.end || 0) - Number(scene?.start || 0)) || 3.0;
-  const baseStartAfterSec = options?.baseStartAfterSec ?? (
-    shared
-      ? (hasUpperHeadline && textHeavy
-          ? Math.max(shared.treatmentAvailability.startAfterSec, profile?.hookFocalLockDurationSec || 0)
-          : shared.treatmentAvailability.startAfterSec)
-      : 0
-  );
+  const actualHeadlineWindow = options?.occupiedWindows?.find((window) => window.label === 'Headline');
+  const hookLock = profile?.hookFocalLockActive ? profile.hookFocalLockDurationSec || 1.2 : 0;
+  const baseStartAfterSec = options?.baseStartAfterSec ?? (programmatic
+    ? Math.max(hookLock, textHeavy ? actualHeadlineWindow?.endSec ?? 0 : 0)
+    : shared?.treatmentAvailability.startAfterSec ?? 0);
 
   const treatmentText = getTreatmentText(plan) || getCandidateHeadline(scene) || plan.template;
   const treatmentCategory = plan.template === 'KEYWORD_POP' || plan.template === 'CLAIM_CARD'
     ? 'compact_card'
     : 'large_card';
-  const maxScale = plan.template === 'KEYWORD_POP' ? 1.12 : 1.05;
+  const maxScale = plan.template === 'KEYWORD_POP' ? 1.12 : programmatic ? 1 : 1.05;
 
+  const minReadableDurationSec = programmatic ? treatmentLayoutMetrics().minDurationSec : Math.min(1.0, Math.max(0.6, sceneDur * 0.45));
+  if (programmatic && Math.min(plan.duration, sceneDur - baseStartAfterSec) < minReadableDurationSec) {
+    return { render: false, startAfterSec: baseStartAfterSec, placement: plan.placement, spatialPlacement: 'suppressed',
+      strategy: 'SUPPRESSED', suppressionReason: 'READABLE_WINDOW_TOO_SHORT', reason: 'Programmatic treatment has insufficient readable time.' };
+  }
   const validatedTreatmentRegion = resolveAdaptiveSpatialFit(
     spatial,
     spatial?.recommendedPlacement,
@@ -1636,11 +1671,44 @@ function evaluateSingleVisualTreatment(
       reservedCaptionRegion,
       baseStartAfterSec,
       sceneDurationSec: options?.sceneDurationSec ?? sceneDur,
-      minReadableDurationSec: Math.min(1.0, Math.max(0.6, sceneDur * 0.45)),
+      minReadableDurationSec,
+      treatmentParams: programmatic ? plan.params : undefined,
     }
   );
 
-  if (validatedTreatmentRegion.placement === 'suppressed' || !validatedTreatmentRegion.anchor) {
+  if (programmatic && (!validatedTreatmentRegion.anchor ||
+      (scene.aiCreativeIntent?.visualRepresentation === 'PROGRAMMATIC_BROLL' && scene.aiCreativeIntent?.talkingHeadPriority === 'LOW'))) {
+    const creativeRole = scene.adRole || scene.role;
+    const permitsReframe = options?.allowProgrammaticReframe !== false && !['hook', 'cta', 'offer', 'proof'].includes(creativeRole) && scene.role !== 'hook' &&
+      !scene.broll && !scene.visual_evidence && scene.aiCreativeIntent?.talkingHeadPriority !== 'HIGH';
+    const wantsCutaway = scene.aiCreativeIntent?.visualRepresentation === 'PROGRAMMATIC_BROLL' &&
+      scene.aiCreativeIntent?.talkingHeadPriority === 'LOW' && profile?.talkingHeadPriority !== 'PRIMARY';
+    const startAfterSec = Math.max(baseStartAfterSec, ...(options?.occupiedWindows ?? []).map((window) => window.endSec));
+    const modes = wantsCutaway ? (['cutaway', 'split'] as const) : (['split'] as const);
+    for (const mode of modes) {
+      if (!permitsReframe || Math.min(plan.duration, sceneDur - startAfterSec) < minReadableDurationSec) break;
+      const presenterBounds = mode === 'split' ? { x: 8, y: 6, width: 84, height: 33 } : null;
+      const top = mode === 'split' ? 45 : 8;
+      const bottom = Math.min(88, reservedCaptionRegion?.y ? reservedCaptionRegion.y - 2 : 88);
+      const requested = { x: 8, y: top, width: 84, height: bottom - top };
+      const fit = estimateTextFit(treatmentText, requested, treatmentCategory, undefined, {
+        variant: 'COMPACT', maxAnimationScale: 1, reservedCaptionRegion, treatmentParams: plan.params,
+      });
+      const strategy = mode === 'split' ? 'SPLIT_REFRAME' : 'PROGRAMMATIC_CUTAWAY';
+      validatedTreatmentRegion.alternativesEvaluated.push({ strategy, placement: 'center', variant: 'COMPACT', startAfterSec,
+        accepted: fit.fits, reason: fit.reason });
+      if (!fit.approvedBounds) continue;
+      return { render: true, startAfterSec, placement: 'CENTER', spatialPlacement: 'center', spatialAnchor: fit.approvedBounds,
+        variant: 'COMPACT', maxAnimationScale: 1, estimatedBoundsUsed: true, strategy,
+        reason: mode === 'split' ? 'Presenter retained in a separate uncropped frame.' : 'Approved programmatic visual replaces picture during narration.',
+        alternativesEvaluated: validatedTreatmentRegion.alternativesEvaluated,
+        layout: { mode, presenterBounds, visualBounds: fit.approvedBounds, captionBounds: reservedCaptionRegion,
+          metrics: treatmentLayoutMetrics('COMPACT') } };
+    }
+  }
+
+  if (validatedTreatmentRegion.placement === 'suppressed' || !validatedTreatmentRegion.anchor ||
+      (programmatic && sceneDur - validatedTreatmentRegion.startAfterSec < minReadableDurationSec)) {
     return {
       render: false,
       startAfterSec: validatedTreatmentRegion.startAfterSec,
@@ -1660,6 +1728,11 @@ function evaluateSingleVisualTreatment(
 
   return {
     render: true,
+    layout: programmatic ? {
+      mode: /^(side_|upper_)/.test(validatedTreatmentRegion.placement) ? 'pip' : 'overlay',
+      presenterBounds: { x: 0, y: 0, width: 100, height: 100 }, visualBounds: validatedTreatmentRegion.anchor,
+      captionBounds: reservedCaptionRegion, metrics: treatmentLayoutMetrics(validatedTreatmentRegion.variant),
+    } : undefined,
     startAfterSec: validatedTreatmentRegion.startAfterSec,
     placement: resolvedPlacement,
     spatialPlacement: validatedTreatmentRegion.placement,
@@ -1686,6 +1759,8 @@ export function resolveUnifiedVisualLayersDecision(
     reservedCaptionRegion?: NormalizedRect;
     headlineDecision?: HeadlineCompositionDecision;
     currentTime?: number;
+    programmaticLayouts?: boolean;
+    allowProgrammaticReframe?: boolean;
   }
 ): UnifiedVisualAuthorityResult {
   const spatial: SubjectSpatialAnalysis | undefined = scene?.composition_profile?.spatialAnalysis || scene?.spatial_analysis;
@@ -1718,8 +1793,13 @@ export function resolveUnifiedVisualLayersDecision(
     internalFormat?: 'typography' | 'motion_graphic' | 'data_card';
   }> = [];
 
-  const vtPlan = scene?.visual_treatment as VisualTreatmentPlan | undefined;
-  if (vtPlan && vtPlan.family !== 'TALKING_HEAD') {
+  const preferredPlan = scene?.visual_treatment as VisualTreatmentPlan | undefined;
+  const plans = new Map<VisualTreatmentPlan['template'], VisualTreatmentPlan>();
+  for (const plan of [preferredPlan, ...(scene?.visual_treatment_candidates ?? [])]) {
+    if (plan && !plans.has(plan.template)) plans.set(plan.template, plan);
+  }
+  for (const vtPlan of plans.values()) {
+    if (vtPlan.family === 'TALKING_HEAD') continue;
     const startAfterSec = shared ? shared.treatmentAvailability.startAfterSec : 0;
     const vtDur = Math.max(0.8, Math.min(vtPlan.duration || sceneDur, sceneDur - startAfterSec));
     candidates.push({
@@ -1729,7 +1809,7 @@ export function resolveUnifiedVisualLayersDecision(
         templateOrType: vtPlan.template,
         content: getTreatmentText(vtPlan) || getCandidateHeadline(scene) || vtPlan.template,
         semanticPurpose: vtPlan.rationale || scene?.aiCreativeIntent?.visualPurpose || scene?.visual_intent || 'visual_treatment',
-        priority: 100,
+        priority: Math.max(61, 100 - candidates.length),
         startTimeSec: sceneStart + startAfterSec,
         endTimeSec: Math.min(sceneEnd, sceneStart + startAfterSec + vtDur),
         preferredPlacement: spatial?.recommendedPlacement,
@@ -1769,22 +1849,50 @@ export function resolveUnifiedVisualLayersDecision(
   const visualLayers: UnifiedVisualLayerDecision[] = [];
   const approvedLayers: UnifiedVisualLayerDecision[] = [];
 
+  let selectedTreatment: VisualTreatmentPlan | undefined;
+  let treatmentLayout: ProgrammaticVisualLayout | undefined;
   for (const item of candidates) {
     const c = item.candidate;
 
     if (item.vtPlan) {
-      const vtDecision = evaluateSingleVisualTreatment(scene, item.vtPlan, {
+      if (selectedTreatment) continue;
+      let candidatePlan = item.vtPlan;
+      if (options?.programmaticLayouts && candidatePlan.params.type === 'CLAIM_CARD' && candidatePlan.params.verifiedBadge === 'VERIFIED EVIDENCE') {
+        candidatePlan = { ...candidatePlan, params: { ...candidatePlan.params, verifiedBadge: 'INSIGHT', authorOrSource: undefined } };
+      }
+      const fitOptions: SpatialFitValidationOptions = {
         reservedCaptionRegion,
         occupiedWindows,
         sceneDurationSec: sceneDur,
-      });
+        programmaticLayouts: options?.programmaticLayouts,
+        allowProgrammaticReframe: options?.allowProgrammaticReframe,
+      };
+      let vtDecision = evaluateSingleVisualTreatment(scene, candidatePlan, fitOptions);
+      const params = candidatePlan.params;
+      if (!vtDecision.render && options?.programmaticLayouts && params?.type === 'KEYWORD_POP' &&
+          params.supportingText && params.mainWord.trim() && params.mainWord.trim().split(/\s+/).length <= 3 &&
+          String(scene.caption ?? '').toLowerCase().includes(params.mainWord.toLowerCase()) &&
+          ['SEMANTIC_DUPLICATION_GUARD', 'SPATIAL_NO_SAFE_CORRIDOR', 'SPATIAL_HEAD_AND_CAPTION_CONFLICT', 'SPATIAL_SUBJECT_HEAD_CONFLICT',
+            'SPATIAL_CAPTION_RESERVATION_CONFLICT', 'SPATIAL_PLATFORM_SAFE_ZONE_VIOLATION'].includes(vtDecision.suppressionReason ?? '')) {
+        const compact = { ...candidatePlan, variant: 'COMPACT' as const, params: { ...params, supportingText: undefined } };
+        const decision = evaluateSingleVisualTreatment(scene, compact, fitOptions);
+        const alternatives: VisualAlternativeEvaluation[] = [
+          ...(vtDecision.alternativesEvaluated ?? []), ...(decision.alternativesEvaluated ?? []),
+          { strategy: 'SEMANTIC_COMPRESSION', accepted: decision.render, reason: decision.reason },
+        ];
+        if (decision.render) {
+          candidatePlan = compact;
+          vtDecision = { ...decision, strategy: 'SEMANTIC_COMPRESSION', alternativesEvaluated: alternatives,
+            reason: 'Short transcript emphasis retained after removing redundant supporting text.' };
+        } else vtDecision = { ...vtDecision, alternativesEvaluated: alternatives };
+      }
 
-      const vtDur = Math.max(0.6, Math.min(item.vtPlan.duration || sceneDur, sceneDur - vtDecision.startAfterSec));
+      const vtDur = Math.max(0.6, Math.min(candidatePlan.duration || sceneDur, sceneDur - vtDecision.startAfterSec));
       const unifiedVt: UnifiedVisualLayerDecision = {
         id: c.id,
         source: 'visual_treatment',
         templateOrType: c.templateOrType,
-        content: c.content,
+        content: getTreatmentText(candidatePlan) || c.content,
         semanticPurpose: c.semanticPurpose,
         priority: c.priority,
         startTimeSec: sceneStart + vtDecision.startAfterSec,
@@ -1807,6 +1915,8 @@ export function resolveUnifiedVisualLayersDecision(
 
       visualLayers.push(unifiedVt);
       if (unifiedVt.render && unifiedVt.spatialAnchor) {
+        selectedTreatment = candidatePlan;
+        treatmentLayout = vtDecision.layout;
         approvedLayers.push(unifiedVt);
         occupiedWindows.push({
           label: c.id,
@@ -1830,7 +1940,7 @@ export function resolveUnifiedVisualLayersDecision(
         approvedLayers.some(
           (approved) =>
             approved.source === 'visual_treatment' &&
-            (areVisualMessagesDuplicate(approved.content, c.content) ||
+            (treatmentLayout?.mode === 'split' || treatmentLayout?.mode === 'cutaway' || areVisualMessagesDuplicate(approved.content, c.content) ||
               (shared && approvedLayers.length >= Math.max(1, shared.treatmentAvailability.maxConcurrentVisualLayers)))
         )
       ) {
@@ -1885,7 +1995,7 @@ export function resolveUnifiedVisualLayersDecision(
         variant: 'BOLD',
         supportsCompact: true,
         maxAnimationScale: c.maxAnimationScale,
-        baseStartAfterSec: shared?.hookFocalLockActive || headlineDecision.render ? Math.min(sceneDur, 0) : 0,
+        baseStartAfterSec: profile?.hookFocalLockActive || headlineDecision.render ? Math.min(sceneDur, 0) : 0,
         sceneDurationSec: sceneDur,
         minReadableDurationSec: Math.min(0.8, Math.max(0.5, sceneDur * 0.4)),
       });
@@ -1935,7 +2045,8 @@ export function resolveUnifiedVisualLayersDecision(
   }
 
   // Project legacy fields strictly from unified visualLayers decision
-  const vtLayer = visualLayers.find((l) => l.source === 'visual_treatment');
+  const vtLayer = approvedLayers.find((l) => l.source === 'visual_treatment') ??
+    visualLayers.find((l) => l.source === 'visual_treatment');
   const elapsed = getSceneElapsed(scene, options?.currentTime);
   const temporalWait = vtLayer && vtLayer.render && elapsed !== undefined && elapsed < vtLayer.startAfterSec;
 
@@ -2000,6 +2111,10 @@ export function resolveUnifiedVisualLayersDecision(
   return {
     headline: headlineDecision,
     visualLayers,
+    treatmentCandidates: candidates.filter((item) => item.vtPlan).map((item) => item.candidate),
+    selectedTreatment,
+    selectedTreatmentId: vtLayer?.render ? vtLayer.id : undefined,
+    treatmentLayout,
     visualTreatment,
     internalVisualLayer,
   };
@@ -2011,15 +2126,16 @@ export function getVisualTreatmentCompositionDecision(
   currentTime?: number,
   options?: SpatialFitValidationOptions
 ): VisualTreatmentLayerDecision {
-  if (!scene || !plan || plan.family === 'TALKING_HEAD') {
+  const explicitNull = scene?.finalRenderContract?.visualTreatment?.plan === null;
+  if (!scene || !plan || plan.family === 'TALKING_HEAD' || explicitNull) {
     return {
       render: false,
       startAfterSec: 0,
       placement: 'CENTER',
       spatialPlacement: 'suppressed',
       strategy: 'SUPPRESSED',
-      suppressionReason: 'NO_VISUAL_TREATMENT',
-      reason: 'No visual treatment is available for this frame.',
+      suppressionReason: explicitNull ? 'CONTRACT_EXPLICIT_NULL' : 'NO_VISUAL_TREATMENT',
+      reason: explicitNull ? 'Final contract explicitly suppresses visual treatment.' : 'No visual treatment is available for this frame.',
     };
   }
 

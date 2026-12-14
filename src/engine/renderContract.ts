@@ -1,5 +1,6 @@
 import type {
   FinalSceneRenderContract,
+  ProgrammaticVisualLayout,
   NormalizedRect,
   SceneEditPlan,
   SoundEffectType,
@@ -59,7 +60,8 @@ function validateApprovedSpatialBounds(
   internalStartAfterSec: number,
   internalDurationSec: number,
   internalEstimated: boolean,
-  reservedCaptionRegion: NormalizedRect | undefined
+  reservedCaptionRegion: NormalizedRect | undefined,
+  treatmentLayout?: ProgrammaticVisualLayout,
 ): SpatialCollisionCheckResult {
   const spatial = scene.spatial_analysis;
   const sceneDur = Math.max(0.1, Number(scene.end || 0) - Number(scene.start || 0));
@@ -82,13 +84,15 @@ function validateApprovedSpatialBounds(
       platformSafeZonePassed = false;
       reasons.push(`${label} bounds (${scaled.x},${scaled.y},${scaled.width}x${scaled.height}) exceed platform safe zone.`);
     }
-    if (spatial?.is_talking_head && spatial.headProtectedRegion && spatial.headProtectedRegion.width > 0) {
-      const pad = Math.min(4, Math.max(2, (spatial.safeClearancePadding || 4) * 0.5));
+    const reframed = label === 'VisualTreatment' && (treatmentLayout?.mode === 'split' || treatmentLayout?.mode === 'cutaway');
+    const protectedBounds = reframed ? treatmentLayout.presenterBounds : spatial?.is_talking_head ? spatial.headProtectedRegion : undefined;
+    if (protectedBounds && protectedBounds.width > 0) {
+      const pad = Math.min(4, Math.max(2, (spatial?.safeClearancePadding || 4) * 0.5));
       const headPad: NormalizedRect = {
-        x: Math.max(0, spatial.headProtectedRegion.x - pad),
-        y: Math.max(0, spatial.headProtectedRegion.y - pad),
-        width: Math.min(100, spatial.headProtectedRegion.width + pad * 2),
-        height: Math.min(100, spatial.headProtectedRegion.height + pad * 2),
+        x: Math.max(0, protectedBounds.x - pad),
+        y: Math.max(0, protectedBounds.y - pad),
+        width: Math.min(100, protectedBounds.width + pad * 2),
+        height: Math.min(100, protectedBounds.height + pad * 2),
       };
       if (!isRectClearOfProtectedZone(scaled, headPad, 0)) {
         subjectSafeZonePassed = false;
@@ -186,7 +190,7 @@ function validateApprovedSpatialBounds(
   };
 }
 
-const visualCapabilityVersion = 1;
+const visualCapabilityVersion = 2;
 
 function fingerprint(value: unknown): string {
   const canonical = JSON.stringify(value, (_key, item) => {
@@ -236,7 +240,7 @@ function externalInputs(scene: SceneEditPlan): SceneEditPlan {
   const previous = scene.finalRenderContract;
   const candidates = externalInputFingerprints(scene);
   const recorded = previous?.externalInputFingerprints;
-  const unchangedLegacyInput = !recorded && previous?.visualCapabilityVersion === visualCapabilityVersion &&
+  const unchangedLegacyInput = !recorded && previous?.visualCapabilityVersion !== undefined &&
     previous.visualInputFingerprint === visualInputFingerprint(scene);
   const keepNullBroll = previous?.evidence?.broll === null &&
     (unchangedLegacyInput || recorded?.broll === candidates.broll);
@@ -249,21 +253,34 @@ function externalInputs(scene: SceneEditPlan): SceneEditPlan {
   };
 }
 
+function treatmentInputFingerprint(scene: SceneEditPlan): string {
+  return fingerprint([scene.visual_treatment, scene.visual_treatment_candidates]);
+}
+
 export function buildFinalSceneRenderContract(
   scene: SceneEditPlan,
   sceneIndex: number,
   source: FinalSceneRenderContract['source'] = 'approved_scene_plan',
   timeline?: readonly SceneEditPlan[],
   assetIdentities?: ReadonlyMap<string, string>,
+  programmaticLayouts = false,
 ): FinalSceneRenderContract {
   // Strip any previous finalRenderContract and any post-hoc/spatial suppression so rebuilds remain idempotent
   const semanticSuppression =
     scene.typographySuppressionReason && !isSpatialOrPostHocHeadlineSuppression(scene.typographySuppressionReason)
       ? scene.typographySuppressionReason
       : undefined;
+  const previous = scene.finalRenderContract;
+  const treatmentInput = treatmentInputFingerprint(scene);
+  const keepNullTreatment = previous?.visualTreatment?.plan === null &&
+    (previous.treatmentInputFingerprint === treatmentInput ||
+      (!previous.treatmentInputFingerprint && previous.visualInputFingerprint === visualInputFingerprint(scene)));
   const cleanScene: SceneEditPlan = {
     ...externalInputs(scene),
-    visual_treatment: scene.finalRenderContract?.visualTreatment?.plan === null ? undefined : scene.visual_treatment,
+    visual_treatment: keepNullTreatment ? undefined : scene.visual_treatment,
+    visual_treatment_candidates: keepNullTreatment || (scene.visual_treatment &&
+      fingerprint([scene.visual_treatment]) !== fingerprint([scene.visual_treatment_candidates?.[0]]))
+      ? undefined : scene.visual_treatment_candidates,
     typographySuppressionReason: semanticSuppression,
     finalRenderContract: undefined,
   };
@@ -310,8 +327,15 @@ export function buildFinalSceneRenderContract(
   };
 
   // Single Visual Authority (T01 + T02 + T03): evaluates headline + visual_treatment + internal brollFormat cleanly
+  const carriesEvidence = programmaticLayouts && timeline?.slice(0, sceneIndex).some((previous, index) => {
+    if (!previous.visual_evidence) return false;
+    const hold = getEvidenceHoldWindow(previous, timeline, index, timeline.at(-1)?.end);
+    return hold.holdRequired && hold.holdUntilSec > cleanScene.start;
+  });
   const unified = resolveUnifiedVisualLayersDecision(evaluationScene, {
     reservedCaptionRegion,
+    programmaticLayouts,
+    allowProgrammaticReframe: !carriesEvidence,
   });
 
   const headlineDecision = unified.headline;
@@ -323,7 +347,7 @@ export function buildFinalSceneRenderContract(
 
   const visualTreatmentDecision = unified.visualTreatment;
   const treatmentRender = Boolean(visualTreatmentDecision.render && visualTreatmentDecision.spatialAnchor);
-  const vtLayer = unified.visualLayers.find((l) => l.source === 'visual_treatment');
+  const vtLayer = unified.visualLayers.find((l) => l.id === unified.selectedTreatmentId);
 
   const internalDecision = unified.internalVisualLayer;
   const internalRender = Boolean(internalDecision.render && internalDecision.spatialAnchor);
@@ -362,7 +386,8 @@ export function buildFinalSceneRenderContract(
     internalDecision.startAfterSec || 0,
     internalDecision.durationSec || sceneDur,
     Boolean(internalDecision.estimatedBoundsUsed),
-    reservedCaptionRegion
+    reservedCaptionRegion,
+    unified.treatmentLayout,
   );
 
   const aiIntentPresent = Boolean(cleanScene.aiCreativeIntent);
@@ -395,6 +420,7 @@ export function buildFinalSceneRenderContract(
     contractVersion: 'final-scene-render-contract/v1',
     visualCapabilityVersion,
     visualInputFingerprint: visualInputFingerprint(scene),
+    treatmentInputFingerprint: treatmentInput,
     externalInputFingerprints: externalInputFingerprints(scene),
     source,
     sceneId: cleanScene.id,
@@ -410,7 +436,14 @@ export function buildFinalSceneRenderContract(
     visualDecision: cleanScene.visualDecision,
     visualLayers: unified.visualLayers,
     visualTreatment: {
-      plan: scene.finalRenderContract?.visualTreatment?.plan === null ? null : cleanScene.visual_treatment,
+      plan: keepNullTreatment ? null : unified.selectedTreatment ?? cleanScene.visual_treatment,
+      selectedCandidateId: unified.selectedTreatmentId,
+      fallback: treatmentRender ? undefined : cleanScene.role === 'continuation' ? 'NO_CANDIDATE' : 'CLEAN_TALKING_HEAD',
+      contentProvenance: unified.selectedTreatment
+        ? ('assetUrl' in unified.selectedTreatment.params && unified.selectedTreatment.params.assetUrl ? 'authentic_asset' : 'programmatic')
+        : undefined,
+      candidates: unified.treatmentCandidates,
+      layout: unified.treatmentLayout,
       render: treatmentRender,
       startAfterSec: visualTreatmentDecision.startAfterSec,
       placement: visualTreatmentDecision.placement,
@@ -461,8 +494,8 @@ export function buildFinalSceneRenderContract(
       broll: cleanScene.broll ?? (scene.finalRenderContract?.evidence?.broll === null ? null : undefined),
       externalLayers: resolveExternalVisualLayers(
         evaluationScene,
-        treatmentRender && cleanScene.visual_treatment && 'assetUrl' in cleanScene.visual_treatment.params
-          ? cleanScene.visual_treatment.params.assetUrl : undefined,
+        treatmentRender && unified.selectedTreatment && 'assetUrl' in unified.selectedTreatment.params
+          ? unified.selectedTreatment.params.assetUrl : undefined,
         holdEnd, isEvidenceHoldActive(evaluationScene, cleanScene.start), assetIdentities,
       ),
     },
@@ -534,8 +567,9 @@ export function attachFinalSceneRenderContract(
   source: FinalSceneRenderContract['source'] = 'approved_scene_plan',
   timeline?: readonly SceneEditPlan[],
   assetIdentities?: ReadonlyMap<string, string>,
+  programmaticLayouts = false,
 ): SceneEditPlan {
-  const contract = buildFinalSceneRenderContract(scene, sceneIndex, source, timeline, assetIdentities);
+  const contract = buildFinalSceneRenderContract(scene, sceneIndex, source, timeline, assetIdentities, programmaticLayouts);
   const semanticSuppression =
     contract.headline?.suppressionReason && !isSpatialOrPostHocHeadlineSuppression(contract.headline.suppressionReason)
       ? contract.headline.suppressionReason
@@ -565,10 +599,15 @@ export function attachFinalSceneRenderContract(
 }
 
 /** Resolve project-wide hold windows and asset aliases before either Remotion consumer receives the contract. */
-export function resolveProjectVisualContracts(scenes: SceneEditPlan[], assets: readonly { url: string; id: string }[] = []): SceneEditPlan[] {
+export function resolveProjectVisualContracts(
+  scenes: SceneEditPlan[],
+  assets: readonly { url: string; id: string }[] = [],
+  programmaticLayouts = false,
+): SceneEditPlan[] {
   const identities = new Map(assets.map(({ url, id }) => [url, id]));
   const timeline = scenes.map(externalInputs);
   const context = fingerprint({
+    programmaticLayouts,
     timeline: timeline.map(({ start, end, role, adRole, visual_evidence, broll, composition_profile }) => ({
       start, end, role, adRole, visual_evidence, broll,
       primaryAttention: composition_profile?.primaryAttention,
@@ -580,7 +619,7 @@ export function resolveProjectVisualContracts(scenes: SceneEditPlan[], assets: r
     const previous = scene.finalRenderContract;
     if (previous?.sceneIndex === index && previous.visualContextFingerprint === context &&
         hasValidFinalSceneRenderContract(scene)) return scene;
-    const attached = attachFinalSceneRenderContract(scene, index, previous?.source ?? 'legacy_fallback', timeline, identities);
+    const attached = attachFinalSceneRenderContract(scene, index, previous?.source ?? 'legacy_fallback', timeline, identities, programmaticLayouts);
     attached.finalRenderContract!.visualContextFingerprint = context;
     return attached;
   });

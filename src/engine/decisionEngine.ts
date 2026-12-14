@@ -337,7 +337,8 @@ export function calculateBrollNeed(params: BrollNeedParams): BrollNeedResult {
 
 /**
   * Determines the exact VisualDecision based on B-roll need score & asset availability:
-  * - If NO user assets: ONLY KEEP_AROLL, PUNCH_IN, TEXT_EMPHASIS
+  * - Asset-free editorial graphics are decided separately by the treatment composition pipeline.
+  * - Without authentic assets, this external-B-roll decision only allows KEEP_AROLL, PUNCH_IN, TEXT_EMPHASIS
   * - If user assets available & score >= 70: BROLL / PRODUCT_DEMO / SCREENSHOT / GRAPH / SPLIT_SCREEN
   * - If strongEmotion: protect A-roll (KEEP_AROLL or PUNCH_IN, never full B-roll overlay)
   */
@@ -348,7 +349,7 @@ export function determineVisualDecision(
 ): VisualDecision {
   const { score, strongEmotion } = brollNeed;
 
-  // RULE 6: If NO user assets available, visualDecision can ONLY be KEEP_AROLL, PUNCH_IN, TEXT_EMPHASIS
+  // External media requires an authentic asset; programmatic treatment planning is independent.
   if (!hasBrollAssetAvailable) {
     if (strongEmotion) {
       return score >= 45 ? 'PUNCH_IN' : 'KEEP_AROLL';

@@ -1,4 +1,5 @@
 import { TreatmentFamily, TreatmentTemplateType } from './types';
+import type { VisualTreatmentPlan } from './types';
 import { ContentRole } from '../types';
 
 export interface TreatmentTemplateMeta {
@@ -230,4 +231,33 @@ export function getTemplateMeta(template: TreatmentTemplateType): TreatmentTempl
 
 export function getTemplatesForFamily(family: TreatmentFamily): TreatmentTemplateMeta[] {
   return Object.values(TREATMENT_REGISTRY).filter((t) => t.family === family);
+}
+
+/** Validate the payload before any renderer schedules the selected treatment. */
+export function hasRenderableTreatmentData(plan: VisualTreatmentPlan): boolean {
+  const params = plan.params;
+  if (!Object.hasOwn(TREATMENT_REGISTRY, plan.template) || !params || params.type !== plan.template ||
+      !Number.isFinite(plan.duration) || plan.duration <= 0) return false;
+  const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+  if (TREATMENT_REGISTRY[plan.template].requiresUserAsset && !('assetUrl' in params && text(params.assetUrl))) return false;
+  switch (params.type) {
+    case 'NUMBER_COUNTER': return Number.isFinite(params.fromValue) && Number.isFinite(params.toValue) && text(params.formattedTarget);
+    case 'PERCENTAGE_GROWTH': return [params.fromValue, params.toValue].every((value) => text(value) && /\d/.test(value));
+    case 'SIMPLE_BAR_CHART': return Array.isArray(params.bars) && params.bars.length > 0 &&
+      params.bars.every((bar) => bar && Number.isFinite(bar.value) && text(bar.label));
+    case 'ICON_NETWORK': return text(params.centerNode?.label) && text(params.centerNode?.icon) &&
+      Array.isArray(params.orbitNodes) && params.orbitNodes.length > 1 &&
+      params.orbitNodes.every((node) => node && text(node.label) && text(node.icon));
+    case 'PROCESS_STEPS': return Array.isArray(params.steps) && params.steps.length > 1 && params.steps.every((step) => text(step?.title));
+    case 'ARROW_FLOW': return Array.isArray(params.nodes) && params.nodes.length > 1 && params.nodes.every((node) => text(node?.label));
+    case 'TIMELINE': return Array.isArray(params.milestones) && params.milestones.length > 1 &&
+      params.milestones.every((item) => text(item?.title) && text(item?.timeLabel));
+    case 'ANIMATED_LIST': return Array.isArray(params.items) && params.items.length > 1 && params.items.every((item) => text(item?.text));
+    case 'PRODUCT_CARD': return text(params.productName) && Array.isArray(params.features) && params.features.every(text);
+    case 'KEYWORD_POP': return text(params.mainWord);
+    case 'CLAIM_CARD': return text(params.claim);
+    case 'BEFORE_AFTER': return text(params.beforeText) && text(params.afterText);
+    case 'CTA_ACTION': return text(params.actionButtonText);
+    default: return true;
+  }
 }

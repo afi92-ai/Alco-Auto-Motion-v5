@@ -62,22 +62,10 @@ function App() {
     };
   }, [props]);
 
-  if (!props) return <p role="status">{error || 'Menunggu project aktif…'}</p>;
-  return <>
-    <Player ref={player} component={AlcoPrototype} inputProps={props} controls fps={video.fps}
-      compositionWidth={video.width} compositionHeight={video.height} durationInFrames={props.durationInFrames!}
-      style={{ width: '100%', aspectRatio: '9 / 16' }} />
-    {!!props.diagnostics?.length && <details style={{ padding: 8 }}>
-      <summary>{props.diagnostics.some((item) => item.states.includes('APPROVED') && !item.states.includes('SCHEDULED'))
-        ? 'Visual INCOMPLETE' : 'Visual terjadwal, runtime belum diverifikasi'}</summary>
-      <ul>{props.diagnostics.map((item, i) => <li key={i}>Scene {item.sceneId} · {item.layer} · {item.states.join(' / ')}
-        {item.reason && ' · ' + item.reason}</li>)}</ul>
-    </details>}
-    {!!props.warnings?.length && <details style={{ padding: 8 }}>
-      <summary>{props.warnings.length} catatan paritas visual</summary>
-      <ul>{props.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
-    </details>}
-  </>;
+  if (!props) return <p role="status" style={{ padding: 12 }}>{error || 'Menyiapkan pratinjau…'}</p>;
+  return <Player ref={player} component={AlcoPrototype} inputProps={props} controls fps={video.fps}
+    compositionWidth={video.width} compositionHeight={video.height} durationInFrames={props.durationInFrames!}
+    style={{ width: '100%', aspectRatio: '9 / 16' }} />;
 }
 
 createRoot(document.getElementById('root')!).render(<App />);

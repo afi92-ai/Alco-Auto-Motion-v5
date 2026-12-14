@@ -26,6 +26,9 @@ type Job = {
   execution: 'running' | 'completed' | 'failed' | 'cancelled';
   validation: 'pending' | 'passed' | 'failed';
   renderedFrames: number; encodedFrames: number; totalFrames: number;
+  sourceDuration: number; plannedDuration: number;
+  scheduledSfx: NonNullable<ReturnType<typeof adaptSnapshot>['cues']>;
+  buildIdentity?: string;
   timingsMs: Partial<Record<Phase, number>>; bundleReused?: boolean;
   warnings: string[]; diagnostics: LayerDiagnostic[]; visualCompleteness: 'INCOMPLETE' | 'SCHEDULED_NOT_VERIFIED'; evidence?: Awaited<ReturnType<typeof validateOutput>>; error?: string;
 };
@@ -132,13 +135,14 @@ export async function registerInternalRemotion(app: Express) {
     if (!file || attempt?.job.state !== 'running') { res.sendStatus(404); return; }
     res.set('Access-Control-Allow-Origin', '*').set('X-Content-Type-Options', 'nosniff').type(file.mimetype).sendFile(file.path);
   });
-  app.get(route + '/job/:id/download', (req, res) => {
+  app.get([route + '/job/:id/download', route + '/job/:id/output.mp4'], (req, res) => {
     const attempt = attempts.get(req.params.id);
     if (!attempt || attempt.job.state !== 'ready' || attempt.job.validation !== 'passed' || !attempt.job.evidence) {
       res.sendStatus(404);
       return;
     }
-    res.download(attempt.output, 'alco-remotion-internal.mp4');
+    if (req.path.endsWith('/download')) res.download(attempt.output, 'alco-remotion-internal.mp4');
+    else res.set('X-Content-Type-Options', 'nosniff').type('video/mp4').sendFile(attempt.output);
   });
   app.delete(route + '/job/:id', (req, res) => {
     const attempt = attempts.get(req.params.id);
@@ -169,6 +173,7 @@ export async function registerInternalRemotion(app: Express) {
       }
       uploaded = true;
       let props: ReturnType<typeof adaptSnapshot>;
+      let sourceDuration: number;
       const id = randomUUID();
       const staged = new Map<string, Express.Multer.File>();
       const base = 'http://127.0.0.1:' + req.socket.localPort + route;
@@ -206,7 +211,7 @@ export async function registerInternalRemotion(app: Express) {
         props = adaptSnapshot(scenes, base + '/job/' + id + '/source.mp4', 'ALCO internal', true, mapped);
         props.sfxBase = base + '/sfx/';
         const input = await probe(source.path);
-        const sourceDuration = Number(input.format?.duration);
+        sourceDuration = Number(input.format?.duration);
         const lastFrame = Math.max(...(props.spans ?? []).map((span) => span.sourceFrom + span.to - span.from));
         if (!Number.isFinite(sourceDuration) || lastFrame - 1 >= sourceDuration * video.fps ||
             !input.streams?.some((stream) => stream.codec_type === 'audio') ||
@@ -224,6 +229,8 @@ export async function registerInternalRemotion(app: Express) {
       const diagnostics = props.diagnostics ?? [];
       const incomplete = diagnostics.some((layer) => layer.states.includes('APPROVED') && !layer.states.includes('SCHEDULED'));
       const job: Job = { id, state: 'running', phase: 'bundle', execution: 'running', validation: 'pending',
+        sourceDuration, plannedDuration: totalFrames / video.fps, scheduledSfx: props.cues ?? [],
+        buildIdentity: process.env.GIT_COMMIT_SHA?.match(/^[a-f0-9]{7,40}$/i)?.[0],
         renderedFrames: 0, encodedFrames: 0, totalFrames, timingsMs: {}, warnings: props.warnings ?? [], diagnostics,
         visualCompleteness: incomplete ? 'INCOMPLETE' : 'SCHEDULED_NOT_VERIFIED' };
       const attempt: Attempt = { job, input: source.path, assets: staged, output: join(workspace, id + '.mp4'),
