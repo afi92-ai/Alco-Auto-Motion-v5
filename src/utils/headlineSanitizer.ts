@@ -597,6 +597,18 @@ export function shouldRenderUpperHeadline(scene: Partial<SceneEditPlan> | any): 
   return shouldRenderCandidateUpperHeadline(scene);
 }
 
+export function isContentBearingInternalBroll(format: string, scene?: Partial<SceneEditPlan>): boolean {
+  if (scene?.brollFormat !== format) return false;
+  return (format === 'motion_graphic' && scene.brollSource === 'internal_motion' && scene.brollTypeUsed === 'motion_graphic_broll') ||
+    (format === 'typography' && scene.brollSource === 'internal_typography' && scene.brollTypeUsed === 'typography_broll') ||
+    (format === 'data_card' && scene.brollSource === 'internal_data_card' && scene.brollTypeUsed === 'data_card_broll');
+}
+
+export function hasStrongBrollEmotion(text: string, intensity?: number): boolean {
+  return (intensity ?? 0) >= 8 ||
+    /MARAH|SEDIH|KAGET|TERKEJUT|JUJUR|SENANG|BANGGA|PAHAM|SERIUS|RAHASIA|JUJUR YA/i.test(text);
+}
+
 /**
  * Determines if internal visual layer (e.g. typography, motion graphic, data card)
  * should render. Honors FinalSceneRenderContract.internalVisualLayer when present.
@@ -624,9 +636,15 @@ export function shouldRenderInternalLayer(
 
   // Step 9.4B.2: Check composition profile suppression for decorative motion / typography
   const profile = scene?.composition_profile;
+  if (isContentBearingInternalBroll(formatName, scene) &&
+      (profile?.hookFocalLockActive || profile?.primaryAttention === 'CTA_ACTION_BADGE' ||
+        scene?.adRole === 'cta' || hasStrongBrollEmotion(scene?.caption ?? '', scene?.scores?.emotional_intensity) ||
+        scene?.aiCreativeIntent?.visualNeed === 'NONE' || scene?.aiCreativeIntent?.visualRepresentation === 'CLEAN_TALKING_HEAD' ||
+        scene?.aiCreativeIntent?.restraintRecommended)) return false;
   if (profile && Array.isArray(profile.suppressedElements)) {
     if (
       ['motion_graphic', 'typography'].includes(formatName) &&
+      !isContentBearingInternalBroll(formatName, scene) &&
       profile.suppressedElements.includes('DECORATIVE_MOTION_GRAPHICS')
     ) {
       return false;

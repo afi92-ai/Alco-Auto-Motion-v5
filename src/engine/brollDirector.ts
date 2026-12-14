@@ -33,12 +33,12 @@ export function determineBrollDecision(
   directorNote: string;
   matchResult?: AssetMatchResult;
 } {
-  // STRICT RULE: If user did NOT upload supporting assets, NO B-roll or external overlays allowed AT ALL!
+  // Without user assets, there is no authentic external overlay to select.
   if (!userAssets || userAssets.length === 0) {
     return {
       intent: 'none',
       broll: null,
-      directorNote: 'No user assets uploaded: B-roll disabled. Scene relies purely on A-roll, camera motion zooms, and caption emphasis.',
+      directorNote: 'No authentic external asset available. Programmatic visuals are evaluated separately.',
     };
   }
 

@@ -33,6 +33,8 @@ import {
 } from '../types';
 import type { VisualTreatmentPlan, TreatmentPlacement, VisualVariant } from '../visualTreatments/types';
 import {
+  hasStrongBrollEmotion,
+  isContentBearingInternalBroll,
   getCandidateHeadline,
   evaluateCandidateHeadline,
   evaluateCandidateUpperHeadlineGate,
@@ -1532,11 +1534,18 @@ export function getHeadlineCompositionDecision(
   };
 }
 
-function getInternalLayerContent(scene: Partial<SceneEditPlan> | any): string {
-  const candidate = getCandidateHeadline(scene);
-  if (candidate) return candidate;
-  const fallback = scene?.typographyEmphasisText || scene?.key_phrase || scene?.headline || scene?.hookText || '';
-  return String(fallback).replace(/\s+/g, ' ').trim().toUpperCase();
+function getInternalLayerContent(scene: Partial<SceneEditPlan>, format: string): string {
+  const explicit = isContentBearingInternalBroll(format, scene);
+  // Only verbatim captions can serve as source text for new transcript-derived graphics.
+  const phrases = scene.caption_mode === 'verbatim'
+    ? (scene.caption ?? '').replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s+/)
+    : [];
+  if (format === 'data_card' && (explicit || scene.brollSource !== 'user_asset')) {
+    return phrases.find((phrase) => /\p{Nd}/u.test(phrase) && phrase.length <= 72) ?? '';
+  }
+  const candidate = getCandidateHeadline(scene) ||
+    scene.typographyEmphasisText || scene.key_phrase || scene.headline || scene.hookText;
+  return candidate?.trim() || (explicit ? phrases.find((phrase) => phrase.length <= 72) ?? '' : '');
 }
 
 function evaluateSingleVisualTreatment(
@@ -1823,7 +1832,7 @@ export function resolveUnifiedVisualLayersDecision(
 
   const brollFmt = scene?.brollFormat;
   if (brollFmt === 'typography' || brollFmt === 'motion_graphic' || brollFmt === 'data_card') {
-    const internalText = getInternalLayerContent(scene);
+    const internalText = getInternalLayerContent(scene, brollFmt);
     candidates.push({
       candidate: {
         id: `scene_${scene?.id ?? 0}_internal_${brollFmt}`,
@@ -1933,9 +1942,22 @@ export function resolveUnifiedVisualLayersDecision(
       let preSuppressReason: string | undefined;
       let preReason = '';
 
+      const programmatic = isContentBearingInternalBroll(fmt, scene);
+      const minReadableDuration = 0.8;
+      const hookDelay = profile?.hookFocalLockActive ? profile.hookFocalLockDurationSec || 1.2 : 0;
       if (!c.content) {
         preSuppressReason = 'NO_INTERNAL_LAYER_CONTENT';
         preReason = 'Internal visual layer skipped because no editorial content is available.';
+      } else if (programmatic && (scene.aiCreativeIntent?.visualRepresentation === 'CLEAN_TALKING_HEAD' ||
+        scene.aiCreativeIntent?.visualNeed === 'NONE' || scene.aiCreativeIntent?.restraintRecommended)) {
+        preSuppressReason = 'CREATIVE_RESTRAINT';
+        preReason = 'Creative intent reserves the scene for the presenter.';
+      } else if (programmatic && hasStrongBrollEmotion(scene.caption ?? '', scene.scores?.emotional_intensity)) {
+        preSuppressReason = 'STRONG_EMOTIONAL_AROLL';
+        preReason = 'Strong emotional delivery retains the presenter focus.';
+      } else if (sceneDur - hookDelay < minReadableDuration) {
+        preSuppressReason = 'READABLE_WINDOW_TOO_SHORT';
+        preReason = 'Internal graphic cannot fit a readable interval after the focal lock.';
       } else if (
         approvedLayers.some(
           (approved) =>
@@ -1955,7 +1977,7 @@ export function resolveUnifiedVisualLayersDecision(
         preReason = 'Internal visual layer suppressed because it repeats the approved headline message.';
       } else if (
         profile &&
-        ['motion_graphic', 'typography'].includes(fmt) &&
+        ['motion_graphic', 'typography'].includes(fmt) && !programmatic &&
         isElementSuppressed('DECORATIVE_MOTION_GRAPHICS', profile)
       ) {
         preSuppressReason = 'DECORATIVE_MOTION_GRAPHICS_SUPPRESSED';
@@ -1995,14 +2017,14 @@ export function resolveUnifiedVisualLayersDecision(
         variant: 'BOLD',
         supportsCompact: true,
         maxAnimationScale: c.maxAnimationScale,
-        baseStartAfterSec: profile?.hookFocalLockActive || headlineDecision.render ? Math.min(sceneDur, 0) : 0,
+        baseStartAfterSec: hookDelay,
         sceneDurationSec: sceneDur,
-        minReadableDurationSec: Math.min(0.8, Math.max(0.5, sceneDur * 0.4)),
+        minReadableDurationSec: minReadableDuration,
       });
 
-      const approved = fit.placement !== 'suppressed' && Boolean(fit.anchor);
+      const approved = fit.placement !== 'suppressed' && Boolean(fit.anchor) && sceneDur - fit.startAfterSec >= minReadableDuration;
       const startAfter = fit.startAfterSec;
-      const durSec = approved ? Math.max(0.8, sceneDur - startAfter) : 0;
+      const durSec = approved ? sceneDur - startAfter : 0;
 
       const unifiedInternal: UnifiedVisualLayerDecision = {
         id: c.id,

@@ -15,7 +15,7 @@ import {
   EditingIntensity,
 } from '../types';
 import { SFX_PURPOSE_MAPPINGS, SFX_INTENT_MAP, SFX_CONFIGS } from '../utils/sharedMediaMapping';
-import { sanitizeCaptionText } from '../utils/headlineSanitizer';
+import { hasStrongBrollEmotion, sanitizeCaptionText } from '../utils/headlineSanitizer';
 import { SFX_EDITING_CONFIG } from '../config/sfxEditingConfig';
 import {
   extractPowerHighlightWords,
@@ -318,8 +318,7 @@ export function calculateBrollNeed(params: BrollNeedParams): BrollNeedResult {
   }
 
   // 7. Talent has strong emotion/expression (-30 to protect A-roll)
-  const strongEmotion = (params.emotional_intensity && params.emotional_intensity >= 8) ||
-    /MARAH|SEDIH|KAGET|TERKEJUT|JUJUR|SENANG|BANGGA|PAHAM|SERIUS|RAHASIA|JUJUR YA/i.test(textUpper);
+  const strongEmotion = hasStrongBrollEmotion(textUpper, params.emotional_intensity);
 
   if (strongEmotion) {
     score -= 30;
@@ -750,7 +749,7 @@ export function determineBrollRelevanceAndType(params: {
     return {
       brollTypeUsed: 'data_card_broll',
       brollSource: 'internal_data_card',
-      brollRelevanceReason: `Internal high-precision data card displaying verified metrics for ${adRole} proof.`,
+      brollRelevanceReason: `Internal data-card candidate requiring transcript or approved data for ${adRole} proof.`,
       brollRandomAssetBlocked: true,
     };
   }

@@ -190,7 +190,7 @@ function validateApprovedSpatialBounds(
   };
 }
 
-const visualCapabilityVersion = 2;
+const visualCapabilityVersion = 3;
 
 function fingerprint(value: unknown): string {
   const canonical = JSON.stringify(value, (_key, item) => {
