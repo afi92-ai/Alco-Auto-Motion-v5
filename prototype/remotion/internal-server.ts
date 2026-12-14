@@ -267,6 +267,7 @@ export async function registerInternalRemotion(app: Express) {
         preflight.status = 'FAILED';
         preflight.invalidSceneIds = issue.sceneIds;
         validation.failure = issue.code;
+        if (issue.comparison) preflight.comparison = issue.comparison;
         if (!res.destroyed) res.status(422).json({ error: issue.message, code: issue.code, preflight });
         return;
       }

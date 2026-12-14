@@ -7,7 +7,8 @@ export type PreflightCode = 'SOURCE_PROBE_FAILED' | 'SOURCE_VIDEO_MISSING' | 'UN
   'AUDIO_TIMELINE_OVERFLOW' | 'ASSET_MISSING' | 'INTERNAL_PREFLIGHT_ERROR';
 
 export class PreflightIssue extends Error {
-  constructor(readonly code: PreflightCode, message: string, readonly sceneIds: number[] = []) {
+  constructor(readonly code: PreflightCode, message: string, readonly sceneIds: number[] = [],
+    readonly comparison?: { stage: string; target: string; expected: string | number; actual: string | number; action: string }) {
     super(message);
   }
 }
@@ -53,7 +54,9 @@ export function canonicalTimeline(scenes: SnapshotScene[], limit?: number) {
         .some((word) => !Number.isFinite(word.endOffset) || wordOrigin + word.endOffset > limit + 1e-7);
       if (wordsPastLimit || index !== scenes.length - 1 || scene.start >= limit || protectedVisual || carriedEvidence || protectedSfx ||
           ((verified || captionRequired || !timing.timingSource) && !speechInside)) {
-        throw new PreflightIssue('SCENE_TIMELINE_OVERFLOW', 'Ujung scene melampaui media dan konten yang dilindungi tidak dapat dipotong.', [scene.id]);
+        throw new PreflightIssue('SCENE_TIMELINE_OVERFLOW', 'Ujung scene melampaui media dan konten yang dilindungi tidak dapat dipotong.', [scene.id], {
+          stage: 'timeline', target: 'scene ' + scene.id, expected: limit, actual: scene.end,
+          action: 'Periksa batas scene dan timing konten yang dilindungi terhadap sumber.' });
       }
       const nextTiming = { ...timing, end: limit };
       if (!speechInside) {

@@ -142,7 +142,8 @@ type RenderJob = {
     outputFileSizeBytes: number; frameCount: number; width: number; height: number; fps: number;
     videoDuration: number; fileDuration: number; audioDuration: number; audioCodec: string };
 };
-type PreflightReport = { attemptId: string; status: string; sourceDuration?: number; plannedDuration?: number; invalidSceneIds?: number[] };
+type PreflightReport = { attemptId: string; status: string; sourceDuration?: number; plannedDuration?: number; invalidSceneIds?: number[];
+  comparison?: { stage: string; target: string; expected: string | number; actual: string | number; action: string } };
 class RenderRequestError extends Error {
   constructor(message: string, readonly code?: string, readonly preflight?: PreflightReport) { super(message); }
 }
@@ -370,6 +371,7 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
     {errorCode && <p>{errorCode} · {errorCode.includes('TIMELINE') ? 'Periksa batas scene dan timing ucapan terhadap sumber.'
       : errorCode === 'ASSET_MISSING' ? 'Sediakan kembali aset yang disetujui.'
       : 'Periksa file sumber dan pastikan trek video H.264 dan audio dapat dibaca.'}</p>}
+    {preflight?.comparison && <p>{preflight.comparison.target} · Diharapkan {preflight.comparison.expected} · Aktual {preflight.comparison.actual}</p>}
     {busy && <progress className="w-full" aria-label={status} max={1} value={progress} />}
     {(error || job?.error) && <p role="alert" className="text-[var(--error)]">{error || job?.error}</p>}
     {resultUrl && evidence && <>
