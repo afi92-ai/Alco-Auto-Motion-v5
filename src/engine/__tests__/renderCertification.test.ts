@@ -117,6 +117,8 @@ export function runTests() {
 
     const report = runRenderCertification(project, {
       mp4RuntimeVerification: 'VERIFIED',
+      runtimeResult: { encodingSucceeded: true, outputFileValid: true, outputValidationPassed: true,
+        mandatoryQualityPassed: true, finalApprovalGranted: true, actualVisualParityStatus: 'PASS' },
     });
     assert(report.status === 'CERTIFIED', 'TEST 1.1: Status is CERTIFIED');
     assert(report.score >= 95, 'TEST 1.2: Score is >= 95');
@@ -224,6 +226,8 @@ export function runTests() {
 
     const report = runRenderCertification(project, {
       mp4RuntimeVerification: 'VERIFIED',
+      runtimeResult: { encodingSucceeded: true, outputFileValid: true, outputValidationPassed: true,
+        mandatoryQualityPassed: true, finalApprovalGranted: true, actualVisualParityStatus: 'PASS' },
     });
     assert(report.previewPass === true, 'TEST 5.1: previewPass is true');
     assert(report.canvasPass === true, 'TEST 5.2: canvasPass is true');
@@ -586,6 +590,8 @@ export function runTests() {
 
     const report = runRenderCertification(project, {
       mp4RuntimeVerification: 'VERIFIED',
+      runtimeResult: { encodingSucceeded: true, outputFileValid: true, outputValidationPassed: true,
+        mandatoryQualityPassed: true, finalApprovalGranted: true, actualVisualParityStatus: 'PASS' },
     });
 
     assert(report.mp4Verified === true, 'TEST 19.1: mp4Verified is true');
@@ -707,6 +713,9 @@ export function runTests() {
     const rUnavail = runRenderCertification(project, { mp4RuntimeVerification: 'UNAVAILABLE' });
     const rPlace = runRenderCertification(project, { mp4RuntimeVerification: 'PLACEHOLDER' });
 
+    const assertedOnly = runRenderCertification(project, { mp4RuntimeVerification: 'VERIFIED' });
+    assert(assertedOnly.mp4Pass === false && assertedOnly.runtimeCertification?.status === 'NOT_VERIFIED',
+      'Bare VERIFIED flag does not establish MP4 runtime evidence');
     assert(canProceedToRendererExport(rNotVer, 'MP4') === false, 'TEST 24.1: MP4 blocked on NOT_VERIFIED');
     assert(canProceedToRendererExport(rUnavail, 'MP4') === false, 'TEST 24.2: MP4 blocked on UNAVAILABLE');
     assert(canProceedToRendererExport(rPlace, 'MP4') === false, 'TEST 24.3: MP4 blocked on PLACEHOLDER');

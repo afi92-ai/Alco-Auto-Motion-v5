@@ -758,14 +758,8 @@ export function runRenderCertification(
         message: runtimeReason,
       });
     }
-  } else if (mp4RuntimeVerification === 'VERIFIED') {
-    encodingSucceededState = true;
-    outputValidationPassedState = true;
-    actualVisualParityState = 'NOT_VERIFIED';
-    finalExportApprovedState = true;
-    runtimeStatus = 'VERIFIED';
-    runtimeReason = 'MP4 runtime verified';
   } else {
+    if (mp4RuntimeVerification === 'VERIFIED') mp4RuntimeVerification = 'NOT_VERIFIED';
     encodingSucceededState = 'NOT_VERIFIED';
     outputValidationPassedState = 'NOT_VERIFIED';
     actualVisualParityState = 'NOT_VERIFIED';
@@ -835,7 +829,7 @@ export function runRenderCertification(
     (i) => i.category === 'PARITY' && (i.severity === 'ERROR' || i.severity === 'BLOCKING')
   );
   const parityPass = previewPass && canvasPass && (mp4Verified ? mp4Pass : true) && !hasParityIssues;
-  const fullParityVerified = previewPass && canvasPass && mp4Verified && mp4Pass && !hasParityIssues;
+  const fullParityVerified = previewPass && canvasPass && mp4Verified && mp4Pass && !hasParityIssues && actualVisualParityState === 'PASS';
 
   // 8. Renderer Verification Confidence State
   const rendererVerification = {

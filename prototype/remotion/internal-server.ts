@@ -1,3 +1,5 @@
+import { inspectSourceMedia } from './sourcePreflight';
+import { canonicalTimeline, describeScene, PreflightIssue, sourceFrame } from './timeline';
 import type { Express, Request } from 'express';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
@@ -22,6 +24,7 @@ const ffmpeg = process.env.FFMPEG_PATH || (process.platform === 'win32' ? join(r
 const browserExecutable = process.env.REMOTION_BROWSER_EXECUTABLE || undefined;
 type Phase = 'bundle' | 'browser' | 'frames' | 'encoding' | 'validation';
 type Job = {
+  preflight: Record<string, unknown>;
   id: string; state: 'running' | 'ready' | 'failed' | 'cancelled'; phase: Phase;
   execution: 'running' | 'completed' | 'failed' | 'cancelled';
   validation: 'pending' | 'passed' | 'failed';
@@ -153,7 +156,12 @@ export async function registerInternalRemotion(app: Express) {
     res.sendStatus(204);
   });
   app.post(route + '/jobs', (req, res) => {
-    if (reservation) { res.status(409).json({ error: 'Another internal render is active.' }); return; }
+    const id = randomUUID();
+    if (reservation) {
+      res.status(409).json({ code: 'INTERNAL_PREFLIGHT_ERROR', error: 'Render lain sedang berjalan.',
+        preflight: { attemptId: id, status: 'FAILED', validation: { reservation: 'BUSY' } } });
+      return;
+    }
     const owner = Symbol();
     reservation = owner;
     let uploaded = false;
@@ -161,6 +169,8 @@ export async function registerInternalRemotion(app: Express) {
     const releaseUpload = () => { if (!uploaded) release(); };
     res.once('close', releaseUpload);
     upload(req, res, async (uploadError) => {
+      const preflight: Record<string, unknown> = { attemptId: id, status: 'FAILED', validation: {} };
+      const validation = preflight.validation as Record<string, string>;
       const files = Array.isArray(req.files) ? req.files : [];
       const source = files.find((file) => file.fieldname === 'video');
       const cleanupFiles = () => Promise.all(files.map((file) => rm(file.path, { force: true }).catch(() => {})));
@@ -168,18 +178,46 @@ export async function registerInternalRemotion(app: Express) {
           new Set(files.map((file) => file.fieldname)).size !== files.length || res.destroyed || reservation !== owner) {
         await cleanupFiles();
         release();
-        if (!res.destroyed) res.status(400).json({ error: uploadError?.message || 'Source MP4 is required.' });
+        if (!res.destroyed) res.status(400).json({ code: 'INTERNAL_PREFLIGHT_ERROR', error: 'Unggahan sumber tidak valid.', preflight });
         return;
       }
       uploaded = true;
       let props: ReturnType<typeof adaptSnapshot>;
       let sourceDuration: number;
-      const id = randomUUID();
       const staged = new Map<string, Express.Multer.File>();
       const base = 'http://127.0.0.1:' + req.socket.localPort + route;
       try {
-        const scenes = JSON.parse(req.body.scenes);
-        if (!Array.isArray(scenes)) throw new Error('Missing scene contracts.');
+        let scenes: Parameters<typeof adaptSnapshot>[0];
+        try { scenes = JSON.parse(req.body.scenes); }
+        catch { throw new PreflightIssue('SCENE_TIMELINE_INVALID', 'Data scene tidak dapat dibaca.'); }
+        if (!Array.isArray(scenes) || scenes.some((scene) => !scene || typeof scene !== 'object')) {
+          throw new PreflightIssue('SCENE_TIMELINE_INVALID', 'Data scene tidak valid.');
+        }
+        const boundaries = scenes.map(describeScene);
+        preflight.sceneCount = scenes.length;
+        preflight.scenes = boundaries;
+        preflight.plannedDuration = boundaries.reduce((sum, scene) =>
+          sum + Math.max(0, scene.sourceTo - scene.sourceFrom) / video.fps, 0);
+        let input: Awaited<ReturnType<typeof probe>>;
+        try { input = await probe(source.path); }
+        catch { throw new PreflightIssue('SOURCE_PROBE_FAILED', 'Metadata media sumber tidak dapat dibaca.'); }
+        validation.probe = 'PASS';
+        const { audio, audioDuration, sourceDuration: durationLimit } = inspectSourceMedia(input, preflight, validation);
+        sourceDuration = durationLimit;
+        preflight.sourceDuration = sourceDuration;
+        preflight.overflow = Math.max(0, ...boundaries.map((scene) => scene.end - sourceDuration));
+        const timeline = canonicalTimeline(scenes, sourceDuration);
+        preflight.normalization = timeline.decisions;
+        preflight.plannedDuration = timeline.plannedDuration;
+        preflight.normalizedScenes = timeline.entries.map(({ scene: _scene, ...bounds }) => bounds);
+        validation.timeline = 'PASS';
+        const audioStart = Number(audio.start_time ?? 0);
+        if (audioDuration && Number.isFinite(audioStart) && timeline.entries.some(({ sourceTo }) =>
+          sourceTo - 1 >= sourceFrame(audioStart + audioDuration))) {
+          throw new PreflightIssue('AUDIO_TIMELINE_OVERFLOW', 'Timeline melampaui trek audio sumber.',
+            timeline.entries.filter(({ sourceTo }) => sourceTo - 1 >= sourceFrame(audioStart + audioDuration)).map(({ id }) => id));
+        }
+        validation.audioTimeline = audioDuration ? 'PASS' : 'NOT_VERIFIED';
         const manifest: AssetUpload[] = JSON.parse(req.body.assets ?? '[]');
         if (!Array.isArray(manifest)) throw new Error('Invalid asset manifest.');
         const refs = new Set(remotionAssetRefs(scenes));
@@ -208,27 +246,40 @@ export async function registerInternalRemotion(app: Express) {
             // Failed assets remain unavailable. The shared adapter reports affected layers.
           }
         }
-        props = adaptSnapshot(scenes, base + '/job/' + id + '/source.mp4', 'ALCO internal', true, mapped);
-        props.sfxBase = base + '/sfx/';
-        const input = await probe(source.path);
-        sourceDuration = Number(input.format?.duration);
-        const lastFrame = Math.max(...(props.spans ?? []).map((span) => span.sourceFrom + span.to - span.from));
-        if (!Number.isFinite(sourceDuration) || lastFrame - 1 >= sourceDuration * video.fps ||
-            !input.streams?.some((stream) => stream.codec_type === 'audio') ||
-            !input.streams.some((stream) => stream.codec_type === 'video' && stream.codec_name === 'h264')) {
-          throw new Error('Scene map exceeds the source duration, or source lacks H.264 video / narration audio.');
+        try {
+          props = adaptSnapshot(scenes, base + '/job/' + id + '/source.mp4', 'ALCO internal', true, mapped, timeline);
+        } catch {
+          throw new PreflightIssue('SCENE_TIMELINE_INVALID', 'Kontrak scene atau timing caption tidak dapat dijadwalkan.');
         }
+        props.sfxBase = base + '/sfx/';
+        const missing = props.diagnostics?.filter((layer) => layer.states.includes('MISSING_ASSET')) ?? [];
+        if (missing.length) {
+          preflight.assetIssues = missing.map(({ sceneId, layer }) => ({ sceneId, layer }));
+          throw new PreflightIssue('ASSET_MISSING', 'Aset visual yang disetujui tidak tersedia atau gagal divalidasi.', [...new Set(missing.map(({ sceneId }) => sceneId))]);
+        }
+        validation.assets = 'PASS';
+        preflight.status = 'PASS';
         if (res.destroyed) throw new Error('Upload attempt disconnected.');
       } catch (error) {
         await cleanupFiles();
         release();
-        if (!res.destroyed) res.status(422).json({ error: error instanceof Error ? error.message : String(error) });
+        const issue = error instanceof PreflightIssue ? error : new PreflightIssue('INTERNAL_PREFLIGHT_ERROR', 'Preflight tidak dapat diselesaikan.');
+        preflight.status = 'FAILED';
+        preflight.invalidSceneIds = issue.sceneIds;
+        validation.failure = issue.code;
+        if (!res.destroyed) res.status(422).json({ error: issue.message, code: issue.code, preflight });
+        return;
+      }
+      if (req.query.preflight === '1') {
+        await cleanupFiles();
+        release();
+        res.json({ preflight });
         return;
       }
       const totalFrames = props.durationInFrames!;
       const diagnostics = props.diagnostics ?? [];
       const incomplete = diagnostics.some((layer) => layer.states.includes('APPROVED') && !layer.states.includes('SCHEDULED'));
-      const job: Job = { id, state: 'running', phase: 'bundle', execution: 'running', validation: 'pending',
+      const job: Job = { id, preflight, state: 'running', phase: 'bundle', execution: 'running', validation: 'pending',
         sourceDuration, plannedDuration: totalFrames / video.fps, scheduledSfx: props.cues ?? [],
         buildIdentity: process.env.GIT_COMMIT_SHA?.match(/^[a-f0-9]{7,40}$/i)?.[0],
         renderedFrames: 0, encodedFrames: 0, totalFrames, timingsMs: {}, warnings: props.warnings ?? [], diagnostics,
@@ -236,7 +287,7 @@ export async function registerInternalRemotion(app: Express) {
       const attempt: Attempt = { job, input: source.path, assets: staged, output: join(workspace, id + '.mp4'),
         signal: makeCancelSignal(), cancelled: false };
       attempts.set(id, attempt);
-      res.status(202).json({ id });
+      res.status(202).json({ id, preflight });
       void run();
 
       async function run() {

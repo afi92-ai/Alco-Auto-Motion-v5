@@ -1,3 +1,4 @@
+import { formatDiagnostics } from '../utils/remotionDiagnostics';
 import React, { useEffect, useRef, useState } from 'react';
 import type { AlcoEditingProject, SceneEditPlan } from '../types';
 
@@ -59,11 +60,25 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
   latest.current = { snapshot, videoUrl, currentTime, onTime };
   const previewAssets = useRef<{ project: AlcoEditingProject; map: AssetMap; urls: string[] } | undefined>(undefined);
   const pending = useRef(0);
+  const previewCheck = useRef<{ snapshot: AlcoEditingProject; url: string; controller: AbortController; result: Promise<PreflightReport> } | undefined>(undefined);
+  function checkPreview(project: AlcoEditingProject, url: string) {
+    const cached = previewCheck.current;
+    if (cached?.snapshot === project && cached.url === url) return cached.result;
+    cached?.controller.abort();
+    const controller = new AbortController();
+    const result = (async () => {
+      const body = await prepareUpload(project, undefined, url, controller.signal);
+      const response = await fetch(route + '/jobs?preflight=1', { method: 'POST', headers: writeHeaders, body, signal: controller.signal });
+      return (await jsonResponse<{ preflight: PreflightReport }>(response)).preflight;
+    })();
+    previewCheck.current = { snapshot: project, url, controller, result };
+    return result;
+  }
   function sendProject() {
     const current = latest.current;
     const call = ++pending.current;
     const { snapshot } = current;
-    void prepareRemotionAssets(snapshot).then((prepared) => {
+    void Promise.all([prepareRemotionAssets(snapshot), checkPreview(snapshot, current.videoUrl)]).then(([prepared, preflight]) => {
       if (pending.current !== call || !frame.current || latest.current.snapshot !== snapshot) return;
       if (previewAssets.current?.project !== snapshot) {
         previewAssets.current?.urls.forEach((url) => URL.revokeObjectURL(url));
@@ -77,7 +92,12 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
       }
       frame.current.contentWindow?.postMessage({ type: 'alco-remotion-project', sourceUrl: current.videoUrl,
         time: latest.current.currentTime, assets: previewAssets.current.map,
-        scenes: scenesForRemotion(snapshot.scenes) }, location.origin);
+        sourceDuration: preflight.sourceDuration, scenes: scenesForRemotion(snapshot.scenes) }, location.origin);
+    }).catch((error) => {
+      if (pending.current !== call) return;
+      previewCheck.current = undefined;
+      frame.current?.contentWindow?.postMessage({ type: 'alco-remotion-error', time: latest.current.currentTime,
+        error: error instanceof RenderRequestError ? error.message : 'Preflight pratinjau gagal.' }, location.origin);
     });
   }
   useEffect(() => {
@@ -93,6 +113,8 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
     return () => {
       window.removeEventListener('message', receive);
       pending.current++;
+      previewCheck.current?.controller.abort();
+      previewCheck.current = undefined;
       previewAssets.current?.urls.forEach((url) => URL.revokeObjectURL(url));
       previewAssets.current = undefined;
     };
@@ -108,6 +130,7 @@ export function InternalRemotionPreview({ project, videoUrl, currentTime, onTime
 }
 
 type RenderJob = {
+  preflight?: PreflightReport;
   id: string; state: 'running' | 'ready' | 'failed' | 'cancelled'; phase: string;
   execution: string; validation: string; error?: string; bundleReused?: boolean;
   renderedFrames: number; encodedFrames: number; totalFrames: number;
@@ -119,23 +142,38 @@ type RenderJob = {
     outputFileSizeBytes: number; frameCount: number; width: number; height: number; fps: number;
     videoDuration: number; fileDuration: number; audioDuration: number; audioCodec: string };
 };
+type PreflightReport = { attemptId: string; status: string; sourceDuration?: number; plannedDuration?: number; invalidSceneIds?: number[] };
+class RenderRequestError extends Error {
+  constructor(message: string, readonly code?: string, readonly preflight?: PreflightReport) { super(message); }
+}
 const writeHeaders = { 'X-ALCO-Internal': 'remotion' };
 async function jsonResponse<T>(response: Response): Promise<T> {
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Internal Remotion HTTP ' + response.status);
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error ?? 'Internal Remotion HTTP ' + response.status);
+  if (!response.ok) throw new RenderRequestError(data.error ?? 'Internal Remotion HTTP ' + response.status, data.code, data.preflight);
   return data;
 }
 
-function formatDiagnostics(report: unknown): string {
-  return JSON.stringify(report, (key, value) => {
-    if (/api.?key|token|secret|authorization|credential|cookie|password/i.test(key)) return undefined;
-    if (typeof value !== 'string') return value;
-    return value
-      .replace(/\b(?:https?:\/\/|blob:|file:\/\/)[^\s"'<>]+/gi, '[URL OMITTED]')
-      .replace(/\b(?:Bearer\s+|(?:api.?key|access.?token|password|secret)\s*[:=]\s*)[^\s,;"']+/gi, '[REDACTED]')
-      .replace(/\b(?:AIza[\w-]{30,}|sk-[\w-]{16,}|gh[pousr]_[\w-]{16,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, '[REDACTED]');
-  }, 2);
+async function prepareUpload(snapshot: AlcoEditingProject, videoFile?: File | null, videoUrl?: string | null, signal?: AbortSignal) {
+  let media: Blob | undefined = videoFile ?? undefined;
+  if (!media && videoUrl) {
+    const mediaResponse = await fetch(videoUrl, { signal });
+    if (!mediaResponse.ok) throw new Error('Video source unavailable.');
+    media = await mediaResponse.blob();
+  }
+  if (!media?.size) throw new Error('Video source unavailable.');
+  const upload = new FormData();
+  upload.set('video', media, 'source.mp4');
+  upload.set('scenes', JSON.stringify(scenesForRemotion(snapshot.scenes)));
+  const prepared = await prepareRemotionAssets(snapshot);
+  signal?.throwIfAborted();
+  const assets = prepared.map(({ ref, data, kind, identity, duration, width, height }, index) => {
+    const field = 'asset_' + index;
+    upload.set(field, data, field);
+    return { field, ref, kind, identity, duration, width, height };
+  });
+  upload.set('assets', JSON.stringify(assets));
+  return upload;
 }
 
 function captureAttempt(snapshot: AlcoEditingProject) {
@@ -172,6 +210,16 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
   const [busy, setBusy] = useState(false);
   const [job, setJob] = useState<RenderJob>();
   const [error, setError] = useState('');
+  const [preflight, setPreflight] = useState<PreflightReport>();
+  const [errorCode, setErrorCode] = useState<string>();
+  const history = useRef(new Map<string, PreflightReport>());
+  function recordPreflight(report?: PreflightReport) {
+    setPreflight(report);
+    if (report) {
+      history.current.set(report.attemptId, report);
+      if (history.current.size > 20) history.current.delete(history.current.keys().next().value!);
+    }
+  }
   const [cancelled, setCancelled] = useState(false);
   const [diagnosticAttempt, setDiagnosticAttempt] = useState<{
     snapshot: AlcoEditingProject;
@@ -190,6 +238,8 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
   useEffect(() => {
     setJob(undefined);
     setError('');
+    setPreflight(undefined);
+    setErrorCode(undefined);
     setBusy(false);
     setCancelled(false);
     setDiagnosticAttempt(undefined);
@@ -206,43 +256,33 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
     setBusy(true);
     setJob(undefined);
     setError('');
+    setPreflight(undefined);
+    setErrorCode(undefined);
     setCancelled(false);
     setDiagnosticAttempt(undefined);
     clipboardGeneration.current++;
     setClipboardStatus('');
     function fail(err: unknown) {
       if (attempt.current !== run || signal.aborted) return;
-      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof RenderRequestError) {
+        recordPreflight(err.preflight);
+        setErrorCode(err.code);
+      }
+      setError(err instanceof RenderRequestError ? err.message : 'Permintaan render tidak dapat diselesaikan.');
       setBusy(false);
       cancel();
     }
     try {
       setDiagnosticAttempt({ snapshot: run.snapshot, report: captureAttempt(run.snapshot) });
-      let media: Blob | undefined = videoFile ?? undefined;
-      if (!media && videoUrl) {
-        const mediaResponse = await fetch(videoUrl, { signal });
-        if (!mediaResponse.ok) throw new Error('Video source unavailable.');
-        media = await mediaResponse.blob();
-      }
-      if (!media?.size) throw new Error('Video source unavailable.');
-      const upload = new FormData();
-      upload.set('video', media, 'source.mp4');
-      upload.set('scenes', JSON.stringify(scenesForRemotion(run.snapshot.scenes)));
-      const prepared = await prepareRemotionAssets(run.snapshot);
-      if (signal.aborted) return;
-      const assets = prepared.map(({ ref, data, kind, identity, duration, width, height }, index) => {
-        const field = 'asset_' + index;
-        upload.set(field, data, field);
-        return { field, ref, kind, identity, duration, width, height };
-      });
-      upload.set('assets', JSON.stringify(assets));
-      const accepted = await jsonResponse<{ id: string }>(await fetch(route + '/jobs',
+      const upload = await prepareUpload(run.snapshot, videoFile, videoUrl, signal);
+      const accepted = await jsonResponse<{ id: string; preflight?: PreflightReport }>(await fetch(route + '/jobs',
         { method: 'POST', headers: writeHeaders, body: upload, signal }));
       run.id = accepted.id;
       if (attempt.current !== run) {
         void fetch(route + '/job/' + accepted.id, { method: 'DELETE', headers: writeHeaders, keepalive: true }).catch(() => {});
         return;
       }
+      recordPreflight(accepted.preflight);
       const poll = async () => {
         try {
           const next = await jsonResponse<RenderJob>(await fetch(route + '/job/' + accepted.id, { signal }));
@@ -285,8 +325,11 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
         ...attemptDetails,
         state: status,
         jobId: job?.id,
+        preflight,
+        errorCode,
+        preflightHistory: [...history.current.values()],
         buildIdentity: job?.buildIdentity,
-        duration: { source: job?.sourceDuration ?? 'NOT_VERIFIED', planned: job?.plannedDuration ?? 'NOT_VERIFIED',
+        duration: { source: preflight?.sourceDuration ?? job?.sourceDuration ?? 'NOT_VERIFIED', planned: preflight?.plannedDuration ?? job?.plannedDuration ?? 'NOT_VERIFIED',
           actual: evidence?.videoDuration ?? 'NOT_VERIFIED' },
         job,
         error: error || job?.error,
@@ -311,6 +354,21 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
       {resultUrl && <a className="alco-btn alco-btn-secondary" href={resultUrl + '/download'}>Unduh MP4</a>}
     </div>
     <p role="status">{status}</p>
+    <button type="button" className="alco-btn alco-btn-secondary" disabled={!attemptDetails && !error}
+      onClick={copyDiagnostics}>SALIN SEMUA DIAGNOSTICS</button>
+    <span role="status">{clipboardStatus}</span>
+    <ul className="text-sm">
+      <li>Kontrak kreatif {attemptDetails?.certification?.status ?? 'NOT_VERIFIED'}</li>
+      <li>Preflight {preflight?.status ?? 'NOT_VERIFIED'}</li>
+      <li>Eksekusi render {job?.execution ?? 'NOT_VERIFIED'}</li>
+      <li>Validasi output {job?.validation ?? 'NOT_VERIFIED'}</li>
+      <li>Paritas visual NOT_VERIFIED</li>
+    </ul>
+    {preflight && <p>Durasi sumber {preflight.sourceDuration?.toFixed(3) ?? '?'} dtk · Rencana output {preflight.plannedDuration?.toFixed(3) ?? '?'} dtk</p>}
+    {!!preflight?.invalidSceneIds?.length && <p>Scene terdampak {preflight.invalidSceneIds.join(', ')}</p>}
+    {errorCode && <p>{errorCode} · {errorCode.includes('TIMELINE') ? 'Periksa batas scene dan timing ucapan terhadap sumber.'
+      : errorCode === 'ASSET_MISSING' ? 'Sediakan kembali aset yang disetujui.'
+      : 'Periksa file sumber dan pastikan trek video H.264 dan audio dapat dibaca.'}</p>}
     {busy && <progress className="w-full" aria-label={status} max={1} value={progress} />}
     {(error || job?.error) && <p role="alert" className="text-[var(--error)]">{error || job?.error}</p>}
     {resultUrl && evidence && <>
@@ -320,11 +378,6 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
     </>}
     <details className="border-t border-[var(--border)] pt-2">
       <summary className="cursor-pointer font-medium">Advanced Diagnostics</summary>
-      <div className="mt-2 flex flex-wrap items-center gap-2">
-        <button type="button" className="alco-btn alco-btn-secondary" disabled={!attemptDetails && !error}
-          onClick={copyDiagnostics}>Salin Semua Diagnostics</button>
-        <span role="status">{clipboardStatus}</span>
-      </div>
       {attemptDetails && <p className="mt-2 text-sm">{attemptDetails.sceneCount} scene
         {attemptDetails.certification && ' · Sertifikasi ' + attemptDetails.certification.score + '/100'}
         {job && ' · ' + job.visualCompleteness}</p>}

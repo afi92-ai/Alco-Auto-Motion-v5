@@ -1,3 +1,4 @@
+import { canonicalTimeline, sourceFrame } from './timeline';
 import { VISUAL_OUTPUT } from '../../src/visualTreatments/layoutMetrics';
 import { buildCaptionChunks, resolveSceneCaptionTiming, validateSceneCaptionTiming } from '../../src/engine/captionEngine';
 import { SFX_CONFIGS } from '../../src/utils/sharedMediaMapping';
@@ -18,14 +19,14 @@ type Shot = MediaSpan & { scene: VisualScene };
 type Cue = { name: SoundEffectType; frame: number; frames: number; volume: number; sceneId?: number; sourceFrame?: number };
 export type PrototypeProps = { [key: string]: unknown; sourceUrl: string; label: string; captions: Caption[]; headlines: Headline[]; treatments: Treatment[]; internal?: InternalLayer[]; external?: ExternalLayer[]; diagnostics?: LayerDiagnostic[]; durationInFrames?: number; spans?: MediaSpan[]; shots?: Shot[]; cues?: Cue[]; sfxBase?: string; warnings?: string[] };
 
-export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label: string, activeProject = false, assets: AssetMap = {}): PrototypeProps {
+export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label: string, activeProject = false, assets: AssetMap = {}, timeline = activeProject ? canonicalTimeline(scenes) : undefined): PrototypeProps {
   const props: PrototypeProps = { sourceUrl, label, captions: [], headlines: [], treatments: [] };
   const spans: MediaSpan[] = [];
   const shots: Shot[] = [];
   const cues: Cue[] = [];
   const warnings: string[] = [];
   const coreDiagnostics: LayerDiagnostic[] = [];
-  const sourceFrame = (time: number) => Math.ceil(time * video.fps - 1e-7);
+  if (timeline) scenes = timeline.entries.map((entry) => entry.scene);
   let previousEnd = 0;
   let outputFrame = 0;
   for (const [index, scene] of scenes.entries()) {
@@ -45,11 +46,10 @@ export function adaptSnapshot(scenes: SnapshotScene[], sourceUrl: string, label:
     const { start, end } = timing;
     previousEnd = end;
     if (activeProject) {
-      const sourceFrom = sourceFrame(start);
-      const sourceTo = sourceFrame(end);
+      const { sourceFrom, sourceTo } = timeline!.entries[index];
       if (sourceTo <= sourceFrom) throw new Error('Scene ' + scene.id + ' has no output frame at 24 FPS.');
-      const from = outputFrame;
-      outputFrame += sourceTo - sourceFrom;
+      const { outputFrom: from, outputTo } = timeline!.entries[index];
+      outputFrame = outputTo;
       if (contract.spatialValidation?.passed === false) warnings.push('Scene ' + scene.id + ': existing spatial QA warning.');
       const motion = contract.motion;
       const supported = !!motion?.cameraProfile && cameraPresets.has(motion.preset) && Number.isFinite(motion.scale) && motion.scale > 0;

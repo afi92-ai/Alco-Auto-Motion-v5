@@ -1,3 +1,4 @@
+import { canonicalTimeline } from './timeline';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Player } from '@remotion/player';
@@ -16,11 +17,18 @@ function App() {
     const receive = (event: MessageEvent) => {
       if (event.origin !== location.origin || event.source !== parent || !Number.isFinite(event.data?.time)) return;
       seekTime.current = event.data.time;
+      if (event.data.type === 'alco-remotion-error') {
+        setProps(undefined);
+        setError(String(event.data.error));
+        return;
+      }
       if (event.data.type !== 'alco-remotion-project' || !Array.isArray(event.data.scenes)) return;
       try {
         const url = new URL(event.data.sourceUrl, location.href);
         if (!['http:', 'https:', 'blob:'].includes(url.protocol)) throw new Error('Unsupported preview video URL.');
-        const next = adaptSnapshot(event.data.scenes, url.href, 'ALCO internal', true, event.data.assets);
+        if (!Number.isFinite(event.data.sourceDuration)) throw new Error('Batas media belum diverifikasi.');
+        const timeline = canonicalTimeline(event.data.scenes, event.data.sourceDuration);
+        const next = adaptSnapshot(event.data.scenes, url.href, 'ALCO internal', true, event.data.assets, timeline);
         next.sfxBase = location.origin + '/api/internal-remotion/sfx/';
         setProps(next);
         setError('');
