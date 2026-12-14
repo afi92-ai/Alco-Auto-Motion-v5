@@ -683,7 +683,27 @@ export interface VisualLayerCandidate {
   supportsCompact: boolean;
 }
 
+export interface InternalVisualDiagnostic {
+  sceneId: number;
+  candidateId: string;
+  format: string;
+  content: {
+    source: 'EDITORIAL_HEADLINE' | 'EDITORIAL_EMPHASIS' | 'VERBATIM_CAPTION' | 'STRUCTURED_TRANSCRIPT_DATA' | 'USER_ASSET' | 'NONE';
+    status: 'RESOLVED' | 'EMPTY';
+    sourceRef?: string;
+    resolvedContentRef?: 'content';
+    failure?: 'NO_EDITORIAL_CONTENT' | 'VERBATIM_PHRASE_TOO_LONG' | 'DATA_CARD_NO_NUMERIC_SOURCE' | 'NO_ELIGIBLE_SOURCE_TEXT';
+    sourceCharacters?: number;
+  };
+  suppression?: { stage: 'CONTENT' | 'GUARDRAIL' | 'ARBITRATION' | 'SPATIAL'; code: string };
+  guardrails: { code: string; outcome: 'BLOCKED' | 'PASSED' | 'WOULD_APPLY' | 'NOT_EVALUATED' }[];
+  measurements: { sceneSeconds: number; hookDelaySeconds: number; minReadableSeconds: number; remainingSeconds: number; emotionalIntensity?: number; layerLimit?: number; approvedLayers: number };
+  arbitration?: { winnerId: string; loserId: string; outcome: 'EXCLUSIVE_LAYOUT' | 'SEMANTIC_DUPLICATION' | 'LAYER_LIMIT';
+    competitors: { id: string; type: string; priority: number }[] };
+}
+
 export interface UnifiedVisualLayerDecision {
+  diagnostics?: InternalVisualDiagnostic;
   id: string;
   source: VisualLayerSource;
   templateOrType: TreatmentTemplateType | 'typography' | 'motion_graphic' | 'data_card';

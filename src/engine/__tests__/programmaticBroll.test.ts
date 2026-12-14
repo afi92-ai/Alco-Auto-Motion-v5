@@ -26,6 +26,10 @@ for (const [adRole, role, caption, format] of [
   const result = resolveUnifiedVisualLayersDecision(scene);
   assert.equal(result.internalVisualLayer.render, true, result.internalVisualLayer.reason);
   assert.equal(result.internalVisualLayer.content, caption);
+  const provenance = result.visualLayers.find(layer => layer.source === 'internal_broll_format')?.diagnostics?.content;
+  assert.equal(provenance?.source, format === 'data_card' ? 'STRUCTURED_TRANSCRIPT_DATA' : 'VERBATIM_CAPTION');
+  assert.equal(provenance?.status, 'RESOLVED');
+  assert.equal(provenance?.sourceRef, 'caption');
   const attached = attachFinalSceneRenderContract(scene, 0);
   const contract = attached.finalRenderContract!;
   contract.visualContextFingerprint = 'fixture';
@@ -34,6 +38,9 @@ for (const [adRole, role, caption, format] of [
   assert.equal(props.internal?.[0]?.text, caption);
   const graphic = props.diagnostics?.find(layer => layer.layer === 'internal:' + format);
   assert.ok(graphic?.states.includes('SCHEDULED'));
+  assert.equal(graphic.pipeline?.mapping, 'MAPPED_TO_RENDERER');
+  assert.equal(graphic.pipeline?.execution, 'NOT_VERIFIED');
+  assert.equal(graphic.pipeline?.pixels, 'NOT_VERIFIED');
   assert.deepEqual(graphic?.outputFrames, [{ from: 0, to: 96 }]);
   assert.equal(props.external?.length, 0);
 }
@@ -70,3 +77,46 @@ for (const asset of [{ type: 'product', mediaType: 'video' }, { type: 'screensho
   assert.equal(determineBrollRelevanceAndType({ adRole: 'proof', brollFormat: format, hasUserAsset: true, userAsset: asset }).brollSource, 'user_asset');
 }
 console.log('Programmatic B-roll contract, scheduling, safety and asset classification passed.');
+
+const trace = (scene: SceneEditPlan) => resolveUnifiedVisualLayersDecision(scene).visualLayers
+  .find(layer => layer.source === 'internal_broll_format')?.diagnostics;
+const tooLong = { ...problem, caption: 'Tiap coba kok ujung-ujungnya malah buang waktu dan uang doang ya, frustrasi banget.',
+  aiCreativeIntent: { restraintRecommended: true } };
+const empty = trace(tooLong);
+assert.equal(empty?.content.failure, 'VERBATIM_PHRASE_TOO_LONG');
+assert.equal(empty?.suppression?.code, 'NO_INTERNAL_LAYER_CONTENT');
+assert.equal(empty?.guardrails.find(check => check.code === 'CREATIVE_RESTRAINT')?.outcome, 'WOULD_APPLY');
+assert.equal(empty?.guardrails.find(check => check.code === 'UNIFIED_WITH_APPROVED_VISUAL_TREATMENT')?.outcome, 'NOT_EVALUATED');
+assert.equal(trace(fixture('proof', 'proof', 'Hasil membaik.'))?.content.failure, 'DATA_CARD_NO_NUMERIC_SOURCE');
+assert.equal(trace({ ...problem, caption: 'Saya sangat marah.' })?.suppression?.code, 'STRONG_EMOTIONAL_AROLL');
+assert.equal(trace({ ...problem, aiCreativeIntent: { restraintRecommended: true } })?.suppression?.code, 'CREATIVE_RESTRAINT');
+assert.equal(duplicate.visualLayers.find(layer => layer.source === 'internal_broll_format')?.diagnostics?.suppression?.code,
+  'DUPLICATE_UPPER_TEXT_WITH_HEADLINE');
+assert.equal(trace(invalidSpatial)?.suppression?.stage, 'SPATIAL');
+assert.equal(trace({ ...problem, headline: 'Editorial headline' })?.content.source, 'EDITORIAL_HEADLINE');
+const suppressed = attachFinalSceneRenderContract(tooLong, 0);
+suppressed.finalRenderContract!.visualContextFingerprint = 'fixture';
+const suppressedProps = adaptSnapshot([suppressed], 'source.mp4', 'test', true);
+const suppressedDiagnostic = suppressedProps.diagnostics?.find(layer => layer.layer === 'internal:motion_graphic');
+assert.equal(suppressedProps.internal?.length, 0);
+assert.equal(suppressedDiagnostic?.pipeline?.decision, 'SUPPRESSED');
+assert.equal(suppressedDiagnostic?.pipeline?.scheduling, 'NOT_SCHEDULED');
+assert.equal(suppressedDiagnostic?.pipeline?.mapping, 'NOT_MAPPED');
+console.log('Structured internal visual diagnostics passed.');
+
+
+const competing = fixture('solution', 'solution', 'Proses terlalu lambat.');
+competing.composition_profile = evaluateSceneComposition(competing, { index: 1, totalScenes: 4 });
+competing.composition_profile.sharedComposition = undefined;
+competing.composition_profile.maxVisualLayers = 2;
+competing.visual_treatment = {
+  family: 'KINETIC_TYPOGRAPHY', template: 'KEYWORD_POP', duration: 2,
+  params: { type: 'KEYWORD_POP', duration: 2, mainWord: 'Performa' },
+  placement: 'UPPER_THIRD', rationale: 'Fixture', evidenceResolved: false, requiresHold: false,
+};
+const arbitration = trace(competing)?.arbitration;
+assert.equal(arbitration?.outcome, 'LAYER_LIMIT');
+assert.equal(arbitration?.winnerId, 'scene_1_vt_keyword_pop');
+assert.equal(arbitration?.loserId, 'scene_1_internal_motion_graphic');
+assert.equal(arbitration?.competitors.length, 2);
+console.log('Arbitration winner, loser and actual decision branch passed.');

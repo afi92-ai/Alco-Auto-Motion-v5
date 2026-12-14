@@ -1,3 +1,4 @@
+import type { InternalVisualDiagnostic } from '../types';
 import { hasRenderableTreatmentData, TREATMENT_REGISTRY } from '../visualTreatments/registry';
 import { estimateTreatmentHeight, READABLE_CARD_HEIGHT_PERCENT, treatmentLayoutMetrics, VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
 import type { ProgrammaticVisualLayout } from '../types';
@@ -1534,18 +1535,38 @@ export function getHeadlineCompositionDecision(
   };
 }
 
-function getInternalLayerContent(scene: Partial<SceneEditPlan>, format: string): string {
+function getInternalLayerContent(scene: Partial<SceneEditPlan>, format: string) {
   const explicit = isContentBearingInternalBroll(format, scene);
-  // Only verbatim captions can serve as source text for new transcript-derived graphics.
+  const caption = scene.caption ?? '';
   const phrases = scene.caption_mode === 'verbatim'
-    ? (scene.caption ?? '').replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s+/)
+    ? caption.replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s+/)
     : [];
+  type Content = InternalVisualDiagnostic['content'];
+  const describe = (text: string, source: Content['source'], sourceRef?: string, failure?: Content['failure']) => ({
+    text, detail: { source, status: text ? 'RESOLVED' : 'EMPTY', sourceRef, failure,
+      resolvedContentRef: text ? 'content' : undefined, sourceCharacters: sourceRef === 'caption' ? caption.length : undefined } as Content,
+  });
   if (format === 'data_card' && (explicit || scene.brollSource !== 'user_asset')) {
-    return phrases.find((phrase) => /\p{Nd}/u.test(phrase) && phrase.length <= 72) ?? '';
+    const numeric = phrases.filter((phrase) => /\p{Nd}/u.test(phrase));
+    const text = numeric.find((phrase) => phrase.length <= 72) ?? '';
+    return describe(text, 'STRUCTURED_TRANSCRIPT_DATA', 'caption',
+      text ? undefined : !phrases.length ? 'NO_ELIGIBLE_SOURCE_TEXT' : numeric.length ? 'VERBATIM_PHRASE_TOO_LONG' : 'DATA_CARD_NO_NUMERIC_SOURCE');
   }
-  const candidate = getCandidateHeadline(scene) ||
-    scene.typographyEmphasisText || scene.key_phrase || scene.headline || scene.hookText;
-  return candidate?.trim() || (explicit ? phrases.find((phrase) => phrase.length <= 72) ?? '' : '');
+  const headline = getCandidateHeadline(scene);
+  const editorial = [
+    { value: headline, ref: 'candidateHeadline' },
+    { value: scene.typographyEmphasisText, ref: 'typographyEmphasisText' },
+    { value: scene.key_phrase, ref: 'key_phrase' },
+    { value: scene.headline, ref: 'headline' },
+    { value: scene.hookText, ref: 'hookText' },
+  ].find(({ value }) => Boolean(value));
+  const candidate = editorial?.value?.trim();
+  if (candidate) return describe(candidate, editorial?.ref === 'typographyEmphasisText' || editorial?.ref === 'key_phrase'
+    ? 'EDITORIAL_EMPHASIS' : 'EDITORIAL_HEADLINE', editorial?.ref);
+  const text = explicit ? phrases.find((phrase) => phrase.length <= 72) ?? '' : '';
+  if (text) return describe(text, 'VERBATIM_CAPTION', 'caption');
+  if (explicit && phrases.some((phrase) => phrase.length > 72)) return describe('', 'VERBATIM_CAPTION', 'caption', 'VERBATIM_PHRASE_TOO_LONG');
+  return describe('', 'NONE', undefined, explicit ? 'NO_ELIGIBLE_SOURCE_TEXT' : 'NO_EDITORIAL_CONTENT');
 }
 
 function evaluateSingleVisualTreatment(
@@ -1830,9 +1851,11 @@ export function resolveUnifiedVisualLayersDecision(
     });
   }
 
+  let internalContent: InternalVisualDiagnostic['content'] | undefined;
   const brollFmt = scene?.brollFormat;
   if (brollFmt === 'typography' || brollFmt === 'motion_graphic' || brollFmt === 'data_card') {
-    const internalText = getInternalLayerContent(scene, brollFmt);
+    const { text: internalText, detail } = getInternalLayerContent(scene, brollFmt);
+    internalContent = detail;
     candidates.push({
       candidate: {
         id: `scene_${scene?.id ?? 0}_internal_${brollFmt}`,
@@ -1939,57 +1962,62 @@ export function resolveUnifiedVisualLayersDecision(
 
     if (item.internalFormat) {
       const fmt = item.internalFormat;
-      let preSuppressReason: string | undefined;
-      let preReason = '';
-
       const programmatic = isContentBearingInternalBroll(fmt, scene);
       const minReadableDuration = 0.8;
       const hookDelay = profile?.hookFocalLockActive ? profile.hookFocalLockDurationSec || 1.2 : 0;
-      if (!c.content) {
-        preSuppressReason = 'NO_INTERNAL_LAYER_CONTENT';
-        preReason = 'Internal visual layer skipped because no editorial content is available.';
-      } else if (programmatic && (scene.aiCreativeIntent?.visualRepresentation === 'CLEAN_TALKING_HEAD' ||
-        scene.aiCreativeIntent?.visualNeed === 'NONE' || scene.aiCreativeIntent?.restraintRecommended)) {
-        preSuppressReason = 'CREATIVE_RESTRAINT';
-        preReason = 'Creative intent reserves the scene for the presenter.';
-      } else if (programmatic && hasStrongBrollEmotion(scene.caption ?? '', scene.scores?.emotional_intensity)) {
-        preSuppressReason = 'STRONG_EMOTIONAL_AROLL';
-        preReason = 'Strong emotional delivery retains the presenter focus.';
-      } else if (sceneDur - hookDelay < minReadableDuration) {
-        preSuppressReason = 'READABLE_WINDOW_TOO_SHORT';
-        preReason = 'Internal graphic cannot fit a readable interval after the focal lock.';
-      } else if (
-        approvedLayers.some(
-          (approved) =>
-            approved.source === 'visual_treatment' &&
-            (treatmentLayout?.mode === 'split' || treatmentLayout?.mode === 'cutaway' || areVisualMessagesDuplicate(approved.content, c.content) ||
-              (shared && approvedLayers.length >= Math.max(1, shared.treatmentAvailability.maxConcurrentVisualLayers)))
-        )
-      ) {
-        preSuppressReason = 'UNIFIED_WITH_APPROVED_VISUAL_TREATMENT';
-        preReason = 'Internal visual layer suppressed because unified Composition Engine approved a higher-priority visual treatment for this scene.';
-      } else if (
-        headlineDecision.render &&
-        headlineDecision.text &&
-        areVisualMessagesDuplicate(headlineDecision.text, c.content)
-      ) {
-        preSuppressReason = 'DUPLICATE_UPPER_TEXT_WITH_HEADLINE';
-        preReason = 'Internal visual layer suppressed because it repeats the approved headline message.';
-      } else if (
-        profile &&
-        ['motion_graphic', 'typography'].includes(fmt) && !programmatic &&
-        isElementSuppressed('DECORATIVE_MOTION_GRAPHICS', profile)
-      ) {
-        preSuppressReason = 'DECORATIVE_MOTION_GRAPHICS_SUPPRESSED';
-        preReason = 'Composition profile suppressed decorative motion graphics / typography in this scene.';
-      } else if (profile && shared && shared.ctaProtection.active) {
-        preSuppressReason = 'CTA_PROTECTION_ACTIVE';
-        preReason = shared.ctaProtection.reason;
-      }
+      const layerLimit = shared ? Math.max(1, shared.treatmentAvailability.maxConcurrentVisualLayers) : undefined;
+      const competition = () => {
+        for (const approved of approvedLayers) {
+          if (approved.source !== 'visual_treatment') continue;
+          const outcome = treatmentLayout?.mode === 'split' || treatmentLayout?.mode === 'cutaway' ? 'EXCLUSIVE_LAYOUT'
+            : areVisualMessagesDuplicate(approved.content, c.content) ? 'SEMANTIC_DUPLICATION'
+            : layerLimit !== undefined && approvedLayers.length >= layerLimit ? 'LAYER_LIMIT' : undefined;
+          if (outcome) return { winner: approved, outcome } as const;
+        }
+      };
+      const guardrails = [
+        ['NO_INTERNAL_LAYER_CONTENT', 'CONTENT', () => !c.content, 'Internal visual layer skipped because no editorial content is available.'],
+        ['CREATIVE_RESTRAINT', 'GUARDRAIL', () => programmatic && (scene.aiCreativeIntent?.visualRepresentation === 'CLEAN_TALKING_HEAD' ||
+          scene.aiCreativeIntent?.visualNeed === 'NONE' || scene.aiCreativeIntent?.restraintRecommended), 'Creative intent reserves the scene for the presenter.'],
+        ['STRONG_EMOTIONAL_AROLL', 'GUARDRAIL', () => programmatic && hasStrongBrollEmotion(scene.caption ?? '', scene.scores?.emotional_intensity),
+          'Strong emotional delivery retains the presenter focus.'],
+        ['READABLE_WINDOW_TOO_SHORT', 'GUARDRAIL', () => sceneDur - hookDelay < minReadableDuration,
+          'Internal graphic cannot fit a readable interval after the focal lock.'],
+        ['UNIFIED_WITH_APPROVED_VISUAL_TREATMENT', 'ARBITRATION', () => Boolean(competition()),
+          'Internal visual layer suppressed because unified Composition Engine approved a higher-priority visual treatment for this scene.'],
+        ['DUPLICATE_UPPER_TEXT_WITH_HEADLINE', 'GUARDRAIL', () => headlineDecision.render && headlineDecision.text &&
+          areVisualMessagesDuplicate(headlineDecision.text, c.content), 'Internal visual layer suppressed because it repeats the approved headline message.'],
+        ['DECORATIVE_MOTION_GRAPHICS_SUPPRESSED', 'GUARDRAIL', () => profile && ['motion_graphic', 'typography'].includes(fmt) && !programmatic &&
+          isElementSuppressed('DECORATIVE_MOTION_GRAPHICS', profile), 'Composition profile suppressed decorative motion graphics / typography in this scene.'],
+        ['CTA_PROTECTION_ACTIVE', 'GUARDRAIL', () => profile && shared && shared.ctaProtection.active, shared?.ctaProtection.reason ?? ''],
+      ] as const;
+      const blockedAt = guardrails.findIndex(([, , applies]) => applies());
+      const blocked = guardrails[blockedAt];
+      const preSuppressReason = blocked?.[0];
+      const preReason = blocked?.[3];
+      const competed = preSuppressReason === 'UNIFIED_WITH_APPROVED_VISUAL_TREATMENT' ? competition() : undefined;
+      const diagnostics: InternalVisualDiagnostic = {
+        sceneId: scene?.id ?? 0, candidateId: c.id, format: fmt, content: internalContent!,
+        suppression: blocked ? { code: blocked[0], stage: blocked[1] } : undefined,
+        guardrails: guardrails.map(([code, stage, applies], index) => ({
+          code, outcome: blockedAt < 0 || index < blockedAt ? 'PASSED' : index === blockedAt ? 'BLOCKED'
+            : stage !== 'ARBITRATION' && code !== 'DUPLICATE_UPPER_TEXT_WITH_HEADLINE' && applies()
+              ? 'WOULD_APPLY' : 'NOT_EVALUATED',
+        })),
+        measurements: { sceneSeconds: sceneDur, hookDelaySeconds: hookDelay, minReadableSeconds: minReadableDuration,
+          remainingSeconds: sceneDur - hookDelay, emotionalIntensity: scene.scores?.emotional_intensity, layerLimit,
+          approvedLayers: approvedLayers.length },
+        arbitration: competed ? {
+          winnerId: competed.winner.id, loserId: c.id, outcome: competed.outcome,
+          competitors: candidates.map(({ candidate }) => ({ id: candidate.id, type: candidate.templateOrType, priority: candidate.priority })),
+        } : undefined,
+      };
 
       if (preSuppressReason) {
+        diagnostics.guardrails.push({ code: 'ADAPTIVE_SPATIAL_FIT', outcome: 'NOT_EVALUATED' });
         visualLayers.push({
           id: c.id,
+          diagnostics,
           source: 'internal_broll_format',
           templateOrType: fmt,
           content: c.content,
@@ -2026,7 +2054,10 @@ export function resolveUnifiedVisualLayersDecision(
       const startAfter = fit.startAfterSec;
       const durSec = approved ? sceneDur - startAfter : 0;
 
+      diagnostics.guardrails.push({ code: 'ADAPTIVE_SPATIAL_FIT', outcome: approved ? 'PASSED' : 'BLOCKED' });
+      if (!approved) diagnostics.suppression = { stage: 'SPATIAL', code: fit.suppressionReason || 'SPATIAL_NO_SAFE_CORRIDOR' };
       const unifiedInternal: UnifiedVisualLayerDecision = {
+        diagnostics,
         id: c.id,
         source: 'internal_broll_format',
         templateOrType: fmt,

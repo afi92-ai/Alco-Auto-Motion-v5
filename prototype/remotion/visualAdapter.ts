@@ -20,6 +20,7 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
   for (const scene of scenes) {
     const c = scene.finalRenderContract;
     if (!c) continue;
+    const sceneDiagnosticStart = diagnostics.length;
     const { start, end } = scene;
     const diagnostic = (layer: string, states: VisualState[], reason?: string, assetIdentity?: string) =>
       diagnostics.push({ sceneId: scene.id, layer, states, reason, assetIdentity, runtime: 'NOT_VERIFIED' });
@@ -86,6 +87,8 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
       }
     }
 
+    const internalDiagnosticStart = diagnostics.length;
+    for (const item of diagnostics.slice(sceneDiagnosticStart)) item.candidateId = vtLayer?.id;
     const inner = c.internalVisualLayer;
     const innerLayer = decision('internal_broll_format', inner?.layerId);
     const format = inner?.brollFormat;
@@ -107,6 +110,18 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
         }
       }
     }
+
+    if (diagnostics.length === internalDiagnosticStart) diagnostic('internal', ['NO_CANDIDATE'], 'NO_INTERNAL_FORMAT_SELECTED');
+    const entry = diagnostics[internalDiagnosticStart];
+    entry.candidateId = innerLayer?.id;
+    entry.pipeline = {
+      creation: innerLayer ? 'CANDIDATE_CREATED' : entry.states.includes('NO_CANDIDATE') ? 'NOT_GENERATED' : 'NOT_VERIFIED',
+      content: innerLayer ? innerLayer.content ? 'CONTENT_RESOLVED' : 'EMPTY' : 'NOT_VERIFIED',
+      decision: entry.states.includes('SUPPRESSED') ? 'SUPPRESSED' : entry.states.includes('APPROVED') ? 'APPROVED' : 'NOT_VERIFIED',
+      scheduling: entry.states.includes('SCHEDULED') ? 'SCHEDULED' : 'NOT_SCHEDULED',
+      mapping: entry.states.includes('MAPPED') ? 'MAPPED_TO_RENDERER' : 'NOT_MAPPED',
+      execution: 'NOT_VERIFIED', pixels: 'NOT_VERIFIED',
+    };
 
     const broll = c.evidence?.broll;
     const evidence = c.evidence?.visualEvidence;
@@ -145,6 +160,16 @@ export function mapVisuals(scenes: VisualScene[], assets: AssetMap) {
         });
         mapped(name, window, asset.identity);
       }
+    }
+    for (const entry of diagnostics.slice(sceneDiagnosticStart)) {
+      entry.pipeline ??= {
+        creation: entry.candidateId ? 'CANDIDATE_CREATED' : entry.states.includes('NO_CANDIDATE') ? 'NOT_GENERATED' : 'NOT_VERIFIED',
+        content: 'NOT_VERIFIED',
+        decision: entry.states.includes('SUPPRESSED') ? 'SUPPRESSED' : entry.states.includes('APPROVED') ? 'APPROVED' : 'NOT_VERIFIED',
+        scheduling: entry.states.includes('SCHEDULED') ? 'SCHEDULED' : 'NOT_SCHEDULED',
+        mapping: entry.states.includes('MAPPED') ? 'MAPPED_TO_RENDERER' : 'NOT_MAPPED',
+        execution: 'NOT_VERIFIED', pixels: 'NOT_VERIFIED',
+      };
     }
   }
   return { treatments, internal, external, diagnostics };
