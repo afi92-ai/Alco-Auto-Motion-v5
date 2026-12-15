@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { ExternalVisualLayerDecision, ProgrammaticVisualLayout, SceneEditPlan } from '../../src/types';
-import { attachFinalSceneRenderContract, buildFinalSceneRenderContract, resolveProjectVisualContracts, validateApprovedSpatialBounds } from '../../src/engine/renderContract';
+import { adaptExternalSpatialLayers, attachFinalSceneRenderContract, buildFinalSceneRenderContract, resolveProjectVisualContracts, validateApprovedSpatialBounds } from '../../src/engine/renderContract';
 import { runRenderCertification } from '../../src/engine/renderCertification';
 import { resolveExternalVisualLayers } from '../../src/engine/sceneCompositionEngine';
 import { adaptSnapshot } from './contract';
@@ -34,7 +34,7 @@ protectedSplit.spatial_analysis = {
 assert.equal(resolve(protectedSplit).suppressionReason, 'EXTERNAL_SPLIT_PRESENTER_CLEARANCE');
 
 // Incoming evidence stays on the absolute source clock across the scene cut.
-const next = { ...scene('BROLL'), id: 2, start: 2, end: 4 };
+const next = { ...scene('BROLL', { overlay_style: 'pip', overlay_style_source: 'explicit' }), id: 2, start: 2, end: 4 };
 const evidence: ExternalVisualLayerDecision = {
   source: 'evidence', placement: 'evidence', render: true, priority: 1, assetRefs: ['evidence.mp4'],
   spatialAnchor: { x: 65, y: 11, width: 20, height: 9 }, startTimeSec: 1, endTimeSec: 3,
@@ -106,6 +106,46 @@ assert.equal(validateLayout([modernSplit], splitLayout).layerOverlapFree, false)
 const legacySplit = { ...modernSplit, splitLayout: undefined, layoutSource: 'legacy' as const };
 assert.equal(validateLayout([legacySplit], undefined, leftOverlay).passed, true);
 assert.equal(validateLayout([legacySplit], cutaway).layerOverlapFree, false);
+
+const fitScene = scene('BROLL');
+const fit = (layer: ExternalVisualLayerDecision, headline?: typeof leftOverlay) =>
+  adaptExternalSpatialLayers([layer], fitScene, [], (layers) => validateLayout(layers, undefined, headline))[0];
+const movable = { ...pip, layoutSource: 'director_default' as const };
+assert.deepEqual(fit(movable), movable);
+const movedPip = fit(movable, leftOverlay);
+assert.equal(movedPip.spatialAdaptation?.strategy, 'ALTERNATE_POSITION');
+assert.equal(movedPip.placement, 'pip');
+assert.equal(movedPip.spatialAnchor.width, movable.spatialAnchor.width);
+assert.equal(validateLayout([movedPip], undefined, leftOverlay).passed, true);
+assert.deepEqual(fit(movedPip, leftOverlay), movedPip);
+assert.deepEqual(fit(movable, leftOverlay), movedPip);
+const movedEvidence = fit({ ...movable, source: 'evidence', placement: 'evidence' }, leftOverlay);
+assert.equal(movedEvidence.spatialAdaptation?.strategy, 'ALTERNATE_POSITION');
+assert.equal(movedEvidence.endTimeSec, movable.endTimeSec);
+const pinned = fit({ ...movable, layoutSource: 'explicit' }, leftOverlay);
+assert.equal(pinned.spatialAdaptation?.strategy, 'UNRESOLVED');
+assert.deepEqual(pinned.spatialAnchor, movable.spatialAnchor);
+assert.equal(pinned.render, true);
+assert.equal(validateLayout([pinned], undefined, leftOverlay).passed, false);
+
+const timed = adaptExternalSpatialLayers([movable], { ...fitScene, end: 3 }, [
+  { label: 'Timed foreground', bounds: leftOverlay, startSec: 0, endSec: 1.5 },
+], (layers) => {
+  // A fixture conflict spanning the whole screen leaves timing as the only option.
+  const result = validateLayout([]);
+  return layers.some((layer) => layer.startTimeSec < 1.5)
+    ? { ...result, passed: false, layerOverlapFree: false, reasons: ['Timed foreground'] } : result;
+})[0];
+assert.equal(timed.spatialAdaptation?.strategy, 'TEMPORAL_SEPARATION');
+assert.equal(timed.startTimeSec, 1.5);
+assert.equal(timed.endTimeSec, 2.5);
+const compact = adaptExternalSpatialLayers([{ ...movable, spatialAnchor: { ...leftOverlay, width: 34 } }], fitScene, [], (layers) => {
+  const result = validateLayout([]);
+  return layers.some((layer) => layer.spatialAnchor.width > 32)
+    ? { ...result, passed: false, layerOverlapFree: false, reasons: ['Width fixture'] } : result;
+})[0];
+assert.equal(compact.spatialAdaptation?.strategy, 'COMPACT');
+assert.ok(compact.spatialAnchor.width >= 26 && compact.spatialAnchor.height >= 7.5);
 
 export function layoutFixture(mode: 'pip' | 'split' | 'full' | 'cutaway', sourceUrl: string, assetUrl: string) {
   const raw = scene(mode === 'split' ? 'SPLIT_SCREEN' : 'BROLL', {

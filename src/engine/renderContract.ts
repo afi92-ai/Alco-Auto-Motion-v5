@@ -9,6 +9,8 @@ import type {
 } from '../types';
 import {
   expandRectByScale,
+  getFallbackCandidates,
+  type SpatialOccupiedWindow,
   isWithinPlatformSafeZone,
   resolveUnifiedVisualLayersDecision,
   resolveExternalVisualLayers,
@@ -36,7 +38,7 @@ function isRealSfx(name?: SoundEffectType | string): name is SoundEffectType {
   return Boolean(name && name !== 'none');
 }
 
-import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
+import { READABLE_CARD_HEIGHT_PERCENT, VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
 
 function intervalsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
   const frame = (sec: number) => Math.ceil(sec * VISUAL_OUTPUT.fps - 1e-7);
@@ -307,7 +309,91 @@ export function validateApprovedSpatialBounds(
   };
 }
 
-const visualCapabilityVersion = 5;
+
+/** Try contract-only adjustments against the existing final validator. */
+export function adaptExternalSpatialLayers(
+  layers: ExternalVisualLayerDecision[],
+  scene: SceneEditPlan,
+  windows: readonly SpatialOccupiedWindow[],
+  validate: (layers: ExternalVisualLayerDecision[]) => SpatialCollisionCheckResult,
+): ExternalVisualLayerDecision[] {
+  const resolved = [...layers];
+  if (validate(resolved).passed) return resolved;
+  const spatial = scene.spatial_analysis;
+  const regions = [
+    ...(spatial?.availableNegativeSpaces ?? []),
+    ...getFallbackCandidates(spatial?.reservedCaptionRegion),
+  ];
+  const ordered = layers.map((layer, index) => ({ layer, index }))
+    .sort((a, b) => a.layer.priority - b.layer.priority || a.index - b.index);
+  for (const { layer, index } of ordered) {
+    if (!layer.render) continue;
+    const without = validate(resolved.filter((_, i) => i !== index));
+    const current = validate(resolved);
+    // Compare reason multiplicity so an unrelated existing collision remains visible.
+    const introduced = (result: SpatialCollisionCheckResult) => {
+      const existing = [...without.reasons];
+      return result.reasons.filter((reason) => {
+        const match = existing.indexOf(reason);
+        if (match < 0) return true;
+        existing.splice(match, 1);
+        return false;
+      });
+    };
+    const conflicts = introduced(current);
+    if (!conflicts.length) continue;
+    const record = (strategy: NonNullable<ExternalVisualLayerDecision['spatialAdaptation']>['strategy'], reason: string,
+      candidate = layer) => {
+      resolved[index] = { ...candidate, spatialAdaptation: { strategy, reason, conflicts } };
+    };
+    if (layer.layoutSource === 'explicit' || layer.layoutSource === 'legacy' ||
+        (layer.placement !== 'pip' && layer.placement !== 'evidence') ||
+        layer.startTimeSec < scene.start || layer.endTimeSec > scene.end) {
+      record('UNRESOLVED', 'Preserved explicit or legacy placement, reframe mode, or cross-scene hold.');
+      continue;
+    }
+    const tryCandidate = (candidate: ExternalVisualLayerDecision) =>
+      introduced(validate(resolved.map((entry, i) => i === index ? candidate : entry))).length === 0;
+    const { width, height } = layer.spatialAnchor;
+    const position = (w: number, h: number) => regions.map(({ bounds }) => ({
+      ...layer, spatialAnchor: {
+        x: Math.max(3.5, Math.min(bounds.x + (bounds.width - w) / 2, 96.5 - w)),
+        y: Math.max(4.5, Math.min(bounds.y + (bounds.height - h) / 2, 90.5 - h)),
+        width: w, height: h,
+      },
+    }));
+    const alternate = position(width, height).find(tryCandidate);
+    if (alternate) {
+      record('ALTERNATE_POSITION', 'Moved within the approved layout mode at the original size and time.', alternate);
+      continue;
+    }
+    // Evidence may contain text baked into the asset; its approved size is a floor.
+    if (layer.source === 'broll' && width * 0.9 >= 26 && height * 0.9 >= READABLE_CARD_HEIGHT_PERCENT) {
+      const compact = position(width * 0.9, height * 0.9).find(tryCandidate);
+      if (compact) {
+        record('COMPACT', 'Reduced PIP proportionally within the existing readable card floor.', compact);
+        continue;
+      }
+    }
+    if (layer.source === 'broll' && !scene.visual_evidence) {
+      const frame = (sec: number) => Math.ceil(sec * VISUAL_OUTPUT.fps - 1e-7);
+      const duration = frame(layer.endTimeSec) - frame(layer.startTimeSec);
+      const after = [...windows.map(({ endSec }) => endSec), ...resolved.filter((item) => item.render).map((item) => item.endTimeSec)]
+        .map(frame).filter((start) => start > frame(layer.startTimeSec) && start + duration <= frame(scene.end))
+        .sort((a, b) => a - b);
+      const shifted = after.map((start) => ({ ...layer, startTimeSec: start / VISUAL_OUTPUT.fps,
+        endTimeSec: (start + duration) / VISUAL_OUTPUT.fps })).find(tryCandidate);
+      if (shifted) {
+        record('TEMPORAL_SEPARATION', 'Delayed PIP without shortening its approved frame count.', shifted);
+        continue;
+      }
+    }
+    record('UNRESOLVED', 'No safe alternative; kept the approved layer and left the conflict blocking instead of suppressing it.');
+  }
+  return resolved;
+}
+
+const visualCapabilityVersion = 6;
 
 function fingerprint(value: unknown): string {
   const canonical = JSON.stringify(value, (_key, item) => {
@@ -489,7 +575,7 @@ export function buildFinalSceneRenderContract(
   const holdEnd = evidenceHold?.holdRequired && evidenceHold.canExtendWithinTimeline
     ? Math.min(timelineEnd, evidenceHold.holdUntilSec) : cleanScene.end;
 
-  const externalLayers = resolveExternalVisualLayers(
+  const requestedExternal = resolveExternalVisualLayers(
     evaluationScene,
     treatmentRender && unified.selectedTreatment && 'assetUrl' in unified.selectedTreatment.params
       ? unified.selectedTreatment.params.assetUrl : undefined,
@@ -500,7 +586,7 @@ export function buildFinalSceneRenderContract(
     } : undefined,
   );
 
-  const spatialValidation = validateApprovedSpatialBounds(
+  const validateExternal = (layers: ExternalVisualLayerDecision[]) => validateApprovedSpatialBounds(
     evaluationScene,
     speechStartOffset,
     speechEndOffset,
@@ -523,8 +609,23 @@ export function buildFinalSceneRenderContract(
     Boolean(internalDecision.estimatedBoundsUsed),
     reservedCaptionRegion,
     unified.treatmentLayout,
-    [...incomingExternal, ...externalLayers],
+    [...incomingExternal, ...layers],
   );
+  const occupiedWindows: SpatialOccupiedWindow[] = unified.visualLayers.filter((layer) => layer.render && layer.spatialAnchor)
+    .map((layer) => ({ label: layer.id, bounds: layer.spatialAnchor!, startSec: layer.startTimeSec, endSec: layer.endTimeSec }));
+  if (hasActiveCaption && reservedCaptionRegion) occupiedWindows.push({
+    label: 'Caption', bounds: reservedCaptionRegion, startSec: cleanScene.start + speechStartOffset,
+    endSec: cleanScene.start + speechEndOffset,
+  });
+  if (headlineRender && headlineDecision.spatialAnchor) occupiedWindows.push({
+    label: 'Headline', bounds: headlineDecision.spatialAnchor,
+    startSec: cleanScene.start, endSec: Math.min(cleanScene.end, cleanScene.start + 2.8),
+  });
+  occupiedWindows.push(...incomingExternal.filter((layer) => layer.render).map((layer) => ({
+    label: layer.source, bounds: layer.spatialAnchor, startSec: layer.startTimeSec, endSec: layer.endTimeSec,
+  })));
+  const externalLayers = adaptExternalSpatialLayers(requestedExternal, evaluationScene, occupiedWindows, validateExternal);
+  const spatialValidation = validateExternal(externalLayers);
 
   const aiIntentPresent = Boolean(cleanScene.aiCreativeIntent);
   const fallbackReason = aiIntentPresent

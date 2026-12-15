@@ -735,6 +735,11 @@ export interface ExternalSplitLayout {
 }
 
 export interface ExternalVisualLayerDecision {
+  spatialAdaptation?: {
+    strategy: 'ALTERNATE_POSITION' | 'COMPACT' | 'TEMPORAL_SEPARATION' | 'UNRESOLVED';
+    reason: string;
+    conflicts: string[];
+  };
   layoutSource?: 'explicit' | 'composition' | 'director_default' | 'safe_default' | 'legacy';
   splitLayout?: ExternalSplitLayout;
   source: 'broll' | 'evidence';

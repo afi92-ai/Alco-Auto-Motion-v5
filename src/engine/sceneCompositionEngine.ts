@@ -1211,7 +1211,7 @@ function estimateTextFit(
   };
 }
 
-function getFallbackCandidates(reservedCaption?: NormalizedRect): Array<{ region: SpatialRegionId; bounds: NormalizedRect }> {
+export function getFallbackCandidates(reservedCaption?: NormalizedRect): Array<{ region: SpatialRegionId; bounds: NormalizedRect }> {
   const candidates: Array<{ region: SpatialRegionId; bounds: NormalizedRect }> = [
     { region: 'upper', bounds: { x: 12, y: 6, width: 76, height: 14 } },
     { region: 'upper_left', bounds: { x: 5, y: 6, width: 40, height: 22 } },
