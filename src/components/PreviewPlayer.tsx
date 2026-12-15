@@ -1,13 +1,13 @@
 import React, { useRef, useEffect, useMemo, useState } from 'react';
 import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Eye, SplitSquareVertical, Activity, Flame, ShieldAlert, Zap, Layers, UserCheck, Sun } from 'lucide-react';
 import { SceneEditPlan, ContentType } from '../types';
-import { applyFinalEvidenceDecision } from '../engine/renderContract';
+import { externalLayerCapability, externalLayerWindow } from '../utils/externalLayerPlayback';
+import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
+import { applyFinalEvidenceDecision, resolveProjectVisualContracts } from '../engine/renderContract';
 import { playSoundEffect } from '../utils/audioEffects';
 import { SFX_CONFIGS, INTERNAL_LAYER_CONFIGS } from '../utils/sharedMediaMapping';
 import { getPublicHeadline, resolveHookStyle, resolveHookLayout, getHookFontConfig, shouldRenderUpperHeadline, shouldRenderInternalLayer } from '../utils/headlineSanitizer';
 import {
-  shouldRenderBrollLayer,
-  shouldRenderEvidenceLayer,
   getVisualTreatmentCompositionDecision,
   getEffectiveCaptionTreatment,
   isElementSuppressed,
@@ -22,18 +22,35 @@ import {
   getHighlightColorCategory,
   resolveSceneCaptionTiming,
 } from '../engine/captionEngine';
-import { getFaceSafeOverlayPlacement } from '../engine/talkingHeadDirector';
 import { TALKING_HEAD_MOTION_CONFIG, resolveTalkingHeadMotionProfile, clampScale } from '../config/talkingHeadMotionConfig';
 import { getStyleProfile } from '../engine/styleProfiles';
 import { selectSfxForScene, selectBestSfxLayerForScene } from '../engine/decisionEngine';
 import {
   getRuntimeRhythmDirective,
   getRhythmAdjustedTransition,
-  isEvidenceHoldActive,
-  resolveEvidenceSceneForTime,
 } from '../engine/editingRhythmRuntime';
 import { getSpatialPlacementClasses } from '../engine/spatialAnalysisEngine';
 import { VisualTreatmentOverlay } from '../visualTreatments';
+
+function ExternalPreviewMedia({ refs, video, elapsed, fit }: {
+  refs: string[]; video: boolean; elapsed: number; fit: 'contain' | 'cover';
+}) {
+  const [index, setIndex] = useState(0);
+  const media = useRef<HTMLVideoElement>(null);
+  const synchronize = () => {
+    const node = media.current;
+    if (!node || !Number.isFinite(node.duration) || node.duration <= 0) return;
+    const target = elapsed % node.duration;
+    if (Math.abs(node.currentTime - target) >= 1 / VISUAL_OUTPUT.fps) node.currentTime = target;
+  };
+  useEffect(synchronize, [elapsed, index]);
+  if (!refs[index]) return <span role="status">EXTERNAL_ASSET_UNAVAILABLE</span>;
+  const style = { width: '100%', height: '100%', objectFit: fit } as const;
+  const nextAsset = () => setIndex((current) => current + 1);
+  return video
+    ? <video ref={media} src={refs[index]} muted playsInline preload="auto" onLoadedMetadata={synchronize} onError={nextAsset} style={style} />
+    : <img src={refs[index]} alt="" onError={nextAsset} style={style} />;
+}
 
 interface PreviewPlayerProps {
   videoUrl: string;
@@ -94,7 +111,14 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   const playTimerRef = useRef<number | null>(null);
   const lastTimeUpdateTimestampRef = useRef<number>(Date.now());
 
-  const visualScenes = useMemo(() => scenes.map(applyFinalEvidenceDecision), [scenes]);
+  const visualScenes = useMemo(() => (
+    scenes.every((scene) => Array.isArray(scene.finalRenderContract?.evidence?.externalLayers))
+      ? scenes : resolveProjectVisualContracts(scenes)
+  ).map(applyFinalEvidenceDecision), [scenes]);
+  const externalLayers = useMemo(() => visualScenes.flatMap((scene) =>
+    (scene.finalRenderContract?.evidence?.externalLayers ?? []).map((layer, index) => ({
+      layer, scene, key: scene.id + '/' + index + '/' + layer.assetRefs.join('|'),
+    }))).sort((a, b) => a.layer.priority - b.layer.priority), [visualScenes]);
   const currentScene = visualScenes[activeSceneIndex] || visualScenes[0];
   const finalRenderContract = currentScene?.finalRenderContract;
   const approvedTreatmentPlan = finalRenderContract?.visualTreatment?.plan;
@@ -427,113 +451,31 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     );
   };
 
-    // Render Visual Evidence Overlay Cards (Sleek, Compact & Non-Intrusive)
-    const renderVisualEvidenceOverlay = () => {
-      const evidenceRes = resolveEvidenceSceneForTime(visualScenes, activeSceneIndex, currentTime);
-      const activeEvidenceScene = evidenceRes.scene;
-      if (viewMode === 'raw' || !activeEvidenceScene?.visual_evidence || !activeEvidenceScene.visual_evidence.userAssetUrl) return null;
-
-      if (!evidenceRes.isCarriedOver) {
-        if (!shouldRenderEvidenceLayer(activeEvidenceScene, currentTime) && !isEvidenceHoldActive(activeEvidenceScene, currentTime)) return null;
-      }
-      const ev = activeEvidenceScene.visual_evidence;
-      const assetUrl = ev.userAssetUrl;
-
-      if (ev.type === 'SCREEN_PROOF') {
-        return (
-          <div className="absolute top-11 left-3 right-3 z-30 pointer-events-none animate-fade-in">
-            <div className="bg-slate-950/90 border border-emerald-400/90 px-3 py-2 rounded-2xl shadow-xl backdrop-blur-md flex items-center justify-between gap-2.5">
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-1.5 mb-0.5">
-                  <span className="bg-emerald-400 text-slate-950 text-[8px] font-black uppercase px-1.5 py-0.2 rounded-full inline-block">
-                    {ev.badgeTag || 'PROOF'}
-                  </span>
-                  <span className="text-[9px] font-bold text-slate-300 truncate">{ev.title}</span>
-                </div>
-                <p className="text-base font-black text-emerald-400 font-mono tracking-tight leading-tight">{ev.metricValue || '5.4x ROAS'}</p>
-              </div>
-              <div className="w-12 h-11 rounded-lg overflow-hidden border border-slate-700 shrink-0 bg-slate-900">
-                <img src={assetUrl} alt="Screen Proof Asset" className="w-full h-full object-cover opacity-80" />
-              </div>
-            </div>
-          </div>
-        );
-      }
-
-      if (ev.type === 'SPLIT_COMPARE' && ev.comparisonLabels) {
-        return (
-          <div className="absolute top-4 left-3 right-3 z-30 pointer-events-none animate-fade-in max-w-[90%] mx-auto">
-            <div className="bg-slate-950/90 border border-purple-500/90 px-3 py-1.5 rounded-xl shadow-xl backdrop-blur-md flex items-center justify-between gap-2">
-              <div className="flex-1 min-w-0">
-                <span className="text-[7px] text-rose-400 font-black uppercase">Sebelum</span>
-                <p className="text-[10px] text-slate-200 font-bold truncate">{ev.comparisonLabels.before}</p>
-              </div>
-              <div className="w-px h-5 bg-slate-700 shrink-0" />
-              <div className="flex-1 min-w-0">
-                <span className="text-[7px] text-emerald-400 font-black uppercase">Sesudah</span>
-                <p className="text-[10px] text-emerald-300 font-black truncate">{ev.comparisonLabels.after}</p>
-              </div>
-            </div>
-          </div>
-        );
-      }
-
-      if (ev.type === 'SCREEN_DEMO') {
-        return (
-          <div className="absolute top-4 left-3 right-3 z-30 pointer-events-none animate-fade-in max-w-[88%] mx-auto">
-            <div className="bg-slate-950/90 border border-cyan-400/90 px-3 py-1.5 rounded-xl shadow-xl backdrop-blur-md flex items-center justify-between gap-2">
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-1.5 mb-0.5">
-                  <span className="bg-cyan-400 text-slate-950 text-[8px] font-black uppercase px-1.5 py-0.2 rounded-full inline-block">
-                    {ev.badgeTag || 'DEMO'}
-                  </span>
-                  <span className="text-[8px] text-cyan-300 font-bold animate-pulse">● LIVE</span>
-                </div>
-                <h4 className="text-[10px] font-bold text-slate-100 truncate">{ev.title || 'SYSTEM WORKFLOW'}</h4>
-                {ev.calloutPoint && (
-                  <p className="text-[9px] text-cyan-300 font-extrabold truncate">⚡ {ev.calloutPoint}</p>
-                )}
-              </div>
-              <div className="w-10 h-9 rounded-lg overflow-hidden border border-slate-700 shrink-0 bg-slate-900">
-                <img src={assetUrl} alt="Software Screen demo" className="w-full h-full object-cover opacity-80" />
-              </div>
-            </div>
-          </div>
-        );
-      }
-
-      if (ev.type === 'OFFER_CARD') {
-        return (
-          <div className="absolute top-4 left-4 right-4 z-30 pointer-events-none animate-bounce-short max-w-[85%] mx-auto">
-            <div className="bg-amber-400 text-slate-950 border border-white px-3 py-1 rounded-lg shadow-xl text-center">
-              <div className="flex items-center justify-center gap-2">
-                <span className="bg-slate-950 text-amber-300 text-[8px] font-black uppercase px-1.5 py-0.2 rounded-full">
-                  {ev.badgeTag || 'OFFER'}
-                </span>
-                <span className="text-[10px] font-black uppercase">{ev.title}</span>
-                <span className="text-xs font-black font-mono text-slate-950">{ev.metricValue}</span>
-              </div>
-            </div>
-          </div>
-        );
-      }
-
-      if (ev.type === 'CTA_CARD') {
-        return (
-          <div className="absolute top-4 left-4 right-4 z-30 pointer-events-none animate-pulse max-w-[85%] mx-auto">
-            <div className="bg-indigo-600 border border-indigo-300 text-white px-3 py-1.5 rounded-xl shadow-xl text-center">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] font-black uppercase truncate">{ev.title || 'KLIK LINK DI BIO'}</span>
-                <span className="bg-amber-400 text-slate-950 text-[9px] font-black py-0.5 px-2 rounded-full shadow shrink-0">
-                  Ambil Sekarang 👉
-                </span>
-              </div>
-            </div>
-          </div>
-        );
-      }
-
-      return null;
+    const renderApprovedExternalLayers = () => {
+      if (viewMode === 'raw') return null;
+      const frame = Math.floor(currentTime * VISUAL_OUTPUT.fps + 1e-7);
+      return externalLayers.map(({ layer, scene, key }) => {
+        if (!layer.render) return null;
+        const { from, to } = externalLayerWindow(layer);
+        const issue = externalLayerCapability(layer);
+        if (issue === 'EXTERNAL_FRAME_WINDOW_INVALID' || !Number.isFinite(from + to) || to <= from) {
+          return scene === currentScene ? <span key={key} role="status" className="absolute top-1 left-1 z-40 text-xs">{issue ?? 'EXTERNAL_FRAME_WINDOW_INVALID'}</span> : null;
+        }
+        if (frame < from || frame >= to) return null;
+        if (issue) return <span key={key} role="status" className="absolute top-1 left-1 z-40 text-xs">{issue}</span>;
+        const { x, y, width, height } = layer.spatialAnchor;
+        const evidence = layer.source === 'evidence' ? scene.visual_evidence : undefined;
+        const video = layer.source === 'broll' ? scene.broll?.mediaType === 'video'
+          : scene.visual_evidence?.userAssetType === 'screen_recording' || /\.(mp4|mov|webm)(?:[?#]|$)/i.test(layer.assetRefs[0]);
+        return <div key={key} data-external-layer={layer.source} className="absolute overflow-hidden pointer-events-none"
+          style={{ left: x + '%', top: y + '%', width: width + '%', height: height + '%', zIndex: 20 + layer.priority }}>
+          <ExternalPreviewMedia refs={layer.assetRefs.filter(Boolean)} video={video}
+            elapsed={(frame - from) / VISUAL_OUTPUT.fps} fit={layer.source === 'evidence' ? 'contain' : 'cover'} />
+          {(evidence?.title || evidence?.metricValue) && <div className="absolute inset-x-0 bottom-0 bg-black/70 px-1 text-xs text-white">
+            {[evidence.title, evidence.metricValue].filter(Boolean).join(' · ')}
+          </div>}
+        </div>;
+      });
     };
 
     // Render Safe Internal Visual Layers (Typography, Motion Graphic, Data Card - Unified Contract Bounds & Timing)
@@ -1208,25 +1150,12 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                   renderStudioVisualizer(false)
                 )}
               </div>
+              {renderApprovedExternalLayers()}
 
-              {/* B-Roll PIP Overlay */}
-              {currentScene?.broll && shouldRenderBrollLayer(currentScene, currentTime) && (
-                <div className="absolute top-12 right-2 w-24 aspect-video rounded-lg overflow-hidden border border-amber-400 shadow-xl z-20 animate-fade-in bg-slate-950">
-                  <div className="absolute top-0 left-0 bg-amber-500 text-slate-950 text-[7px] font-black px-1">
-                    B-ROLL
-                  </div>
-                  <img
-                    src={currentScene.broll.previewUrl || currentScene.broll.sourceUrl}
-                    alt="B-roll"
-                    className="w-full h-full object-cover"
-                  />
-                </div>
-              )}
 
               {renderDirectorHud()}
               {renderUpperHookHeadline()}
               {renderSafeInternalVisualLayer()}
-              {renderVisualEvidenceOverlay()}
               {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
                 <VisualTreatmentOverlay
                   plan={visualTreatmentPlan}
@@ -1282,30 +1211,12 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                 renderStudioVisualizer(false)
               )}
             </div>
+            {renderApprovedExternalLayers()}
 
-            {/* B-Roll Framing (Dynamic Floating PIP Sticker) */}
-            {viewMode === 'edited' && currentScene?.broll && shouldRenderBrollLayer(currentScene, currentTime) && (
-              <div
-                className="absolute top-14 right-3 w-32 aspect-video rounded-xl overflow-hidden border-2 border-amber-400 shadow-2xl z-20 animate-fade-in bg-slate-950/95"
-              >
-                <div className="absolute top-0 left-0 bg-amber-400 text-slate-950 text-[8px] font-black px-1.5 py-0.5 z-10 uppercase tracking-tight">
-                  {currentScene.broll.visual_intent?.toUpperCase() || 'B-ROLL'}
-                </div>
-                <img
-                  src={currentScene.broll.previewUrl || currentScene.broll.sourceUrl}
-                  alt="B-roll"
-                  className="w-full h-full object-cover opacity-95"
-                />
-                <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-slate-950/90 p-1 text-[8px] text-slate-200 truncate font-mono">
-                  {currentScene.broll.query}
-                </div>
-              </div>
-            )}
 
             {renderDirectorHud()}
             {renderUpperHookHeadline()}
             {renderSafeInternalVisualLayer()}
-            {renderVisualEvidenceOverlay()}
             {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
               <VisualTreatmentOverlay
                 plan={visualTreatmentPlan}

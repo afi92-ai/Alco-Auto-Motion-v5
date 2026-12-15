@@ -1,3 +1,4 @@
+import { externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels } from '../../src/utils/externalLayerPlayback';
 import assert from 'node:assert/strict';
 import type { ExternalVisualLayerDecision, ProgrammaticVisualLayout, SceneEditPlan } from '../../src/types';
 import { adaptExternalSpatialLayers, attachFinalSceneRenderContract, buildFinalSceneRenderContract, resolveProjectVisualContracts, validateApprovedSpatialBounds } from '../../src/engine/renderContract';
@@ -191,3 +192,14 @@ const reason = rejected.diagnostics?.find((entry) => entry.layer === 'B-roll');
 assert.equal(reason?.reason, 'EXTERNAL_SPLIT_INVALID_BOUNDS');
 assert.ok(!reason?.states.includes('SCHEDULED'));
 console.log('External layout precedence, legacy loading, paired bounds and frame scheduling passed.');
+
+const carriedWindow = { ...evidence, startTimeSec: 1.99, endTimeSec: 2.51 };
+assert.deepEqual(externalLayerWindow(carriedWindow), { from: 48, to: 61 });
+assert.equal(externalOverlayEnable(48, 61), 'gte(n,48)*lt(n,61)');
+assert.equal(externalLayerCapability(carriedWindow), undefined);
+assert.equal(externalLayerCapability({ ...carriedWindow, placement: 'split' }), 'EXTERNAL_SPLIT_UNSUPPORTED');
+assert.equal(externalLayerCapability({ ...carriedWindow, endTimeSec: 2 }), 'EXTERNAL_FRAME_WINDOW_INVALID');
+assert.equal(externalLayerCapability({ ...carriedWindow, assetRefs: [] }), 'EXTERNAL_ASSET_MISSING');
+assert.deepEqual(externalPixels({ x: 12.5, y: 25, width: 25, height: 12.5 }, 720, 1280),
+  { x: 90, y: 320, width: 180, height: 160 });
+console.log('Legacy preview and production external frame/bounds mapping passed.');

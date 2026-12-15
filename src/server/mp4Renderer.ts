@@ -15,6 +15,8 @@ import { SFX_EDITING_CONFIG } from '../config/sfxEditingConfig';
 import { runVisualDesignAudit } from '../engine/visualDesignAudit';
 import { validateCreativePerformance } from '../engine/creativeValidator';
 import { checkHookFontResolved } from './fontResolver';
+import type { ExternalVisualLayerDecision } from '../types';
+import { externalFrameAt, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels } from '../utils/externalLayerPlayback';
 import { reconcileScenesToSourceDuration, SceneReconciliationResult } from '../utils/sceneDurationReconciler';
 import {
   resolveCaptionAdaptivePosition,
@@ -31,11 +33,9 @@ import {
   getRuntimeRhythmDirective,
   getRhythmAdjustedTransition,
   getRhythmFilterExpression,
-  isEvidenceHoldActive,
-  getEvidenceHoldWindow,
 } from '../engine/editingRhythmRuntime';
 import { getVisualTreatmentCompositionDecision } from '../engine/sceneCompositionEngine';
-import { applyFinalSceneRenderContract, attachFinalSceneRenderContract, hasValidFinalSceneRenderContract } from '../engine/renderContract';
+import { applyFinalSceneRenderContract, hasValidFinalSceneRenderContract, resolveProjectVisualContracts } from '../engine/renderContract';
 
 const execFileAsync = promisify(execFile);
 
@@ -1824,28 +1824,27 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const lastSceneExtended = reconciliationRes.addedFallbackSceneCount > 0;
 
     const hasUserAssets = Boolean(req.project.user_proof_assets && req.project.user_proof_assets.length > 0);
-    const scenes: SceneEditPlan[] = [];
+    const preparedScenes: SceneEditPlan[] = [];
     for (let idx = 0; idx < rawScenes.length; idx++) {
       const rawScene = rawScenes[idx];
       if (rawScene.finalRenderContract?.contractVersion === 'final-scene-render-contract/v1') {
-        scenes.push(
-          applyFinalSceneRenderContract(hasValidFinalSceneRenderContract(rawScene)
-            ? rawScene
-            : attachFinalSceneRenderContract(rawScene, idx, rawScene.finalRenderContract.source))
-        );
+        preparedScenes.push(rawScene);
         continue;
       }
-
-      const enriched = enrichSceneWithDecisionEngine(rawScene, idx, rawScenes.length, hasUserAssets, scenes);
-      // Legacy fallback only: fallback continuation scenes had historically been forced to clean A-roll here.
-      if (enriched.role === 'continuation' || (rawScene as any).role === 'continuation') {
+      const enriched = enrichSceneWithDecisionEngine(rawScene, idx, rawScenes.length, hasUserAssets, preparedScenes);
+      if (enriched.role === 'continuation' || rawScene.role === 'continuation') {
         enriched.sound_effect = 'none';
         enriched.broll = null;
         enriched.brollFormat = 'none';
         enriched.visualDecision = 'KEEP_AROLL';
       }
-      scenes.push(attachFinalSceneRenderContract(enriched, idx, 'legacy_fallback'));
+      preparedScenes.push(enriched);
     }
+    const scenes = (preparedScenes.every(hasValidFinalSceneRenderContract) ? preparedScenes :
+      resolveProjectVisualContracts(preparedScenes,
+        (req.project.user_proof_assets ?? []).map(({ id, url }) => ({ id, url })),
+        preparedScenes.some((scene) => Boolean(scene.finalRenderContract?.visualTreatment?.layout))))
+      .map(applyFinalSceneRenderContract);
 
     const captionPreflight = scenes.flatMap((scene, idx) => getSceneCaptionDiagnostics(scene, idx).diagnostics);
     if (captionPreflight.length > 0) {
@@ -1864,150 +1863,75 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       layerIdentity: string;
       localPath: string;
       isVideo: boolean;
-      start: number;
-      end: number;
-      style: 'pip' | 'full';
+      from: number;
+      to: number;
+      rect: ReturnType<typeof externalPixels>;
+      fit: 'cover' | 'contain';
+      priority: number;
       wiredInFilterGraph?: boolean;
     }> = [];
     const brollLayerRecords: SceneLayerExecutionRecord[] = [];
     let brollPlannedCount = 0;
     let brollFailedReasons: string[] = [];
 
-    for (let sIdx = 0; sIdx < scenes.length; sIdx++) {
-      const sc = scenes[sIdx];
-      const sceneId = sc.id ?? sIdx + 1;
-      const contractVt = sc.finalRenderContract?.visualTreatment;
-      const vtPlan = (contractVt?.plan || sc.visual_treatment) as VisualTreatmentPlan | undefined;
-      const isAssetVt = Boolean(vtPlan && isAssetBackedTreatment(vtPlan));
-      const vtAssetSuppressed = Boolean(contractVt && (!contractVt.render || contractVt.spatialPlacement === 'suppressed'));
-      const treatmentAssetUrl = isAssetVt && !vtAssetSuppressed
-        ? (vtPlan!.params as any)?.assetUrl
-        : undefined;
-      const brollUrl = sc.broll?.previewUrl || sc.broll?.sourceUrl || sc.visual_evidence?.userAssetUrl || treatmentAssetUrl;
-      const decision = sc.visualDecision || 'KEEP_AROLL';
-      const hasAssetBackedTreatment = Boolean(treatmentAssetUrl);
-
-      // Step 9.4B.2: Check generic B-roll suppression from composition profile
-      const isGenericBrollSuppressed = sc.composition_profile?.suppressedElements?.includes('GENERIC_BROLL') && !sc.visual_evidence;
-      const allowsBrollOverlay = (
-        ['BROLL', 'PRODUCT_DEMO', 'SCREENSHOT', 'GRAPH', 'SPLIT_SCREEN'].includes(decision) ||
-        (Boolean(sc.visual_evidence) && isEvidenceHoldActive(sc, sc.start || 0)) ||
-        hasAssetBackedTreatment
-      ) && !isGenericBrollSuppressed;
-
-      const recordLayerType: 'external_broll' | 'visual_treatment' =
-        hasAssetBackedTreatment && !sc.broll?.sourceUrl && !sc.visual_evidence?.userAssetUrl
-          ? 'visual_treatment'
-          : 'external_broll';
-      const recordLayerIdentity = hasAssetBackedTreatment ? (vtPlan?.template || 'asset_treatment') : 'external_broll';
-
-      if (isGenericBrollSuppressed && (sc.broll?.previewUrl || sc.broll?.sourceUrl)) {
-        brollLayerRecords.push({
-          sceneId,
-          sceneIndex: sIdx + 1,
-          layerType: 'external_broll',
-          layerIdentity: 'external_broll',
-          expectedRenderStatus: 'SUPPRESSED',
-          preparationStatus: 'SUPPRESSED',
-          executionStatus: 'SKIPPED_SUPPRESSED',
-          actualExecutionStatus: 'SKIPPED_SUPPRESSED',
-          validationStatus: 'NOT_APPLICABLE',
-        });
-      }
-
-      if (brollUrl && allowsBrollOverlay) {
-        brollPlannedCount++;
-        const targetPrefix = path.join(tempDir, `broll_scene_${sIdx}`);
-        const downloadRes = await downloadAssetToTemp(brollUrl, targetPrefix);
-
-        if (downloadRes.ok && downloadRes.localPath) {
-          const isTH = sc.talking_head_framing?.is_talking_head && sc.talking_head_framing.protection_status !== 'SAFE_FALLBACK';
-          const requestedStyle = sc.broll?.overlay_style === 'full' ? 'full' : 'pip';
-
-          // Batch 5 Face-Safe Rule: Full overlay only allowed for non-talking-head or capped to max 1.5s
-          let effectiveStyle: 'pip' | 'full' = requestedStyle;
-          let assetStart = Math.max(0, sc.start);
-          let assetEnd = Math.min(targetDuration, sc.end);
-
-          // Step 9.4B.2: Hook Focal Lock secondary card delay
-          if (sc.composition_profile?.hookFocalLockActive && sc.composition_profile?.suppressedElements?.includes('SECONDARY_CARDS_IN_HOOK_WINDOW')) {
-            const lockDur = sc.composition_profile.hookFocalLockDurationSec || 1.2;
-            assetStart = Math.min(assetEnd, assetStart + lockDur);
-          }
-
-          // Step 9.5B.3: Minimum Readable Visual Hold for Visual Evidence
-          if (sc.visual_evidence) {
-            const holdWindow = getEvidenceHoldWindow(sc, scenes, sIdx, targetDuration);
-            if (holdWindow.holdRequired && holdWindow.canExtendWithinTimeline) {
-              assetEnd = Math.min(targetDuration, holdWindow.holdUntilSec);
-            }
-          }
-
-          if (isTH && requestedStyle === 'full') {
-            assetEnd = Math.min(assetEnd, assetStart + 1.5);
-          }
-
-          if (assetEnd > assetStart + 0.2) {
-            brollAssets.push({
-              sceneIdx: sIdx,
-              sceneId,
-              layerType: recordLayerType,
-              layerIdentity: recordLayerIdentity,
-              localPath: downloadRes.localPath,
-              isVideo: !!downloadRes.isVideo,
-              start: assetStart,
-              end: assetEnd,
-              style: effectiveStyle,
-            });
-          } else {
-            const windowReason = `Scene ${sIdx + 1}: Approved ${recordLayerIdentity} window <= 0.2s`;
-            brollFailedReasons.push(windowReason);
-            brollLayerRecords.push({
-              sceneId,
-              sceneIndex: sIdx + 1,
-              layerType: recordLayerType,
-              layerIdentity: recordLayerIdentity,
-              expectedRenderStatus: 'REQUIRED',
-              preparationStatus: 'NOT_PREPARED',
-              executionStatus: 'NOT_EXECUTED',
-              actualExecutionStatus: 'NOT_EXECUTED',
-              validationStatus: 'FAIL',
-              failureReason: windowReason,
-            });
-          }
-        } else {
-          const dlReason = `Scene ${sIdx + 1}: ${downloadRes.error || 'Failed to download asset'}`;
-          brollFailedReasons.push(dlReason);
-          brollLayerRecords.push({
-            sceneId,
-            sceneIndex: sIdx + 1,
-            layerType: recordLayerType,
-            layerIdentity: recordLayerIdentity,
-            expectedRenderStatus: 'REQUIRED',
-            preparationStatus: 'NOT_PREPARED',
-            executionStatus: 'NOT_EXECUTED',
-            actualExecutionStatus: 'NOT_EXECUTED',
-            validationStatus: 'FAIL',
-            failureReason: dlReason,
-          });
+    const externalIdentity = (layer: ExternalVisualLayerDecision, index: number) => layer.source + ':' + index;
+    for (const [sIdx, scene] of scenes.entries()) {
+      const sceneId = scene.id ?? sIdx + 1;
+      const contract = scene.finalRenderContract;
+      const prepare = async (layer: ExternalVisualLayerDecision, layerType: 'external_broll' | 'visual_treatment',
+        layerIdentity: string, fit: 'cover' | 'contain', unsupported?: string) => {
+        const record = { sceneId, sceneIndex: sIdx + 1, layerType, layerIdentity };
+        if (!layer.render) {
+          brollLayerRecords.push({ ...record, expectedRenderStatus: 'SUPPRESSED', preparationStatus: 'SUPPRESSED',
+            executionStatus: 'SKIPPED_SUPPRESSED', actualExecutionStatus: 'SKIPPED_SUPPRESSED', validationStatus: 'NOT_APPLICABLE' });
+          return;
         }
-      } else if (sc.broll && sc.broll.sourceUrl && allowsBrollOverlay) {
-        const missingUrlReason = `Scene ${sIdx + 1}: Approved B-roll missing usable sourceUrl/previewUrl`;
-        brollFailedReasons.push(missingUrlReason);
-        brollLayerRecords.push({
-          sceneId,
-          sceneIndex: sIdx + 1,
-          layerType: 'external_broll',
-          layerIdentity: 'external_broll',
-          expectedRenderStatus: 'REQUIRED',
-          preparationStatus: 'NOT_PREPARED',
-          executionStatus: 'NOT_EXECUTED',
-          actualExecutionStatus: 'NOT_EXECUTED',
-          validationStatus: 'FAIL',
-          failureReason: missingUrlReason,
-        });
+        brollPlannedCount++;
+        const fail = (reason: string) => {
+          const failureReason = 'Scene ' + sceneId + ' ' + layerIdentity + ': ' + reason;
+          brollFailedReasons.push(failureReason);
+          brollLayerRecords.push({ ...record, expectedRenderStatus: 'REQUIRED', preparationStatus: 'NOT_PREPARED',
+            executionStatus: 'NOT_EXECUTED', actualExecutionStatus: 'NOT_EXECUTED', validationStatus: 'FAIL', failureReason });
+        };
+        const issue = unsupported ?? externalLayerCapability(layer, targetFps);
+        if (issue) return fail(issue);
+        const { from, to: approvedEnd } = externalLayerWindow(layer, targetFps);
+        const to = Math.min(approvedEnd, externalFrameAt(targetDuration, targetFps));
+        if (to <= from) return fail('EXTERNAL_FRAME_WINDOW_OUTSIDE_OUTPUT');
+        const rect = externalPixels(layer.spatialAnchor, targetW, targetH);
+        if (rect.width <= 0 || rect.height <= 0) return fail('EXTERNAL_BOUNDS_BELOW_PIXEL');
+        for (const [alias, ref] of layer.assetRefs.entries()) {
+          if (!ref) continue;
+          const asset = await downloadAssetToTemp(ref, path.join(tempDir, 'external_' + sIdx + '_' + layerType + '_' + brollPlannedCount + '_' + alias));
+          if (asset.ok && asset.localPath) {
+            brollAssets.push({ sceneIdx: sIdx, sceneId, layerType, layerIdentity, localPath: asset.localPath,
+              isVideo: !!asset.isVideo, from, to, rect, fit, priority: layer.priority });
+            return;
+          }
+        }
+        fail('EXTERNAL_ASSET_UNAVAILABLE');
+      };
+      for (const [index, layer] of (contract?.evidence?.externalLayers ?? []).entries()) {
+        await prepare(layer, 'external_broll', externalIdentity(layer, index),
+          layer.source === 'evidence' ? 'contain' : 'cover');
+      }
+      const treatment = contract?.visualTreatment;
+      const plan = treatment?.plan;
+      if (treatment?.render && plan && isAssetBackedTreatment(plan)) {
+        const approved = contract?.visualLayers?.find((layer) => layer.id === treatment.selectedCandidateId);
+        const startTimeSec = approved?.startTimeSec ?? scene.start + treatment.startAfterSec;
+        const spatialAnchor = treatment.layout?.visualBounds ?? approved?.spatialAnchor ?? treatment.spatialAnchor;
+        const assetRef = 'assetUrl' in plan.params ? plan.params.assetUrl : undefined;
+        const unsupported = treatment.layout?.mode === 'split' || treatment.layout?.mode === 'cutaway' ||
+          plan.template === 'BROLL_CUTAWAY' ? 'ASSET_TREATMENT_LAYOUT_UNSUPPORTED' :
+          !spatialAnchor ? 'ASSET_TREATMENT_BOUNDS_MISSING' : undefined;
+        await prepare({ source: 'broll', placement: 'pip', render: true, assetRefs: assetRef ? [assetRef] : [],
+          spatialAnchor: spatialAnchor ?? { x: 0, y: 0, width: 0, height: 0 }, startTimeSec,
+          endTimeSec: Math.min(scene.end, approved?.endTimeSec ?? startTimeSec + plan.duration), priority: approved?.priority ?? 0 },
+        'visual_treatment', plan.template, 'cover', unsupported);
       }
     }
+    brollAssets.sort((a, b) => a.priority - b.priority);
 
     const brollAttempted = brollPlannedCount > 0;
     const brollApplied = brollAssets.length > 0;
@@ -2494,7 +2418,6 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     // Batch 3 & Batch 5: Add B-Roll Overlays with Face-Safe Margins & Borders
     if (brollAssets.length > 0) {
       brollAssets.forEach((asset, bIdx) => {
-        const inputIdx = 1 + extraInputs.length / 4;
         if (asset.isVideo) {
           extraInputs.push('-stream_loop', '-1', '-t', String(targetDuration), '-i', asset.localPath);
         } else {
@@ -2502,18 +2425,14 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         }
 
         const nextVLabel = `v_broll_${bIdx}`;
-        if (asset.style === 'full') {
-          filterComplexLines.push(
-            `[${1 + bIdx}:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH},setsar=1[broll_scaled_${bIdx}];` +
-            `[${currentVLabel}][broll_scaled_${bIdx}]overlay=0:0:enable='between(t\\,${asset.start.toFixed(2)}\\,${asset.end.toFixed(2)})'[${nextVLabel}]`
-          );
-        } else {
-          // PIP Mode: 240x135 in top-right safe zone (X=450, Y=130) with amber border (Batch 5 face-safe)
-          filterComplexLines.push(
-            `[${1 + bIdx}:v]scale=240:135:force_original_aspect_ratio=increase,crop=240:135,drawbox=x=0:y=0:w=240:h=135:color=0xFBBF24:t=3,setsar=1[broll_scaled_${bIdx}];` +
-            `[${currentVLabel}][broll_scaled_${bIdx}]overlay=450:130:enable='between(t\\,${asset.start.toFixed(2)}\\,${asset.end.toFixed(2)})'[${nextVLabel}]`
-          );
-        }
+        const { x, y, width, height } = asset.rect;
+        const fit = asset.fit === 'contain'
+          ? `scale=${width}:${height}:force_original_aspect_ratio=decrease,format=rgba,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0`
+          : `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}`;
+        filterComplexLines.push(
+          `[${1 + bIdx}:v]${fit},setsar=1,fps=${targetFps},setpts=PTS-STARTPTS+${asset.from}/${targetFps}/TB[broll_scaled_${bIdx}];` +
+          `[${currentVLabel}][broll_scaled_${bIdx}]overlay=${x}:${y}:enable='${externalOverlayEnable(asset.from, asset.to)}'[${nextVLabel}]`
+        );
         currentVLabel = nextVLabel;
         asset.wiredInFilterGraph = true;
         // Stage A: prepared and wired in filter graph; Stage B execution verified after FFmpeg + FFprobe
@@ -3402,30 +3321,10 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
           });
         }
 
-        const isGenBrollSuppressed = sc.composition_profile?.suppressedElements?.includes('GENERIC_BROLL') && !sc.visual_evidence;
-        const brollSrcUrl = sc.broll?.previewUrl || sc.broll?.sourceUrl || sc.visual_evidence?.userAssetUrl;
-        const brollDecision = sc.visualDecision || 'KEEP_AROLL';
-        const allowsBroll = (
-          ['BROLL', 'PRODUCT_DEMO', 'SCREENSHOT', 'GRAPH', 'SPLIT_SCREEN'].includes(brollDecision) ||
-          (Boolean(sc.visual_evidence) && isEvidenceHoldActive(sc, sc.start || 0))
-        ) && !isGenBrollSuppressed;
-        if (isGenBrollSuppressed && (sc.broll?.previewUrl || sc.broll?.sourceUrl)) {
+        for (const [index, layer] of (sc.finalRenderContract?.evidence?.externalLayers ?? []).entries()) {
           expectedLayerSpecs.push({
-            sceneId,
-            sceneIndex: sIdx + 1,
-            layerType: 'external_broll',
-            layerIdentity: 'external_broll',
-            expectedRenderStatus: 'SUPPRESSED',
-            isAssetLayer: true,
-          });
-        } else if ((brollSrcUrl || (sc.broll && sc.broll.sourceUrl)) && allowsBroll) {
-          expectedLayerSpecs.push({
-            sceneId,
-            sceneIndex: sIdx + 1,
-            layerType: 'external_broll',
-            layerIdentity: 'external_broll',
-            expectedRenderStatus: 'REQUIRED',
-            isAssetLayer: true,
+            sceneId, sceneIndex: sIdx + 1, layerType: 'external_broll', layerIdentity: externalIdentity(layer, index),
+            expectedRenderStatus: layer.render ? 'REQUIRED' : 'SUPPRESSED', isAssetLayer: true,
           });
         }
       });
@@ -3435,7 +3334,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
           prepRecordsAll.find(
             (r) => r.sceneId === spec.sceneId && r.layerType === spec.layerType && r.layerIdentity === spec.layerIdentity
           ) ||
-          prepRecordsAll.find((r) => r.sceneId === spec.sceneId && r.layerType === spec.layerType);
+          (spec.layerType === 'external_broll' ? undefined :
+            prepRecordsAll.find((r) => r.sceneId === spec.sceneId && r.layerType === spec.layerType));
 
         if (spec.expectedRenderStatus === 'SUPPRESSED') {
           return {
