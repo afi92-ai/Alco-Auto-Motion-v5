@@ -1826,7 +1826,12 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const hasUserAssets = Boolean(req.project.user_proof_assets && req.project.user_proof_assets.length > 0);
     const preparedScenes: SceneEditPlan[] = [];
     for (let idx = 0; idx < rawScenes.length; idx++) {
-      const rawScene = rawScenes[idx];
+      const reconciled = rawScenes[idx];
+      // Reconciliation clears full-scene estimated speech fields even when bounds
+      // are unchanged. Preserve the already validated contract in that case.
+      const original = req.project.scenes.find((scene) => scene.id === reconciled.id &&
+        scene.start === reconciled.start && scene.end === reconciled.end);
+      const rawScene = original && hasValidFinalSceneRenderContract(original) ? original : reconciled;
       if (rawScene.finalRenderContract?.contractVersion === 'final-scene-render-contract/v1') {
         preparedScenes.push(rawScene);
         continue;

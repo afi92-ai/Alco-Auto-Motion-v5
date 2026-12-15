@@ -1,4 +1,4 @@
-import type { ExternalVisualLayerDecision, NormalizedRect } from '../types';
+import type { ExternalVisualLayerDecision, NormalizedRect, VisualEvidenceCard } from '../types';
 import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
 
 export const externalFrameAt = (seconds: number, fps = VISUAL_OUTPUT.fps) =>
@@ -32,4 +32,18 @@ export function externalPixels(bounds: NormalizedRect, width: number, height: nu
 // FFmpeg's overlay filter counts its first input frame as n=0.
 export function externalOverlayEnable(from: number, to: number) {
   return `gte(n,${from})*lt(n,${to})`;
+}
+
+/** Evidence chrome contains only fields approved with the asset. */
+export function externalEvidenceLabels(evidence?: VisualEvidenceCard) {
+  if (!evidence) return [];
+  return [
+    { kind: 'badge', text: evidence.badgeTag },
+    { kind: evidence.type === 'CTA_CARD' ? 'cta' : 'title', text: evidence.title },
+    { kind: 'metric', text: evidence.metricValue },
+    { kind: 'before', text: evidence.comparisonLabels?.before },
+    { kind: 'after', text: evidence.comparisonLabels?.after },
+    { kind: 'subtitle', text: evidence.subtitle },
+    { kind: 'callout', text: evidence.calloutPoint },
+  ].flatMap(({ kind, text }) => text?.trim() ? [{ kind, text }] : []);
 }

@@ -1,7 +1,7 @@
 import React, { useRef, useEffect, useMemo, useState } from 'react';
 import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Eye, SplitSquareVertical, Activity, Flame, ShieldAlert, Zap, Layers, UserCheck, Sun } from 'lucide-react';
 import { SceneEditPlan, ContentType } from '../types';
-import { externalLayerCapability, externalLayerWindow } from '../utils/externalLayerPlayback';
+import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow } from '../utils/externalLayerPlayback';
 import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
 import { applyFinalEvidenceDecision, resolveProjectVisualContracts } from '../engine/renderContract';
 import { playSoundEffect } from '../utils/audioEffects';
@@ -55,6 +55,7 @@ function ExternalPreviewMedia({ refs, video, elapsed, fit }: {
 interface PreviewPlayerProps {
   videoUrl: string;
   scenes: SceneEditPlan[];
+  assets?: readonly { id: string; url: string }[];
   currentTime: number;
   setCurrentTime: (t: number) => void;
   isPlaying: boolean;
@@ -71,6 +72,7 @@ interface PreviewPlayerProps {
 export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   videoUrl,
   scenes,
+  assets,
   currentTime,
   setCurrentTime,
   isPlaying,
@@ -111,10 +113,8 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   const playTimerRef = useRef<number | null>(null);
   const lastTimeUpdateTimestampRef = useRef<number>(Date.now());
 
-  const visualScenes = useMemo(() => (
-    scenes.every((scene) => Array.isArray(scene.finalRenderContract?.evidence?.externalLayers))
-      ? scenes : resolveProjectVisualContracts(scenes)
-  ).map(applyFinalEvidenceDecision), [scenes]);
+  const visualScenes = useMemo(() => resolveProjectVisualContracts(scenes, assets)
+    .map(applyFinalEvidenceDecision), [scenes, assets]);
   const externalLayers = useMemo(() => visualScenes.flatMap((scene) =>
     (scene.finalRenderContract?.evidence?.externalLayers ?? []).map((layer, index) => ({
       layer, scene, key: scene.id + '/' + index + '/' + layer.assetRefs.join('|'),
@@ -465,14 +465,16 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
         if (issue) return <span key={key} role="status" className="absolute top-1 left-1 z-40 text-xs">{issue}</span>;
         const { x, y, width, height } = layer.spatialAnchor;
         const evidence = layer.source === 'evidence' ? scene.visual_evidence : undefined;
+        const labels = externalEvidenceLabels(evidence);
         const video = layer.source === 'broll' ? scene.broll?.mediaType === 'video'
           : scene.visual_evidence?.userAssetType === 'screen_recording' || /\.(mp4|mov|webm)(?:[?#]|$)/i.test(layer.assetRefs[0]);
         return <div key={key} data-external-layer={layer.source} className="absolute overflow-hidden pointer-events-none"
           style={{ left: x + '%', top: y + '%', width: width + '%', height: height + '%', zIndex: 20 + layer.priority }}>
           <ExternalPreviewMedia refs={layer.assetRefs.filter(Boolean)} video={video}
             elapsed={(frame - from) / VISUAL_OUTPUT.fps} fit={layer.source === 'evidence' ? 'contain' : 'cover'} />
-          {(evidence?.title || evidence?.metricValue) && <div className="absolute inset-x-0 bottom-0 bg-black/70 px-1 text-xs text-white">
-            {[evidence.title, evidence.metricValue].filter(Boolean).join(' · ')}
+          {labels.length > 0 && <div className="absolute inset-x-0 bottom-0 max-h-full overflow-hidden bg-black/70 px-1 text-xs text-white">
+            {labels.map(({ kind, text }) => <div key={kind} data-evidence-field={kind}
+              className={kind === 'badge' || kind === 'cta' ? 'font-bold' : undefined}>{text}</div>)}
           </div>}
         </div>;
       });

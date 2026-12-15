@@ -385,6 +385,7 @@ export const EditPlanTab: React.FC<EditPlanTabProps> = ({
             project={project} videoUrl={videoUrl} currentTime={currentTime} onTime={handleTimeUpdate} /> : <PreviewPlayer
             videoUrl={videoUrl}
             scenes={project.scenes}
+            assets={project.user_proof_assets}
             currentTime={currentTime}
             setCurrentTime={handleTimeUpdate}
             isPlaying={isPlaying}

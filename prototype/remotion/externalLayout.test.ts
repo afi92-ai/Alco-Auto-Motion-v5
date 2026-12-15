@@ -1,4 +1,4 @@
-import { externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels } from '../../src/utils/externalLayerPlayback';
+import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels } from '../../src/utils/externalLayerPlayback';
 import assert from 'node:assert/strict';
 import type { ExternalVisualLayerDecision, ProgrammaticVisualLayout, SceneEditPlan } from '../../src/types';
 import { adaptExternalSpatialLayers, attachFinalSceneRenderContract, buildFinalSceneRenderContract, resolveProjectVisualContracts, validateApprovedSpatialBounds } from '../../src/engine/renderContract';
@@ -203,3 +203,18 @@ assert.equal(externalLayerCapability({ ...carriedWindow, assetRefs: [] }), 'EXTE
 assert.deepEqual(externalPixels({ x: 12.5, y: 25, width: 25, height: 12.5 }, 720, 1280),
   { x: 90, y: 320, width: 180, height: 160 });
 console.log('Legacy preview and production external frame/bounds mapping passed.');
+
+const [stamped] = resolveProjectVisualContracts([scene('BROLL')]);
+const stale = { ...stamped, broll: { ...stamped.broll!, duration: 0.75 } };
+assert.ok(stale.finalRenderContract?.evidence?.externalLayers?.length);
+const [refreshed] = resolveProjectVisualContracts([stale]);
+assert.notEqual(refreshed, stale);
+assert.equal(refreshed.finalRenderContract?.evidence?.externalLayers?.[0].endTimeSec, 1.25);
+assert.deepEqual(externalEvidenceLabels({
+  type: 'CTA_CARD', title: 'Buka katalog', badgeTag: 'Penawaran', metricValue: '3 paket',
+  comparisonLabels: { before: 'Sebelum', after: 'Sesudah' }, subtitle: 'Syarat berlaku', calloutPoint: 'Varian A',
+}).map(({ kind, text }) => [kind, text]), [
+  ['badge', 'Penawaran'], ['cta', 'Buka katalog'], ['metric', '3 paket'],
+  ['before', 'Sebelum'], ['after', 'Sesudah'], ['subtitle', 'Syarat berlaku'], ['callout', 'Varian A'],
+]);
+assert.deepEqual(externalEvidenceLabels({ type: 'SCREEN_PROOF', title: '' }), []);
