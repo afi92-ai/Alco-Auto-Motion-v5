@@ -368,10 +368,22 @@ export function InternalRemotionExport({ project, videoFile, videoUrl }: {
     </ul>
     {preflight && <p>Durasi sumber {preflight.sourceDuration?.toFixed(3) ?? '?'} dtk · Rencana output {preflight.plannedDuration?.toFixed(3) ?? '?'} dtk</p>}
     {!!preflight?.invalidSceneIds?.length && <p>Scene terdampak {preflight.invalidSceneIds.join(', ')}</p>}
-    {errorCode && <p>{errorCode} · {errorCode.includes('TIMELINE') ? 'Periksa batas scene dan timing ucapan terhadap sumber.'
+    {errorCode && !preflight?.comparison && <p>{errorCode} · {errorCode.includes('TIMELINE') ? 'Periksa batas scene dan timing ucapan terhadap sumber.'
       : errorCode === 'ASSET_MISSING' ? 'Sediakan kembali aset yang disetujui.'
       : 'Periksa file sumber dan pastikan trek video H.264 dan audio dapat dibaca.'}</p>}
-    {preflight?.comparison && <p>{preflight.comparison.target} · Diharapkan {preflight.comparison.expected} · Aktual {preflight.comparison.actual}</p>}
+    {preflight?.comparison && <dl className="text-sm">
+      {([
+        ['Tahap', preflight.comparison.stage],
+        ['Target', preflight.comparison.target],
+        ['Diharapkan', preflight.comparison.expected],
+        ['Aktual', preflight.comparison.actual],
+        ['Tindakan', preflight.comparison.action],
+      ] as const).filter(([, value]) => value != null && value !== '').map(([label, value]) => (
+        <div key={label} className="flex flex-wrap gap-x-2">
+          <dt className="font-medium">{label}</dt><dd>{value}</dd>
+        </div>
+      ))}
+    </dl>}
     {busy && <progress className="w-full" aria-label={status} max={1} value={progress} />}
     {(error || job?.error) && <p role="alert" className="text-[var(--error)]">{error || job?.error}</p>}
     {resultUrl && evidence && <>

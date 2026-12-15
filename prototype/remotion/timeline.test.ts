@@ -50,3 +50,28 @@ const failedAttempt: Record<string, unknown> = {};
 assert.throws(() => inspectSourceMedia({ streams: [image, audio], format: { duration: 'N/A' } }, failedAttempt, {}), code('INVALID_MEDIA_DURATION'));
 assert.ok(failedAttempt.source);
 console.log('Source media preflight fixtures passed.');
+
+import { preflightFailureResponse } from './internal-server';
+function checkFailure(run: () => unknown, expectedCode: string, comparison?: PreflightIssue['comparison'], sceneIds: number[] = []) {
+  assert.throws(run, (error: unknown) => {
+    assert.ok(error instanceof PreflightIssue);
+    assert.equal(error.code, expectedCode);
+    const validation = {};
+    const report = { attemptId: 'fixture-attempt', validation };
+    const body = JSON.parse(JSON.stringify(preflightFailureResponse(error, report, validation)));
+    assert.deepEqual(body, { error: error.message, code: expectedCode, preflight: {
+      attemptId: 'fixture-attempt', validation: { failure: expectedCode }, status: 'FAILED',
+      invalidSceneIds: sceneIds, ...(comparison ? { comparison } : {}),
+    } });
+    return true;
+  });
+}
+checkFailure(() => canonicalTimeline([scene(7, 20.8, 24.1, 24.1, 'actual_speech')], 24), 'SCENE_TIMELINE_OVERFLOW', {
+  stage: 'timeline', target: 'scene 7', expected: 24, actual: 24.1,
+  action: 'Periksa batas scene dan timing konten yang dilindungi terhadap sumber.',
+}, [7]);
+checkFailure(() => inspectSourceMedia({ streams: [{ ...image, codec_name: 'vp9' }, audio], format }, {}, {}),
+  'UNSUPPORTED_VIDEO_CODEC', { stage: 'source', target: 'video stream', expected: 'h264', actual: 'vp9',
+    action: 'Gunakan media sumber dengan video H.264.' });
+checkFailure(() => inspectSourceMedia({ streams: [image], format }, {}, {}), 'SOURCE_AUDIO_MISSING');
+console.log('Preflight response diagnostics fixtures passed.');

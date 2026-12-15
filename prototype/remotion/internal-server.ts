@@ -17,6 +17,14 @@ import { exec, probe, validateOutput } from './media';
 import { remotionAssetRefs } from '../../src/utils/remotionAssetRefs';
 import type { AssetMap, LayerDiagnostic } from './visualTypes';
 
+export function preflightFailureResponse(issue: PreflightIssue, preflight: Record<string, unknown>, validation: Record<string, string>) {
+  preflight.status = 'FAILED';
+  preflight.invalidSceneIds = issue.sceneIds;
+  validation.failure = issue.code;
+  if (issue.comparison) preflight.comparison = issue.comparison;
+  return { error: issue.message, code: issue.code, preflight };
+}
+
 const directory = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(directory, '../..');
 const route = '/api/internal-remotion';
@@ -264,11 +272,8 @@ export async function registerInternalRemotion(app: Express) {
         await cleanupFiles();
         release();
         const issue = error instanceof PreflightIssue ? error : new PreflightIssue('INTERNAL_PREFLIGHT_ERROR', 'Preflight tidak dapat diselesaikan.');
-        preflight.status = 'FAILED';
-        preflight.invalidSceneIds = issue.sceneIds;
-        validation.failure = issue.code;
-        if (issue.comparison) preflight.comparison = issue.comparison;
-        if (!res.destroyed) res.status(422).json({ error: issue.message, code: issue.code, preflight });
+        const response = preflightFailureResponse(issue, preflight, validation);
+        if (!res.destroyed) res.status(422).json(response);
         return;
       }
       if (req.query.preflight === '1') {
