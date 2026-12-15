@@ -43,7 +43,7 @@ function intervalsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: nu
   return Math.min(frame(aEnd), frame(bEnd)) > Math.max(frame(aStart), frame(bStart));
 }
 
-function validateApprovedSpatialBounds(
+export function validateApprovedSpatialBounds(
   scene: SceneEditPlan,
   speechStartOffset: number,
   speechEndOffset: number,
@@ -78,6 +78,33 @@ function validateApprovedSpatialBounds(
   let captionClearancePassed = true;
   let layerOverlapFree = true;
 
+  const media = external.filter((layer) => layer.render);
+  const programmatic = treatmentRender && treatmentBounds &&
+    (treatmentLayout?.mode === 'split' || treatmentLayout?.mode === 'cutaway') ? {
+      mode: treatmentLayout.mode,
+      presenter: treatmentLayout.presenterBounds,
+      start: Math.max(0, treatmentStartAfterSec),
+      end: Math.min(sceneDur, Math.max(0, treatmentStartAfterSec) + treatmentDurationSec),
+    } : undefined;
+  const mediaWindow = (layer: ExternalVisualLayerDecision) => ({
+    start: Math.max(0, layer.startTimeSec - scene.start),
+    end: Math.min(sceneDur, layer.endTimeSec - scene.start),
+  });
+  const reframes = [
+    ...(programmatic ? [programmatic] : []),
+    ...media.flatMap((layer) => layer.splitLayout ? [{
+      ...mediaWindow(layer), presenter: layer.splitLayout.presenterBounds,
+    }] : []),
+  ];
+  const hasUnreframedFrames = (start: number, end: number) => {
+    let cursor = start;
+    for (const window of [...reframes].sort((a, b) => a.start - b.start)) {
+      if (!overlap(cursor, end, window.start, window.end)) continue;
+      if (overlap(cursor, Math.min(end, window.start), cursor, Math.min(end, window.start))) return true;
+      cursor = Math.max(cursor, window.end);
+    }
+    return overlap(cursor, end, cursor, end);
+  };
   const checkRegion = (
     label: string,
     bounds: NormalizedRect | undefined,
@@ -91,8 +118,8 @@ function validateApprovedSpatialBounds(
       platformSafeZonePassed = false;
       reasons.push(`${label} bounds (${scaled.x},${scaled.y},${scaled.width}x${scaled.height}) exceed platform safe zone.`);
     }
-    const reframed = label === 'VisualTreatment' && (treatmentLayout?.mode === 'split' || treatmentLayout?.mode === 'cutaway');
-    const protectedBounds = reframed ? treatmentLayout.presenterBounds : spatial?.is_talking_head ? spatial.headProtectedRegion : undefined;
+    const protectedBounds = spatial?.is_talking_head && hasUnreframedFrames(activeStartOffset, activeEndOffset)
+      ? spatial.headProtectedRegion : undefined;
     if (protectedBounds && protectedBounds.width > 0) {
       const pad = Math.min(4, Math.max(2, (spatial?.safeClearancePadding || 4) * 0.5));
       const headPad: NormalizedRect = {
@@ -171,15 +198,13 @@ function validateApprovedSpatialBounds(
     }
   }
 
-  const media = external.filter((layer) => layer.render);
   const validRect = ({ x, y, width, height }: NormalizedRect) =>
     [x, y, width, height].every(Number.isFinite) && x >= 0 && y >= 0 &&
     width > 0 && height > 0 && x + width <= 100 && y + height <= 100;
   for (const [index, layer] of media.entries()) {
     const label = layer.source === 'evidence' ? 'ExternalEvidence' : 'ExternalBroll';
     const bounds = layer.splitLayout?.mediaBounds ?? layer.spatialAnchor;
-    const start = Math.max(0, layer.startTimeSec - scene.start);
-    const end = Math.min(scene.end - scene.start, layer.endTimeSec - scene.start);
+    const { start, end } = mediaWindow(layer);
     if (!validRect(bounds) || (layer.splitLayout && !validRect(layer.splitLayout.presenterBounds))) {
       platformSafeZonePassed = false;
       reasons.push(label + ' has invalid normalized bounds.');
@@ -193,16 +218,18 @@ function validateApprovedSpatialBounds(
     }
     if (!overlap(start, end, start, end)) continue;
     if (layer.placement === 'pip' || layer.placement === 'evidence') checkRegion(label, bounds, 1, start, end);
-    if (layer.splitLayout) {
-      if (calculateRectOverlapArea(bounds, layer.splitLayout.presenterBounds) > 0) {
-        subjectSafeZonePassed = false;
-        reasons.push(label + ' split media overlaps its presenter panel.');
-      }
-      if (hasActiveCaption && reservedCaptionRegion && overlap(start, end, speechStartOffset, speechEndOffset) &&
-          [bounds, layer.splitLayout.presenterBounds].some((rect) => calculateRectOverlapArea(rect, reservedCaptionRegion) > 0)) {
-        captionClearancePassed = false;
-        reasons.push(label + ' split layout overlaps active reserved caption region.');
-      }
+    if (layer.splitLayout && hasActiveCaption && reservedCaptionRegion &&
+        overlap(start, end, speechStartOffset, speechEndOffset) &&
+        calculateRectOverlapArea(bounds, reservedCaptionRegion) > 0) {
+      captionClearancePassed = false;
+      reasons.push(label + ' split media overlaps active reserved caption region.');
+    }
+    // Programmatic layout owns presenter placement in the renderer. A second
+    // split or a full-screen replacement in that window is a competing layout.
+    if (programmatic && overlap(start, end, programmatic.start, programmatic.end) &&
+        (layer.splitLayout || layer.placement === 'split' || layer.placement === 'full')) {
+      layerOverlapFree = false;
+      reasons.push(label + ' conflicts with active programmatic ' + programmatic.mode + ' layout.');
     }
     // Full-screen media intentionally sits behind captions and graphics.
     if (layer.placement !== 'full') {
@@ -220,6 +247,37 @@ function validateApprovedSpatialBounds(
         layerOverlapFree = false;
         reasons.push(label + ' overlaps another external media layer on active frames.');
       }
+    }
+  }
+
+  const presenterOccupants = [
+    ...activeRects,
+    ...media.map((layer) => {
+      const { start, end } = mediaWindow(layer);
+      return {
+        label: layer.source === 'evidence' ? 'ExternalEvidence' : 'ExternalBroll',
+        scaled: layer.splitLayout?.mediaBounds ?? layer.spatialAnchor,
+        startSec: start, endSec: end,
+      };
+    }),
+  ];
+  for (const { presenter, start, end } of reframes) {
+    if (!presenter) continue; // Cutaway deliberately removes the presenter.
+    if (!validRect(presenter)) {
+      platformSafeZonePassed = false;
+      reasons.push('Reframed presenter has invalid normalized bounds.');
+      continue;
+    }
+    for (const layer of presenterOccupants) {
+      if (overlap(start, end, layer.startSec, layer.endSec) && calculateRectOverlapArea(presenter, layer.scaled) > 0) {
+        subjectSafeZonePassed = false;
+        reasons.push(layer.label + ' overlaps the reframed presenter panel.');
+      }
+    }
+    if (hasActiveCaption && reservedCaptionRegion && overlap(start, end, speechStartOffset, speechEndOffset) &&
+        calculateRectOverlapArea(presenter, reservedCaptionRegion) > 0) {
+      captionClearancePassed = false;
+      reasons.push('Reframed presenter panel overlaps active reserved caption region.');
     }
   }
 
@@ -249,7 +307,7 @@ function validateApprovedSpatialBounds(
   };
 }
 
-const visualCapabilityVersion = 4;
+const visualCapabilityVersion = 5;
 
 function fingerprint(value: unknown): string {
   const canonical = JSON.stringify(value, (_key, item) => {

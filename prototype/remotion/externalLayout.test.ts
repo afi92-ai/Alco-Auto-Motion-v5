@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import type { ExternalVisualLayerDecision, SceneEditPlan } from '../../src/types';
-import { attachFinalSceneRenderContract, buildFinalSceneRenderContract, resolveProjectVisualContracts } from '../../src/engine/renderContract';
+import type { ExternalVisualLayerDecision, ProgrammaticVisualLayout, SceneEditPlan } from '../../src/types';
+import { attachFinalSceneRenderContract, buildFinalSceneRenderContract, resolveProjectVisualContracts, validateApprovedSpatialBounds } from '../../src/engine/renderContract';
 import { runRenderCertification } from '../../src/engine/renderCertification';
 import { resolveExternalVisualLayers } from '../../src/engine/sceneCompositionEngine';
 import { adaptSnapshot } from './contract';
@@ -68,6 +68,44 @@ const shortened = resolveProjectVisualContracts([{ ...project[0], editing_rhythm
   ...project[0].editing_rhythm_plan!, requiresVisualHold: false,
 } }, project[1]]);
 assert.equal(shortened[1].finalRenderContract?.spatialValidation?.layerOverlapFree, true);
+
+// Exercise approved geometry directly; composition arbitration remains unchanged.
+const left = { x: 0, y: 15, width: 50, height: 60 };
+const right = { x: 55, y: 18, width: 35, height: 52 };
+const leftOverlay = { x: 8, y: 24, width: 20, height: 12 };
+const rightOverlay = { ...leftOverlay, x: 62 };
+const splitLayout: ProgrammaticVisualLayout = {
+  mode: 'split', presenterBounds: left, visualBounds: right,
+  metrics: { fontSize: 24, lineHeight: 30, padding: 8, minDurationSec: 0.8 },
+};
+const validateLayout = (external: ExternalVisualLayerDecision[], layout?: ProgrammaticVisualLayout,
+  headline?: typeof leftOverlay, caption = { x: 8, y: 79, width: 84, height: 10 },
+  internal?: typeof leftOverlay) =>
+  validateApprovedSpatialBounds(scene('BROLL'), 0, 2, true, Boolean(headline), headline, 1, false,
+    Boolean(layout), layout?.visualBounds, 1, 0.5, 1, false,
+    Boolean(internal), internal, 1, 0.5, 1, false, caption, layout, external);
+const modernSplit: ExternalVisualLayerDecision = {
+  ...evidence, source: 'broll', placement: 'split', spatialAnchor: right,
+  splitLayout: { presenterBounds: left, mediaBounds: right }, startTimeSec: 0.5, endTimeSec: 1.5,
+};
+assert.equal(validateLayout([modernSplit], undefined, leftOverlay).subjectSafeZonePassed, false);
+assert.equal(validateLayout([modernSplit], undefined, undefined, undefined, leftOverlay).subjectSafeZonePassed, false);
+assert.equal(validateLayout([modernSplit], undefined, undefined, { ...leftOverlay }).captionClearancePassed, false);
+assert.equal(validateLayout([modernSplit], undefined, { ...rightOverlay, y: 5 }).passed, true);
+assert.equal(validateLayout([], splitLayout, leftOverlay).subjectSafeZonePassed, false);
+assert.equal(validateLayout([], splitLayout).passed, true);
+const pip = { ...modernSplit, placement: 'pip' as const, splitLayout: undefined, spatialAnchor: leftOverlay };
+assert.equal(validateLayout([pip], splitLayout).subjectSafeZonePassed, false);
+assert.equal(validateLayout([{ ...pip, endTimeSec: 0.5, startTimeSec: 0 }], splitLayout).passed, true);
+const cutaway = { ...splitLayout, mode: 'cutaway' as const, presenterBounds: null };
+assert.equal(validateLayout([], cutaway).passed, true);
+assert.equal(validateLayout([{ ...pip, spatialAnchor: rightOverlay }], cutaway).layerOverlapFree, false);
+assert.equal(validateLayout([pip], cutaway).passed, true);
+assert.equal(validateLayout([modernSplit], cutaway).layerOverlapFree, false);
+assert.equal(validateLayout([modernSplit], splitLayout).layerOverlapFree, false);
+const legacySplit = { ...modernSplit, splitLayout: undefined, layoutSource: 'legacy' as const };
+assert.equal(validateLayout([legacySplit], undefined, leftOverlay).passed, true);
+assert.equal(validateLayout([legacySplit], cutaway).layerOverlapFree, false);
 
 export function layoutFixture(mode: 'pip' | 'split' | 'full' | 'cutaway', sourceUrl: string, assetUrl: string) {
   const raw = scene(mode === 'split' ? 'SPLIT_SCREEN' : 'BROLL', {
