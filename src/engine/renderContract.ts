@@ -1,4 +1,5 @@
 import type {
+  ExternalVisualLayerDecision,
   FinalSceneRenderContract,
   ProgrammaticVisualLayout,
   NormalizedRect,
@@ -35,8 +36,11 @@ function isRealSfx(name?: SoundEffectType | string): name is SoundEffectType {
   return Boolean(name && name !== 'none');
 }
 
+import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
+
 function intervalsOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
-  return Math.min(aEnd, bEnd) > Math.max(aStart, bStart) + 0.02;
+  const frame = (sec: number) => Math.ceil(sec * VISUAL_OUTPUT.fps - 1e-7);
+  return Math.min(frame(aEnd), frame(bEnd)) > Math.max(frame(aStart), frame(bStart));
 }
 
 function validateApprovedSpatialBounds(
@@ -61,11 +65,14 @@ function validateApprovedSpatialBounds(
   internalDurationSec: number,
   internalEstimated: boolean,
   reservedCaptionRegion: NormalizedRect | undefined,
-  treatmentLayout?: ProgrammaticVisualLayout,
+  treatmentLayout: ProgrammaticVisualLayout | undefined,
+  external: readonly ExternalVisualLayerDecision[],
 ): SpatialCollisionCheckResult {
   const spatial = scene.spatial_analysis;
-  const sceneDur = Math.max(0.1, Number(scene.end || 0) - Number(scene.start || 0));
+  const sceneDur = scene.end - scene.start;
   const reasons: string[] = [];
+  const overlap = (a: number, b: number, c: number, d: number) =>
+    intervalsOverlap(scene.start + a, scene.start + b, scene.start + c, scene.start + d);
   let platformSafeZonePassed = true;
   let subjectSafeZonePassed = true;
   let captionClearancePassed = true;
@@ -103,7 +110,7 @@ function validateApprovedSpatialBounds(
       hasActiveCaption &&
       reservedCaptionRegion &&
       reservedCaptionRegion.width > 0 &&
-      intervalsOverlap(activeStartOffset, activeEndOffset, speechStartOffset, speechEndOffset)
+      overlap(activeStartOffset, activeEndOffset, speechStartOffset, speechEndOffset)
     ) {
       const capPad: NormalizedRect = {
         x: Math.max(0, reservedCaptionRegion.x - 1),
@@ -132,7 +139,7 @@ function validateApprovedSpatialBounds(
   }
   if (treatmentRender && treatmentBounds) {
     const tStart = Math.max(0, treatmentStartAfterSec);
-    const tEnd = Math.min(sceneDur, tStart + Math.max(0.1, treatmentDurationSec));
+    const tEnd = Math.min(sceneDur, tStart + treatmentDurationSec);
     checkRegion('VisualTreatment', treatmentBounds, treatmentScale, tStart, tEnd);
     activeRects.push({
       label: 'VisualTreatment',
@@ -143,7 +150,7 @@ function validateApprovedSpatialBounds(
   }
   if (internalRender && internalBounds) {
     const iStart = Math.max(0, internalStartAfterSec);
-    const iEnd = Math.min(sceneDur, iStart + Math.max(0.1, internalDurationSec));
+    const iEnd = Math.min(sceneDur, iStart + internalDurationSec);
     checkRegion('InternalVisualLayer', internalBounds, internalScale, iStart, iEnd);
     activeRects.push({
       label: 'InternalVisualLayer',
@@ -157,9 +164,61 @@ function validateApprovedSpatialBounds(
     for (let j = i + 1; j < activeRects.length; j++) {
       const a = activeRects[i];
       const b = activeRects[j];
-      if (intervalsOverlap(a.startSec, a.endSec, b.startSec, b.endSec) && calculateRectOverlapArea(a.scaled, b.scaled) > 0) {
+      if (overlap(a.startSec, a.endSec, b.startSec, b.endSec) && calculateRectOverlapArea(a.scaled, b.scaled) > 0) {
         layerOverlapFree = false;
         reasons.push(`${a.label} and ${b.label} bounds overlap within the same active interval.`);
+      }
+    }
+  }
+
+  const media = external.filter((layer) => layer.render);
+  const validRect = ({ x, y, width, height }: NormalizedRect) =>
+    [x, y, width, height].every(Number.isFinite) && x >= 0 && y >= 0 &&
+    width > 0 && height > 0 && x + width <= 100 && y + height <= 100;
+  for (const [index, layer] of media.entries()) {
+    const label = layer.source === 'evidence' ? 'ExternalEvidence' : 'ExternalBroll';
+    const bounds = layer.splitLayout?.mediaBounds ?? layer.spatialAnchor;
+    const start = Math.max(0, layer.startTimeSec - scene.start);
+    const end = Math.min(scene.end - scene.start, layer.endTimeSec - scene.start);
+    if (!validRect(bounds) || (layer.splitLayout && !validRect(layer.splitLayout.presenterBounds))) {
+      platformSafeZonePassed = false;
+      reasons.push(label + ' has invalid normalized bounds.');
+      continue;
+    }
+    if (![layer.startTimeSec, layer.endTimeSec].every(Number.isFinite) ||
+        !intervalsOverlap(layer.startTimeSec, layer.endTimeSec, layer.startTimeSec, layer.endTimeSec)) {
+      layerOverlapFree = false;
+      reasons.push(label + ' has no valid active frame interval.');
+      continue;
+    }
+    if (!overlap(start, end, start, end)) continue;
+    if (layer.placement === 'pip' || layer.placement === 'evidence') checkRegion(label, bounds, 1, start, end);
+    if (layer.splitLayout) {
+      if (calculateRectOverlapArea(bounds, layer.splitLayout.presenterBounds) > 0) {
+        subjectSafeZonePassed = false;
+        reasons.push(label + ' split media overlaps its presenter panel.');
+      }
+      if (hasActiveCaption && reservedCaptionRegion && overlap(start, end, speechStartOffset, speechEndOffset) &&
+          [bounds, layer.splitLayout.presenterBounds].some((rect) => calculateRectOverlapArea(rect, reservedCaptionRegion) > 0)) {
+        captionClearancePassed = false;
+        reasons.push(label + ' split layout overlaps active reserved caption region.');
+      }
+    }
+    // Full-screen media intentionally sits behind captions and graphics.
+    if (layer.placement !== 'full') {
+      for (const other of activeRects) {
+        if (overlap(start, end, other.startSec, other.endSec) && calculateRectOverlapArea(bounds, other.scaled) > 0) {
+          layerOverlapFree = false;
+          reasons.push(label + ' overlaps ' + other.label + ' on active frames.');
+        }
+      }
+    }
+    for (const other of media.slice(index + 1)) {
+      if (overlap(start, end, Math.max(0, other.startTimeSec - scene.start),
+          Math.min(scene.end - scene.start, other.endTimeSec - scene.start)) &&
+          calculateRectOverlapArea(bounds, other.splitLayout?.mediaBounds ?? other.spatialAnchor) > 0) {
+        layerOverlapFree = false;
+        reasons.push(label + ' overlaps another external media layer on active frames.');
       }
     }
   }
@@ -190,7 +249,7 @@ function validateApprovedSpatialBounds(
   };
 }
 
-const visualCapabilityVersion = 3;
+const visualCapabilityVersion = 4;
 
 function fingerprint(value: unknown): string {
   const canonical = JSON.stringify(value, (_key, item) => {
@@ -264,6 +323,7 @@ export function buildFinalSceneRenderContract(
   timeline?: readonly SceneEditPlan[],
   assetIdentities?: ReadonlyMap<string, string>,
   programmaticLayouts = false,
+  incomingExternal: readonly ExternalVisualLayerDecision[] = [],
 ): FinalSceneRenderContract {
   // Strip any previous finalRenderContract and any post-hoc/spatial suppression so rebuilds remain idempotent
   const semanticSuppression =
@@ -365,6 +425,23 @@ export function buildFinalSceneRenderContract(
   const speechEndOffset = Math.min(sceneDur, Math.max(speechStartOffset, (resolvedTiming.speechEnd ?? cleanScene.end) - cleanScene.start));
   const hasActiveCaption = Boolean(cleanScene.caption && cleanScene.caption.trim() && cleanScene.role !== 'continuation');
 
+  const timelineEnd = timeline?.at(-1)?.end ?? cleanScene.end;
+  const evidenceHold = cleanScene.visual_evidence
+    ? getEvidenceHoldWindow(evaluationScene, timeline, sceneIndex, timelineEnd) : undefined;
+  const holdEnd = evidenceHold?.holdRequired && evidenceHold.canExtendWithinTimeline
+    ? Math.min(timelineEnd, evidenceHold.holdUntilSec) : cleanScene.end;
+
+  const externalLayers = resolveExternalVisualLayers(
+    evaluationScene,
+    treatmentRender && unified.selectedTreatment && 'assetUrl' in unified.selectedTreatment.params
+      ? unified.selectedTreatment.params.assetUrl : undefined,
+    holdEnd, isEvidenceHoldActive(evaluationScene, cleanScene.start), assetIdentities,
+    headlineRender && headlineDecision.spatialAnchor ? {
+      bounds: expandRectByScale(headlineDecision.spatialAnchor, headlineDecision.maxAnimationScale || 1.18),
+      endTimeSec: Math.min(cleanScene.end, cleanScene.start + 2.8),
+    } : undefined,
+  );
+
   const spatialValidation = validateApprovedSpatialBounds(
     evaluationScene,
     speechStartOffset,
@@ -388,6 +465,7 @@ export function buildFinalSceneRenderContract(
     Boolean(internalDecision.estimatedBoundsUsed),
     reservedCaptionRegion,
     unified.treatmentLayout,
+    [...incomingExternal, ...externalLayers],
   );
 
   const aiIntentPresent = Boolean(cleanScene.aiCreativeIntent);
@@ -410,11 +488,6 @@ export function buildFinalSceneRenderContract(
     role: cleanScene.role, motion: cleanScene.motion, motion_scale: cleanScene.motion_scale,
     talking_head_framing: protectedFallback ? undefined : framing,
   }, cleanScene.adRole, framing?.is_talking_head !== false && !protectedFallback, sceneIndex);
-  const timelineEnd = timeline?.at(-1)?.end ?? cleanScene.end;
-  const evidenceHold = cleanScene.visual_evidence
-    ? getEvidenceHoldWindow(evaluationScene, timeline, sceneIndex, timelineEnd) : undefined;
-  const holdEnd = evidenceHold?.holdRequired && evidenceHold.canExtendWithinTimeline
-    ? Math.min(timelineEnd, evidenceHold.holdUntilSec) : cleanScene.end;
 
   return {
     contractVersion: 'final-scene-render-contract/v1',
@@ -492,19 +565,7 @@ export function buildFinalSceneRenderContract(
         ? undefined : cleanScene.visual_evidence,
       visualIntent: cleanScene.visual_intent,
       broll: cleanScene.broll ?? (scene.finalRenderContract?.evidence?.broll === null ? null : undefined),
-      externalLayers: resolveExternalVisualLayers(
-        evaluationScene,
-        treatmentRender && unified.selectedTreatment && 'assetUrl' in unified.selectedTreatment.params
-          ? unified.selectedTreatment.params.assetUrl : undefined,
-        holdEnd, isEvidenceHoldActive(evaluationScene, cleanScene.start), assetIdentities,
-        headlineRender && headlineDecision.spatialAnchor ? {
-          bounds: expandRectByScale(headlineDecision.spatialAnchor, headlineDecision.maxAnimationScale || 1.18),
-          endTimeSec: Math.min(cleanScene.end, cleanScene.start + 2.8),
-        } : undefined,
-        unified.visualLayers.filter((layer) => layer.render &&
-          ((treatmentRender && layer.id === unified.selectedTreatmentId) ||
-           (internalRender && layer.id === internalDecision.layerId))),
-      ),
+      externalLayers,
     },
     headline: {
       render: headlineRender,
@@ -575,8 +636,9 @@ export function attachFinalSceneRenderContract(
   timeline?: readonly SceneEditPlan[],
   assetIdentities?: ReadonlyMap<string, string>,
   programmaticLayouts = false,
+  incomingExternal: readonly ExternalVisualLayerDecision[] = [],
 ): SceneEditPlan {
-  const contract = buildFinalSceneRenderContract(scene, sceneIndex, source, timeline, assetIdentities, programmaticLayouts);
+  const contract = buildFinalSceneRenderContract(scene, sceneIndex, source, timeline, assetIdentities, programmaticLayouts, incomingExternal);
   const semanticSuppression =
     contract.headline?.suppressionReason && !isSpatialOrPostHocHeadlineSuppression(contract.headline.suppressionReason)
       ? contract.headline.suppressionReason
@@ -622,12 +684,17 @@ export function resolveProjectVisualContracts(
     })),
     identities: Object.fromEntries(identities),
   });
+  const previousMedia: ExternalVisualLayerDecision[] = [];
   return scenes.map((scene, index) => {
     const previous = scene.finalRenderContract;
-    if (previous?.sceneIndex === index && previous.visualContextFingerprint === context &&
-        hasValidFinalSceneRenderContract(scene)) return scene;
-    const attached = attachFinalSceneRenderContract(scene, index, previous?.source ?? 'legacy_fallback', timeline, identities, programmaticLayouts);
-    attached.finalRenderContract!.visualContextFingerprint = context;
+    const incoming = previousMedia.filter((layer) =>
+      intervalsOverlap(scene.start, scene.end, layer.startTimeSec, layer.endTimeSec));
+    const sceneContext = fingerprint([context, incoming]);
+    const attached = previous?.sceneIndex === index && previous.visualContextFingerprint === sceneContext &&
+      hasValidFinalSceneRenderContract(scene) ? scene :
+      attachFinalSceneRenderContract(scene, index, previous?.source ?? 'legacy_fallback', timeline, identities, programmaticLayouts, incoming);
+    if (attached !== scene) attached.finalRenderContract!.visualContextFingerprint = sceneContext;
+    previousMedia.push(...(attached.finalRenderContract?.evidence?.externalLayers ?? []).filter((layer) => layer.render));
     return attached;
   });
 }

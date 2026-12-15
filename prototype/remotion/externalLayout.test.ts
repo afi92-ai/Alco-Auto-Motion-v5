@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import type { SceneEditPlan } from '../../src/types';
-import { attachFinalSceneRenderContract, resolveProjectVisualContracts } from '../../src/engine/renderContract';
+import type { ExternalVisualLayerDecision, SceneEditPlan } from '../../src/types';
+import { attachFinalSceneRenderContract, buildFinalSceneRenderContract, resolveProjectVisualContracts } from '../../src/engine/renderContract';
+import { runRenderCertification } from '../../src/engine/renderCertification';
 import { resolveExternalVisualLayers } from '../../src/engine/sceneCompositionEngine';
 import { adaptSnapshot } from './contract';
 import type { AssetMap } from './visualTypes';
@@ -31,11 +32,42 @@ protectedSplit.spatial_analysis = {
   headProtectedRegion: { x: 25, y: 10, width: 50, height: 40 },
 } as SceneEditPlan['spatial_analysis'];
 assert.equal(resolve(protectedSplit).suppressionReason, 'EXTERNAL_SPLIT_PRESENTER_CLEARANCE');
-const splitScene = scene('SPLIT_SCREEN', { overlay_style_source: 'director_default' });
-const withOccupancy = (startTimeSec: number, endTimeSec: number) =>
-  resolveExternalVisualLayers(splitScene, undefined, 2, false, undefined, undefined, [{ startTimeSec, endTimeSec }])[0];
-assert.equal(withOccupancy(1, 2).suppressionReason, 'EXTERNAL_SPLIT_VISUAL_OCCUPANCY');
-assert.equal(withOccupancy(1.5, 2).render, true);
+
+// Incoming evidence stays on the absolute source clock across the scene cut.
+const next = { ...scene('BROLL'), id: 2, start: 2, end: 4 };
+const evidence: ExternalVisualLayerDecision = {
+  source: 'evidence', placement: 'evidence', render: true, priority: 1, assetRefs: ['evidence.mp4'],
+  spatialAnchor: { x: 65, y: 11, width: 20, height: 9 }, startTimeSec: 1, endTimeSec: 3,
+};
+const spatial = (layer: ExternalVisualLayerDecision, target = next) =>
+  buildFinalSceneRenderContract(target, 1, 'approved_scene_plan', undefined, undefined, false, [layer]).spatialValidation!;
+assert.equal(spatial(evidence).layerOverlapFree, false);
+assert.equal(spatial({ ...evidence, spatialAnchor: { x: 7, y: 9, width: 25, height: 12 } }).layerOverlapFree, true);
+assert.equal(spatial({ ...evidence, endTimeSec: 2.49 }).layerOverlapFree, true); // Both edges quantize to frame 60.
+assert.equal(spatial({ ...evidence, endTimeSec: 2.51 }).layerOverlapFree, false);
+assert.equal(spatial({ ...evidence, spatialAnchor: { x: 12, y: 78, width: 60, height: 10 } }).captionClearancePassed, false);
+const split = { ...next, visualDecision: 'SPLIT_SCREEN' as const, broll: { ...next.broll!, overlay_style_source: 'director_default' as const } };
+assert.equal(spatial(evidence, split).layerOverlapFree, false);
+assert.equal(spatial({ ...evidence, spatialAnchor: { x: 7, y: 9, width: 25, height: 12 } }, split).layerOverlapFree, true);
+const full = attachFinalSceneRenderContract(scene('BROLL', { overlay_style: 'full', overlay_style_source: 'explicit' }), 0);
+assert.equal(full.finalRenderContract?.spatialValidation?.captionClearancePassed, true);
+
+const origin = { ...scene('BROLL'), broll: undefined,
+  visual_evidence: { type: 'SCREEN_PROOF', title: 'Fixture proof', userAssetUrl: 'evidence.mp4' },
+  editing_rhythm_plan: { requiresVisualHold: true, minimumReadableDurationMs: 3000 },
+} as SceneEditPlan;
+const project = resolveProjectVisualContracts([origin, next]);
+const carried = project[0].finalRenderContract?.evidence?.externalLayers?.find((layer) => layer.source === 'evidence');
+assert.ok(carried?.render && carried.endTimeSec > next.start);
+assert.equal(project[1].finalRenderContract?.spatialValidation?.layerOverlapFree, false);
+const certification = runRenderCertification({ scenes: project, total_duration: 4 } as Parameters<typeof runRenderCertification>[0]);
+assert.ok(certification.issues.some((issue) =>
+  issue.sceneId === next.id && issue.code === 'SPATIAL_COMPOSITION_COLLISION' && issue.severity === 'BLOCKING'));
+assert.equal(resolveProjectVisualContracts(project)[1], project[1]);
+const shortened = resolveProjectVisualContracts([{ ...project[0], editing_rhythm_plan: {
+  ...project[0].editing_rhythm_plan!, requiresVisualHold: false,
+} }, project[1]]);
+assert.equal(shortened[1].finalRenderContract?.spatialValidation?.layerOverlapFree, true);
 
 export function layoutFixture(mode: 'pip' | 'split' | 'full' | 'cutaway', sourceUrl: string, assetUrl: string) {
   const raw = scene(mode === 'split' ? 'SPLIT_SCREEN' : 'BROLL', {
