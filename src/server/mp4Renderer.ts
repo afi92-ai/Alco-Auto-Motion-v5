@@ -1576,6 +1576,14 @@ function escapeFilterExpr(expr: string): string {
  * - Batch 5: Talking-head face-safe protection rules
  * - Batch 6: Modern 2-line creator captions with keyword highlights
  */
+export function buildMp4VideoSegmentSource(start: number, end: number): string {
+  return `[0:v]trim=start=${start.toFixed(2)}:end=${end.toFixed(2)},setpts=PTS-STARTPTS`;
+}
+
+export function buildMp4SplitPresenterSegment(source: string, fps: number, correction: string, index: number): string {
+  return `${source},fps=${fps}${correction}[split_seg_${index}]`;
+}
+
 export async function renderProjectMp4(req: ServerRenderRequest): Promise<ServerRenderResult> {
   const startTime = Date.now();
   const renderId = `render_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
@@ -2285,6 +2293,10 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const filterComplexLines: string[] = [];
     const extraInputs: string[] = [];
 
+    const splitPresenterOutputs = brollAssets.flatMap((asset, index) =>
+      asset.presenterRect ? [`[split_source_${index}]`] : []);
+    const splitPresenters = splitPresenterOutputs.length > 0;
+
     // Intermediate high-res canvas (1.33x) to allow pristine dynamic cropping without pixelation
     const BASE_W = 960;
     const BASE_H = 1706;
@@ -2379,9 +2391,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         const cropXExpr = `max(0\\,min(in_w-${targetW}\\,(in_w-${targetW})/2+(${xExprEsc})))`;
         const cropYExpr = `max(0\\,min(in_h-${targetH}\\,(in_h-${targetH})/2+(${yExprEsc})))`;
 
+        const segmentSource = buildMp4VideoSegmentSource(segStart, segEnd);
         filterComplexLines.push(
-          `[0:v]trim=start=${segStart.toFixed(2)}:end=${segEnd.toFixed(2)},setpts=PTS-STARTPTS,scale=${BASE_W}:${BASE_H}:force_original_aspect_ratio=increase,crop=${BASE_W}:${BASE_H},scale=w='${scaleWExpr}':h='${scaleHExpr}':eval=frame,crop=w=${targetW}:h=${targetH}:x='${cropXExpr}':y='${cropYExpr}',setsar=1,fps=${targetFps}${eqFilter}[seg_${idx}]`
+          `${segmentSource},scale=${BASE_W}:${BASE_H}:force_original_aspect_ratio=increase,crop=${BASE_W}:${BASE_H},scale=w='${scaleWExpr}':h='${scaleHExpr}':eval=frame,crop=w=${targetW}:h=${targetH}:x='${cropXExpr}':y='${cropYExpr}',setsar=1,fps=${targetFps}${eqFilter}[seg_${idx}]`
         );
+        if (splitPresenters) {
+          filterComplexLines.push(buildMp4SplitPresenterSegment(segmentSource, targetFps, eqFilter, idx));
+        }
       });
 
       // Concat segments
@@ -2389,6 +2405,19 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       filterComplexLines.push(`${segLabels}concat=n=${scenes.length}:v=1:a=0[v_base]`);
     } else {
       filterComplexLines.push(`[0:v]scale=${targetW}:${targetH}:force_original_aspect_ratio=increase,crop=${targetW}:${targetH},setsar=1,fps=${targetFps}[v_base]`);
+    }
+
+    if (splitPresenters) {
+      const output = splitPresenterOutputs.length === 1 ? splitPresenterOutputs[0] : '[split_source]';
+      if (scenes.length) {
+        const segments = scenes.map((_, index) => `[split_seg_${index}]`).join('');
+        filterComplexLines.push(`${segments}concat=n=${scenes.length}:v=1:a=0${output}`);
+      } else {
+        filterComplexLines.push(`[0:v]setpts=PTS-STARTPTS,fps=${targetFps}${output}`);
+      }
+      if (splitPresenterOutputs.length > 1) {
+        filterComplexLines.push(`[split_source]split=${splitPresenterOutputs.length}${splitPresenterOutputs.join('')}`);
+      }
     }
 
     // Audio Scene Segmenting & Concat for Pristine Lip-Sync Alignment
@@ -2435,10 +2464,9 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         if (asset.presenterRect) {
           const panel = asset.presenterRect;
           const composed = `v_split_presenter_${bIdx}`;
-          // Use the original presenter at source time. The existing normal-motion
-          // branch remains the base outside this approved split window.
+          // The presenter branch shares the base trim/concat and scene correction.
           filterComplexLines.push(
-            `[0:v]setpts=PTS-STARTPTS,fps=${targetFps},format=yuv444p,scale=${panel.width}:${panel.height}:force_original_aspect_ratio=decrease,setsar=1,pad=${targetW}:${targetH}:${panel.x}+(${panel.width}-iw)/2:${panel.y}+(${panel.height}-ih)/2:color=0x141824[split_presenter_${bIdx}];` +
+            `[split_source_${bIdx}]format=yuv444p,scale=${panel.width}:${panel.height}:force_original_aspect_ratio=decrease,setsar=1,pad=${targetW}:${targetH}:${panel.x}+(${panel.width}-iw)/2:${panel.y}+(${panel.height}-ih)/2:color=0x141824[split_presenter_${bIdx}];` +
             `[${currentVLabel}][split_presenter_${bIdx}]overlay=0:0:enable='${externalOverlayEnable(asset.from, asset.to)}'[${composed}]`
           );
           currentVLabel = composed;

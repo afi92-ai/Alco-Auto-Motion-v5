@@ -1,3 +1,4 @@
+import { buildMp4SplitPresenterSegment, buildMp4VideoSegmentSource } from '../../src/server/mp4Renderer';
 import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, externalSplitAtFrame } from '../../src/utils/externalLayerPlayback';
 import assert from 'node:assert/strict';
 import type { ExternalVisualLayerDecision, ProgrammaticVisualLayout, SceneEditPlan } from '../../src/types';
@@ -241,3 +242,12 @@ assert.equal(presenterPixels.x + presenterPixels.width, mediaPixels.x);
 assert.equal(presenterPixels.y, mediaPixels.y);
 assert.equal(presenterPixels.height, mediaPixels.height);
 console.log('P2.1 modern split geometry, capability and restoration passed.');
+
+const gapSegments = [{ start: 0, end: 2, correction: ',eq=brightness=0.100:contrast=1.000:saturation=1.000' },
+  { start: 4, end: 6, correction: ',eq=brightness=-0.100:contrast=1.100:saturation=0.800' }];
+assert.deepEqual(gapSegments.map(({ start, end, correction }, index) =>
+  buildMp4SplitPresenterSegment(buildMp4VideoSegmentSource(start, end), 24, correction, index)), [
+  '[0:v]trim=start=0.00:end=2.00,setpts=PTS-STARTPTS,fps=24,eq=brightness=0.100:contrast=1.000:saturation=1.000[split_seg_0]',
+  '[0:v]trim=start=4.00:end=6.00,setpts=PTS-STARTPTS,fps=24,eq=brightness=-0.100:contrast=1.100:saturation=0.800[split_seg_1]',
+]);
+console.log('FFmpeg split presenter scene-gap and correction fixtures passed.');
