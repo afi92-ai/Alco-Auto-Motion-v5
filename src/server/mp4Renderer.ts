@@ -1871,6 +1871,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       from: number;
       to: number;
       rect: ReturnType<typeof externalPixels>;
+      presenterRect?: ReturnType<typeof externalPixels>;
       fit: 'cover' | 'contain';
       priority: number;
       wiredInFilterGraph?: boolean;
@@ -1903,14 +1904,16 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         const { from, to: approvedEnd } = externalLayerWindow(layer, targetFps);
         const to = Math.min(approvedEnd, externalFrameAt(targetDuration, targetFps));
         if (to <= from) return fail('EXTERNAL_FRAME_WINDOW_OUTSIDE_OUTPUT');
-        const rect = externalPixels(layer.spatialAnchor, targetW, targetH);
-        if (rect.width <= 0 || rect.height <= 0) return fail('EXTERNAL_BOUNDS_BELOW_PIXEL');
+        const rect = externalPixels(layer.splitLayout?.mediaBounds ?? layer.spatialAnchor, targetW, targetH);
+        const presenterRect = layer.splitLayout && externalPixels(layer.splitLayout.presenterBounds, targetW, targetH);
+        if (rect.width <= 0 || rect.height <= 0 || (presenterRect && (presenterRect.width <= 0 || presenterRect.height <= 0)))
+          return fail('EXTERNAL_BOUNDS_BELOW_PIXEL');
         for (const [alias, ref] of layer.assetRefs.entries()) {
           if (!ref) continue;
           const asset = await downloadAssetToTemp(ref, path.join(tempDir, 'external_' + sIdx + '_' + layerType + '_' + brollPlannedCount + '_' + alias));
           if (asset.ok && asset.localPath) {
             brollAssets.push({ sceneIdx: sIdx, sceneId, layerType, layerIdentity, localPath: asset.localPath,
-              isVideo: !!asset.isVideo, from, to, rect, fit, priority: layer.priority });
+              isVideo: !!asset.isVideo, from, to, rect, presenterRect, fit, priority: layer.priority });
             return;
           }
         }
@@ -2429,6 +2432,17 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
           extraInputs.push('-loop', '1', '-t', String(targetDuration), '-i', asset.localPath);
         }
 
+        if (asset.presenterRect) {
+          const panel = asset.presenterRect;
+          const composed = `v_split_presenter_${bIdx}`;
+          // Use the original presenter at source time. The existing normal-motion
+          // branch remains the base outside this approved split window.
+          filterComplexLines.push(
+            `[0:v]setpts=PTS-STARTPTS,fps=${targetFps},format=yuv444p,scale=${panel.width}:${panel.height}:force_original_aspect_ratio=decrease,setsar=1,pad=${targetW}:${targetH}:${panel.x}+(${panel.width}-iw)/2:${panel.y}+(${panel.height}-ih)/2:color=0x141824[split_presenter_${bIdx}];` +
+            `[${currentVLabel}][split_presenter_${bIdx}]overlay=0:0:enable='${externalOverlayEnable(asset.from, asset.to)}'[${composed}]`
+          );
+          currentVLabel = composed;
+        }
         const nextVLabel = `v_broll_${bIdx}`;
         const { x, y, width, height } = asset.rect;
         const fit = asset.fit === 'contain'

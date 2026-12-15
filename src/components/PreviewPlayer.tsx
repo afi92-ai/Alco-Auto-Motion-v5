@@ -1,7 +1,7 @@
-import React, { useRef, useEffect, useMemo, useState } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useCallback, useMemo, useState } from 'react';
 import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Eye, SplitSquareVertical, Activity, Flame, ShieldAlert, Zap, Layers, UserCheck, Sun } from 'lucide-react';
 import { SceneEditPlan, ContentType } from '../types';
-import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow } from '../utils/externalLayerPlayback';
+import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalSplitAtFrame } from '../utils/externalLayerPlayback';
 import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
 import { applyFinalEvidenceDecision, resolveProjectVisualContracts } from '../engine/renderContract';
 import { playSoundEffect } from '../utils/audioEffects';
@@ -32,11 +32,14 @@ import {
 import { getSpatialPlacementClasses } from '../engine/spatialAnalysisEngine';
 import { VisualTreatmentOverlay } from '../visualTreatments';
 
-function ExternalPreviewMedia({ refs, video, elapsed, fit }: {
+function ExternalPreviewMedia({ refs, video, elapsed, fit, layerKey, onReady }: {
   refs: string[]; video: boolean; elapsed: number; fit: 'contain' | 'cover';
+  layerKey: string;
+  onReady: (key: string, ready: boolean) => void;
 }) {
   const [index, setIndex] = useState(0);
   const media = useRef<HTMLVideoElement>(null);
+  useLayoutEffect(() => () => onReady(layerKey, false), [layerKey, onReady]);
   const synchronize = () => {
     const node = media.current;
     if (!node || !Number.isFinite(node.duration) || node.duration <= 0) return;
@@ -46,10 +49,10 @@ function ExternalPreviewMedia({ refs, video, elapsed, fit }: {
   useEffect(synchronize, [elapsed, index]);
   if (!refs[index]) return <span role="status">EXTERNAL_ASSET_UNAVAILABLE</span>;
   const style = { width: '100%', height: '100%', objectFit: fit } as const;
-  const nextAsset = () => setIndex((current) => current + 1);
+  const nextAsset = () => { onReady(layerKey, false); setIndex((current) => current + 1); };
   return video
-    ? <video ref={media} src={refs[index]} muted playsInline preload="auto" onLoadedMetadata={synchronize} onError={nextAsset} style={style} />
-    : <img src={refs[index]} alt="" onError={nextAsset} style={style} />;
+    ? <video ref={media} src={refs[index]} muted playsInline preload="auto" onLoadedData={() => { synchronize(); onReady(layerKey, true); }} onError={nextAsset} style={style} />
+    : <img src={refs[index]} alt="" onLoad={() => onReady(layerKey, true)} onError={nextAsset} style={style} />;
 }
 
 interface PreviewPlayerProps {
@@ -119,6 +122,25 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     (scene.finalRenderContract?.evidence?.externalLayers ?? []).map((layer, index) => ({
       layer, scene, key: scene.id + '/' + index + '/' + layer.assetRefs.join('|'),
     }))).sort((a, b) => a.layer.priority - b.layer.priority), [visualScenes]);
+  const [readyExternalAssets, setReadyExternalAssets] = useState<Record<string, boolean>>({});
+  const setExternalReady = useCallback((key: string, ready: boolean) => {
+    setReadyExternalAssets((previous) => {
+      if (Boolean(previous[key]) === ready) return previous;
+      if (ready) return { ...previous, [key]: true };
+      const next = { ...previous };
+      delete next[key];
+      return next;
+    });
+  }, []);
+  const sourceFrame = Math.floor(currentTime * VISUAL_OUTPUT.fps + 1e-7);
+  const activeSplit = viewMode === 'raw' || hasVideoError ? undefined : externalLayers
+    .map(({ layer, key }) => externalSplitAtFrame(layer, sourceFrame, readyExternalAssets[key]))
+    .find(Boolean);
+  const presenterPanel = activeSplit?.presenterBounds;
+  const presenterPanelStyle: React.CSSProperties | undefined = presenterPanel ? {
+    position: 'absolute', left: presenterPanel.x + '%', top: presenterPanel.y + '%',
+    width: presenterPanel.width + '%', height: presenterPanel.height + '%',
+  } : undefined;
   const currentScene = visualScenes[activeSceneIndex] || visualScenes[0];
   const finalRenderContract = currentScene?.finalRenderContract;
   const approvedTreatmentPlan = finalRenderContract?.visualTreatment?.plan;
@@ -453,7 +475,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
 
     const renderApprovedExternalLayers = () => {
       if (viewMode === 'raw') return null;
-      const frame = Math.floor(currentTime * VISUAL_OUTPUT.fps + 1e-7);
+      const frame = sourceFrame;
       return externalLayers.map(({ layer, scene, key }) => {
         if (!layer.render) return null;
         const { from, to } = externalLayerWindow(layer);
@@ -463,14 +485,14 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
         }
         if (frame < from || frame >= to) return null;
         if (issue) return <span key={key} role="status" className="absolute top-1 left-1 z-40 text-xs">{issue}</span>;
-        const { x, y, width, height } = layer.spatialAnchor;
+        const { x, y, width, height } = layer.splitLayout?.mediaBounds ?? layer.spatialAnchor;
         const evidence = layer.source === 'evidence' ? scene.visual_evidence : undefined;
         const labels = externalEvidenceLabels(evidence);
         const video = layer.source === 'broll' ? scene.broll?.mediaType === 'video'
           : scene.visual_evidence?.userAssetType === 'screen_recording' || /\.(mp4|mov|webm)(?:[?#]|$)/i.test(layer.assetRefs[0]);
         return <div key={key} data-external-layer={layer.source} className="absolute overflow-hidden pointer-events-none"
           style={{ left: x + '%', top: y + '%', width: width + '%', height: height + '%', zIndex: 20 + layer.priority }}>
-          <ExternalPreviewMedia refs={layer.assetRefs.filter(Boolean)} video={video}
+          <ExternalPreviewMedia layerKey={key} onReady={setExternalReady} refs={layer.assetRefs.filter(Boolean)} video={video}
             elapsed={(frame - from) / VISUAL_OUTPUT.fps} fit={layer.source === 'evidence' ? 'contain' : 'cover'} />
           {labels.length > 0 && <div className="absolute inset-x-0 bottom-0 max-h-full overflow-hidden bg-black/70 px-1 text-xs text-white">
             {labels.map(({ kind, text }) => <div key={kind} data-evidence-field={kind}
@@ -1130,9 +1152,10 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
               <div className="absolute top-2 left-2 z-30 px-2 py-0.5 rounded bg-indigo-600 text-[10px] font-bold text-white shadow">
                 ALCO AUTO MOTION (AFTER)
               </div>
+              {presenterPanel && <div className="absolute inset-0" style={{ background: '#141824' }} />}
               <div
                 className="w-full h-full origin-center overflow-hidden transition-transform"
-                style={cameraStyle}
+                style={presenterPanelStyle ?? cameraStyle}
               >
                 {!hasVideoError ? (
                   <video
@@ -1145,7 +1168,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                     onError={() => setHasVideoError(true)}
                     onTimeUpdate={handleTimeUpdate}
                     onEnded={() => setIsPlaying(false)}
-                    style={{ filter: activeVideoFilter }}
+                    style={{ filter: activeVideoFilter, objectFit: presenterPanel ? 'contain' : undefined }}
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -1191,9 +1214,10 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
             </div>
 
             {/* Video Canvas with Camera Transform */}
+            {presenterPanel && <div className="absolute inset-0" style={{ background: '#141824' }} />}
             <div
               className="w-full h-full origin-center overflow-hidden"
-              style={cameraStyle}
+              style={presenterPanelStyle ?? cameraStyle}
             >
               {!hasVideoError ? (
                 <video
@@ -1206,7 +1230,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                   onError={() => setHasVideoError(true)}
                   onTimeUpdate={handleTimeUpdate}
                   onEnded={() => setIsPlaying(false)}
-                  style={{ filter: activeVideoFilter }}
+                  style={{ filter: activeVideoFilter, objectFit: presenterPanel ? 'contain' : undefined }}
                   className="w-full h-full object-cover"
                 />
               ) : (

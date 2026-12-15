@@ -1,4 +1,4 @@
-import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels } from '../../src/utils/externalLayerPlayback';
+import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, externalSplitAtFrame } from '../../src/utils/externalLayerPlayback';
 import assert from 'node:assert/strict';
 import type { ExternalVisualLayerDecision, ProgrammaticVisualLayout, SceneEditPlan } from '../../src/types';
 import { adaptExternalSpatialLayers, attachFinalSceneRenderContract, buildFinalSceneRenderContract, resolveProjectVisualContracts, validateApprovedSpatialBounds } from '../../src/engine/renderContract';
@@ -218,3 +218,26 @@ assert.deepEqual(externalEvidenceLabels({
   ['before', 'Sebelum'], ['after', 'Sesudah'], ['subtitle', 'Syarat berlaku'], ['callout', 'Varian A'],
 ]);
 assert.deepEqual(externalEvidenceLabels({ type: 'SCREEN_PROOF', title: '' }), []);
+
+const modernLayer = layoutFixture('split', 'source.mp4', 'asset.mp4').contract.evidence!.externalLayers![0];
+assert.equal(externalLayerCapability(modernLayer), undefined);
+const modernWindow = externalLayerWindow(modernLayer);
+const splitPair = modernLayer.splitLayout!;
+assert.equal(externalSplitAtFrame(modernLayer, modernWindow.from - 1, true), undefined);
+assert.deepEqual(externalSplitAtFrame(modernLayer, modernWindow.from, true), splitPair);
+assert.deepEqual(externalSplitAtFrame(modernLayer, modernWindow.to - 1, true), splitPair);
+assert.equal(externalSplitAtFrame(modernLayer, modernWindow.to, true), undefined);
+assert.equal(externalSplitAtFrame(modernLayer, modernWindow.from, false), undefined);
+assert.equal(externalSplitAtFrame({ ...modernLayer, render: false }, modernWindow.from, true), undefined);
+assert.equal(externalLayerCapability({ ...modernLayer, assetRefs: [] }), 'EXTERNAL_ASSET_MISSING');
+assert.equal(externalLayerCapability({ ...modernLayer, splitLayout: undefined }), 'EXTERNAL_SPLIT_INVALID_BOUNDS');
+assert.equal(externalLayerCapability({ ...modernLayer, splitLayout: undefined, layoutSource: 'legacy' }), 'EXTERNAL_SPLIT_UNSUPPORTED');
+assert.equal(externalLayerCapability({ ...modernLayer, splitLayout: {
+  ...splitPair, presenterBounds: { ...splitPair.presenterBounds, width: 55 },
+} }), 'EXTERNAL_SPLIT_INVALID_BOUNDS');
+const presenterPixels = externalPixels(splitPair.presenterBounds, 720, 1280);
+const mediaPixels = externalPixels(splitPair.mediaBounds, 720, 1280);
+assert.equal(presenterPixels.x + presenterPixels.width, mediaPixels.x);
+assert.equal(presenterPixels.y, mediaPixels.y);
+assert.equal(presenterPixels.height, mediaPixels.height);
+console.log('P2.1 modern split geometry, capability and restoration passed.');

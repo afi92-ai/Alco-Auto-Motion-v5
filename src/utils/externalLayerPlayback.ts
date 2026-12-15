@@ -14,7 +14,18 @@ export function externalLayerRectValid({ x, y, width, height }: NormalizedRect) 
 }
 
 export function externalLayerCapability(layer: ExternalVisualLayerDecision, fps = VISUAL_OUTPUT.fps) {
-  if (layer.placement === 'split') return 'EXTERNAL_SPLIT_UNSUPPORTED';
+  if (layer.placement === 'split') {
+    const pair = layer.splitLayout;
+    if (!pair && (layer.layoutSource === undefined || layer.layoutSource === 'legacy')) return 'EXTERNAL_SPLIT_UNSUPPORTED';
+    if (!pair) return 'EXTERNAL_SPLIT_INVALID_BOUNDS';
+    const { presenterBounds: presenter, mediaBounds: media } = pair;
+    if (!externalLayerRectValid(presenter) || !externalLayerRectValid(media) ||
+        presenter.x !== 0 || presenter.width !== 50 || media.x !== 50 || media.width !== 50 ||
+        presenter.y !== media.y || presenter.height !== media.height ||
+        !(['x', 'y', 'width', 'height'] as const).every((key) => media[key] === layer.spatialAnchor[key])) {
+      return 'EXTERNAL_SPLIT_INVALID_BOUNDS';
+    }
+  }
   const { from, to } = externalLayerWindow(layer, fps);
   if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to <= from)
     return 'EXTERNAL_FRAME_WINDOW_INVALID';
@@ -27,6 +38,12 @@ export function externalPixels(bounds: NormalizedRect, width: number, height: nu
   const y = Math.round(bounds.y * height / 100);
   return { x, y, width: Math.round((bounds.x + bounds.width) * width / 100) - x,
     height: Math.round((bounds.y + bounds.height) * height / 100) - y };
+}
+
+export function externalSplitAtFrame(layer: ExternalVisualLayerDecision, frame: number, assetReady: boolean) {
+  if (!layer.render || !assetReady || layer.placement !== 'split' || externalLayerCapability(layer)) return;
+  const { from, to } = externalLayerWindow(layer);
+  if (frame >= from && frame < to) return layer.splitLayout;
 }
 
 // FFmpeg's overlay filter counts its first input frame as n=0.
