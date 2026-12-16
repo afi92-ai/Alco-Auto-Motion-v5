@@ -56,7 +56,8 @@ export function calculateSceneIntelligence(
   }
   hookStrength = Math.min(100, Math.max(20, Math.round(hookStrength)));
 
-  // 2. Emotional Intensity (1-10)
+  // 2. Emotional intensity (1-10), including delivery emphasis.
+  // Visual protection also needs the scene role and intent.
   let emotionalIntensity = 5;
   if (role === 'hook') emotionalIntensity = 8;
   else if (role === 'problem') emotionalIntensity = 9;

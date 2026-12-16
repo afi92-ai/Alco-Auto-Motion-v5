@@ -29,6 +29,8 @@ import {
   VisualEvidenceDirective,
 } from '../types';
 
+import { hasStrongBrollEmotion } from '../utils/headlineSanitizer';
+
 export type {
   VisualPurpose,
   PreferredVisual,
@@ -532,7 +534,10 @@ export function directVisualEvidence(input: DirectVisualEvidenceInput): VisualEv
   // --- PASS 6: EMOTIONAL / STORYTELLING REFLECTION ---
   // e.g. "Awalnya saya pikir iklan saya baik-baik saja."
   const emotionCheck = detectEmotionalReflection(text);
-  if (emotionCheck.isEmotion || role === 'curiosity' || adRole === 'agitate' || (scores && scores.emotional_intensity >= 8)) {
+  const solutionDelivery = role !== 'hook' && adRole !== 'hook' &&
+    (role === 'solution' || adRole === 'solution');
+  if (!solutionDelivery && (emotionCheck.isEmotion || role === 'curiosity' || adRole === 'agitate' ||
+      hasStrongBrollEmotion('', scores?.emotional_intensity, role, adRole))) {
     return {
       visualPurpose: 'EMOTION',
       preferredVisual: 'PERSON',

@@ -313,7 +313,6 @@ function buildSharedCompositionContract(profile: SceneCompositionProfile): Share
   const isDominantTalent = Boolean(spatial?.isCloseUpOrDominant);
   const treatmentAllowed =
     !treatmentSuppressed &&
-    !ctaActive &&
     spatial?.recommendedPlacement !== 'suppressed' &&
     profile.maxVisualLayers > 1 &&
     profile.compositionDensity !== 'MINIMAL';
@@ -1633,6 +1632,18 @@ function evaluateSingleVisualTreatment(
   }
   const programmatic = options?.programmaticLayouts && TREATMENT_REGISTRY[plan.template]?.isProgrammaticGraphic &&
     !('assetUrl' in plan.params && plan.params.assetUrl);
+  if (profile && shared && shared.ctaProtection.active && plan.template !== 'CTA_ACTION') {
+    return {
+      render: false,
+      startAfterSec: 0,
+      placement: plan.placement,
+      spatialPlacement: 'suppressed',
+      strategy: 'SUPPRESSED',
+      suppressionReason: 'CTA_PROTECTION_ACTIVE',
+      reason: shared.ctaProtection.reason,
+    };
+  }
+
   // A missing corridor in the original frame can be addressed by a separately validated layout.
   const corridorCanChange = programmatic && profile?.spatialAnalysis?.recommendedPlacement === 'suppressed' &&
     profile.maxVisualLayers > 1 && profile.compositionDensity !== 'MINIMAL' && !shared?.ctaProtection.active &&
@@ -1646,18 +1657,6 @@ function evaluateSingleVisualTreatment(
       strategy: 'SUPPRESSED',
       suppressionReason: 'COMPOSITION_SUPPRESSED',
       reason: shared.treatmentAvailability.reason,
-    };
-  }
-
-  if (profile && shared && shared.ctaProtection.active && plan.template !== 'CTA_ACTION') {
-    return {
-      render: false,
-      startAfterSec: 0,
-      placement: plan.placement,
-      spatialPlacement: 'suppressed',
-      strategy: 'SUPPRESSED',
-      suppressionReason: 'CTA_PROTECTION_ACTIVE',
-      reason: shared.ctaProtection.reason,
     };
   }
 
@@ -1686,7 +1685,8 @@ function evaluateSingleVisualTreatment(
     : evaluateCandidateUpperHeadlineGate(scene).render;
   const textHeavy = isTextHeavyTreatment(plan);
   const diagram = ['ICON_NETWORK', 'PROCESS_STEPS', 'ARROW_FLOW', 'TIMELINE'].includes(plan.template);
-  const duplicateText = hasDuplicateSemanticText(scene, plan) && !(options?.programmaticLayouts && diagram);
+  const primaryCta = shared?.ctaProtection.active && plan.template === 'CTA_ACTION';
+  const duplicateText = !primaryCta && hasDuplicateSemanticText(scene, plan) && !(options?.programmaticLayouts && diagram);
 
   if (duplicateText && hasUpperHeadline && profile?.talkingHeadPriority === 'PRIMARY') {
     return {
@@ -1734,7 +1734,7 @@ function evaluateSingleVisualTreatment(
   const maxScale = plan.template === 'KEYWORD_POP' ? 1.12 : programmatic ? 1 : 1.05;
 
   const minReadableDurationSec = programmatic ? treatmentLayoutMetrics().minDurationSec : Math.min(1.0, Math.max(0.6, sceneDur * 0.45));
-  if (programmatic && Math.min(plan.duration, sceneDur - baseStartAfterSec) < minReadableDurationSec) {
+  if ((programmatic || primaryCta) && Math.min(plan.duration, sceneDur - baseStartAfterSec) < minReadableDurationSec) {
     return { render: false, startAfterSec: baseStartAfterSec, placement: plan.placement, spatialPlacement: 'suppressed',
       strategy: 'SUPPRESSED', suppressionReason: 'READABLE_WINDOW_TOO_SHORT', reason: 'Programmatic treatment has insufficient readable time.' };
   }
@@ -1762,7 +1762,8 @@ function evaluateSingleVisualTreatment(
     const permitsReframe = options?.allowProgrammaticReframe !== false && !['hook', 'cta', 'offer', 'proof'].includes(creativeRole) && scene.role !== 'hook' &&
       !scene.broll && !scene.visual_evidence && scene.aiCreativeIntent?.talkingHeadPriority !== 'HIGH';
     const wantsCutaway = scene.aiCreativeIntent?.visualRepresentation === 'PROGRAMMATIC_BROLL' &&
-      scene.aiCreativeIntent?.talkingHeadPriority === 'LOW' && profile?.talkingHeadPriority !== 'PRIMARY';
+      scene.aiCreativeIntent?.talkingHeadPriority === 'LOW' && profile?.talkingHeadPriority !== 'PRIMARY' &&
+      !hasStrongBrollEmotion(scene.caption ?? '', scene.scores?.emotional_intensity, scene.role, scene.adRole);
     const startAfterSec = Math.max(baseStartAfterSec, ...(options?.occupiedWindows ?? []).map((window) => window.endSec));
     const modes = wantsCutaway ? (['cutaway', 'split'] as const) : (['split'] as const);
     for (const mode of modes) {
@@ -2029,7 +2030,7 @@ export function resolveUnifiedVisualLayersDecision(
         ['NO_INTERNAL_LAYER_CONTENT', 'CONTENT', () => !c.content, 'Internal visual layer skipped because no editorial content is available.'],
         ['CREATIVE_RESTRAINT', 'GUARDRAIL', () => programmatic && (scene.aiCreativeIntent?.visualRepresentation === 'CLEAN_TALKING_HEAD' ||
           scene.aiCreativeIntent?.visualNeed === 'NONE' || scene.aiCreativeIntent?.restraintRecommended), 'Creative intent reserves the scene for the presenter.'],
-        ['STRONG_EMOTIONAL_AROLL', 'GUARDRAIL', () => programmatic && hasStrongBrollEmotion(scene.caption ?? '', scene.scores?.emotional_intensity),
+        ['STRONG_EMOTIONAL_AROLL', 'GUARDRAIL', () => programmatic && hasStrongBrollEmotion(scene.caption ?? '', scene.scores?.emotional_intensity, scene.role, scene.adRole),
           'Strong emotional delivery retains the presenter focus.'],
         ['READABLE_WINDOW_TOO_SHORT', 'GUARDRAIL', () => sceneDur - hookDelay < minReadableDuration,
           'Internal graphic cannot fit a readable interval after the focal lock.'],

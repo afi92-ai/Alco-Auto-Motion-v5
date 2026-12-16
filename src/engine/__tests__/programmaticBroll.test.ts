@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import type { SceneEditPlan } from '../../types';
+import { directVisualEvidence } from '../visualEvidenceDirector';
 import { determineBrollDecision } from '../brollDirector';
 import { determineBrollFormat, determineBrollRelevanceAndType } from '../decisionEngine';
 import { attachFinalSceneRenderContract } from '../renderContract';
-import { evaluateSceneComposition, resolveUnifiedVisualLayersDecision } from '../sceneCompositionEngine';
+import { evaluateSceneComposition, getVisualTreatmentCompositionDecision, resolveUnifiedVisualLayersDecision } from '../sceneCompositionEngine';
 import { shouldRenderInternalLayer } from '../../utils/headlineSanitizer';
 import { adaptSnapshot } from '../../../prototype/remotion/contract';
 
@@ -146,3 +147,30 @@ assert.equal(arbitration?.winnerId, 'scene_1_vt_keyword_pop');
 assert.equal(arbitration?.loserId, 'scene_1_internal_motion_graphic');
 assert.equal(arbitration?.competitors.length, 2);
 console.log('Arbitration winner, loser and actual decision branch passed.');
+
+const emotionalSolution = { ...fixture('agitate', 'solution', 'Ide sampai promosi!'),
+  brollFormat: 'motion_graphic' as const, scores: { emotional_intensity: 9 } as SceneEditPlan['scores'] };
+assert.equal(resolveUnifiedVisualLayersDecision(emotionalSolution).internalVisualLayer.render, true);
+const emotionalHook = { ...emotionalSolution, role: 'hook' as const, adRole: 'hook' as const };
+assert.equal(resolveUnifiedVisualLayersDecision(emotionalHook).internalVisualLayer.suppressionReason, 'STRONG_EMOTIONAL_AROLL');
+const action = {
+  template: 'CTA_ACTION', family: 'CTA', placement: 'LOWER_THIRD', duration: 2,
+  rationale: 'CTA fixture', evidenceResolved: false, requiresHold: false,
+  params: { type: 'CTA_ACTION', duration: 2, headline: 'Bantuan', actionButtonText: 'Buka menu' },
+} as const;
+const actionResult = getVisualTreatmentCompositionDecision(cta, action);
+assert.equal(actionResult.render, true, JSON.stringify(actionResult));
+const competingGraphic = { ...action, template: 'KEYWORD_POP', family: 'KINETIC_TYPOGRAPHY',
+  params: { type: 'KEYWORD_POP', duration: 2, mainWord: 'Bantuan' } } as const;
+assert.equal(getVisualTreatmentCompositionDecision(cta, competingGraphic).suppressionReason, 'CTA_PROTECTION_ACTIVE');
+assert.equal(getVisualTreatmentCompositionDecision(cta, { ...action,
+  params: { ...action.params, headline: '', actionButtonText: '' } }).suppressionReason, 'INVALID_TREATMENT_DATA');
+
+assert.notEqual(directVisualEvidence({
+  transcript: emotionalSolution.caption, role: emotionalSolution.role, adRole: emotionalSolution.adRole,
+  scores: emotionalSolution.scores, index: 1, totalScenes: 4,
+}).visualPurpose, 'EMOTION');
+assert.equal(getVisualTreatmentCompositionDecision(cta, {
+  ...action, template: 'SCREENSHOT_ZOOM', family: 'SCREENSHOT_HIGHLIGHT',
+  params: { type: 'SCREENSHOT_ZOOM', duration: 2, assetUrl: '', caption: '', zoomLevel: 1.2 },
+}).suppressionReason, 'INVALID_TREATMENT_DATA');

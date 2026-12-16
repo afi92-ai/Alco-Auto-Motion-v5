@@ -604,8 +604,14 @@ export function isContentBearingInternalBroll(format: string, scene?: Partial<Sc
     (format === 'data_card' && scene.brollSource === 'internal_data_card' && scene.brollTypeUsed === 'data_card_broll');
 }
 
-export function hasStrongBrollEmotion(text: string, intensity?: number): boolean {
-  return (intensity ?? 0) >= 8 ||
+export function hasStrongBrollEmotion(text: string, intensity?: number,
+  role?: SceneEditPlan['role'], adRole?: SceneEditPlan['adRole']): boolean {
+  const hook = role === 'hook' || adRole === 'hook';
+  // A solution role can coexist with a problem-oriented ad beat. Keep the approved roles intact.
+  if (!hook && (role === 'solution' || adRole === 'solution')) return false;
+  const emotionLedRole = hook || role === 'problem' || role === 'curiosity' ||
+    adRole === 'problem' || adRole === 'agitate';
+  return (emotionLedRole && (intensity ?? 0) >= 8) ||
     /MARAH|SEDIH|KAGET|TERKEJUT|JUJUR|SENANG|BANGGA|PAHAM|SERIUS|RAHASIA|JUJUR YA/i.test(text);
 }
 
@@ -638,7 +644,7 @@ export function shouldRenderInternalLayer(
   const profile = scene?.composition_profile;
   if (isContentBearingInternalBroll(formatName, scene) &&
       (profile?.hookFocalLockActive || profile?.primaryAttention === 'CTA_ACTION_BADGE' ||
-        scene?.adRole === 'cta' || hasStrongBrollEmotion(scene?.caption ?? '', scene?.scores?.emotional_intensity) ||
+        scene?.adRole === 'cta' || hasStrongBrollEmotion(scene?.caption ?? '', scene?.scores?.emotional_intensity, scene?.role, scene?.adRole) ||
         scene?.aiCreativeIntent?.visualNeed === 'NONE' || scene?.aiCreativeIntent?.visualRepresentation === 'CLEAN_TALKING_HEAD' ||
         scene?.aiCreativeIntent?.restraintRecommended)) return false;
   if (profile && Array.isArray(profile.suppressedElements)) {
