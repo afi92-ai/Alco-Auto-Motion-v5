@@ -1,5 +1,5 @@
 import { prepareRenderProject } from '../../src/components/export/prepareRenderProject';
-import { programmaticPlayback, programmaticAtFrame } from '../../src/utils/externalLayerPlayback';
+import { assetCutawayPlayback, programmaticPlayback, programmaticAtFrame } from '../../src/utils/externalLayerPlayback';
 import { generateAssSubtitles, resolveMp4VisualContracts } from '../../src/server/mp4Renderer';
 import { buildMp4SplitPresenterSegment, buildMp4VideoSegmentSource } from '../../src/server/mp4Renderer';
 import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, externalSplitAtFrame } from '../../src/utils/externalLayerPlayback';
@@ -335,4 +335,23 @@ for (const mode of ['split', 'cutaway'] as const) {
     assert.equal(expected.window?.from, suppressed ? undefined : 6);
     assert.equal(expected.window?.to, suppressed ? undefined : 30);
   }
+}
+
+for (const assetUrl of ['fixture.png', 'fixture.mp4', '']) {
+  const saved = approvedLayoutScene('cutaway', 0);
+  const contract = saved.finalRenderContract!;
+  const treatment = contract.visualTreatment!;
+  treatment.startAfterSec = 0.25;
+  treatment.plan = { ...treatment.plan!, template: 'BROLL_CUTAWAY',
+    params: { type: 'BROLL_CUTAWAY', duration: 1, assetUrl, query: '' } };
+  contract.spatialValidation = { ...contract.spatialValidation!, passed: true };
+  const mapped = assetCutawayPlayback(saved, true)!;
+  assert.equal(mapped.issue, undefined);
+  assert.equal(mapped.hidePresenter, true);
+  assert.deepEqual(externalLayerWindow(mapped.layer), { from: 6, to: 30 });
+  assert.equal(externalOverlayEnable(6, 30), 'gte(n,6)*lt(n,30)');
+  assert.equal(externalLayerCapability(mapped.layer), assetUrl ? undefined : 'EXTERNAL_ASSET_MISSING');
+  assert.equal(assetCutawayPlayback(saved, false)?.issue, 'ASSET_CUTAWAY_CONTRACT_INVALID');
+  treatment.render = false;
+  assert.equal(assetCutawayPlayback(saved, true)?.layer.render, false);
 }

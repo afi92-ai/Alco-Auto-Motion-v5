@@ -16,7 +16,7 @@ import { runVisualDesignAudit } from '../engine/visualDesignAudit';
 import { validateCreativePerformance } from '../engine/creativeValidator';
 import { checkHookFontResolved } from './fontResolver';
 import type { ExternalVisualLayerDecision } from '../types';
-import { externalFrameAt, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, programmaticPlayback } from '../utils/externalLayerPlayback';
+import { assetCutawayPlayback, externalFrameAt, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, programmaticPlayback } from '../utils/externalLayerPlayback';
 import { reconcileScenesToSourceDuration, SceneReconciliationResult } from '../utils/sceneDurationReconciler';
 import {
   resolveCaptionAdaptivePosition,
@@ -1899,6 +1899,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       presenterRect?: ReturnType<typeof externalPixels>;
       fit: 'cover' | 'contain';
       priority: number;
+      hidePresenter?: boolean;
       wiredInFilterGraph?: boolean;
     }> = [];
     const brollLayerRecords: SceneLayerExecutionRecord[] = [];
@@ -1910,7 +1911,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       const sceneId = scene.id ?? sIdx + 1;
       const contract = scene.finalRenderContract;
       const prepare = async (layer: ExternalVisualLayerDecision, layerType: 'external_broll' | 'visual_treatment',
-        layerIdentity: string, fit: 'cover' | 'contain', unsupported?: string) => {
+        layerIdentity: string, fit: 'cover' | 'contain', unsupported?: string, hidePresenter = false, validateMedia = false) => {
         const record = { sceneId, sceneIndex: sIdx + 1, layerType, layerIdentity };
         if (!layer.render) {
           brollLayerRecords.push({ ...record, expectedRenderStatus: 'SUPPRESSED', preparationStatus: 'SUPPRESSED',
@@ -1933,16 +1934,33 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
         const presenterRect = layer.splitLayout && externalPixels(layer.splitLayout.presenterBounds, targetW, targetH);
         if (rect.width <= 0 || rect.height <= 0 || (presenterRect && (presenterRect.width <= 0 || presenterRect.height <= 0)))
           return fail('EXTERNAL_BOUNDS_BELOW_PIXEL');
+        let invalidMedia = false;
         for (const [alias, ref] of layer.assetRefs.entries()) {
           if (!ref) continue;
           const asset = await downloadAssetToTemp(ref, path.join(tempDir, 'external_' + sIdx + '_' + layerType + '_' + brollPlannedCount + '_' + alias));
           if (asset.ok && asset.localPath) {
+            let isVideo = !!asset.isVideo;
+            if (validateMedia) {
+              const probe = await probeMediaWithFfprobe(asset.localPath);
+              if (!probe.probeSucceeded || !probe.hasVideo || probe.width <= 0 || probe.height <= 0) {
+                invalidMedia = true;
+                continue;
+              }
+              try {
+                await execFileAsync(ffmpegPath, ['-v', 'error', '-xerror', '-i', asset.localPath,
+                  '-map', '0:v:0', '-frames:v', '1', '-an', '-f', 'null', '-'], { timeout: 10000 });
+              } catch {
+                invalidMedia = true;
+                continue;
+              }
+              isVideo ||= probe.duration > 0;
+            }
             brollAssets.push({ sceneIdx: sIdx, sceneId, layerType, layerIdentity, localPath: asset.localPath,
-              isVideo: !!asset.isVideo, from, to, rect, presenterRect, fit, priority: layer.priority });
+              isVideo, from, to, rect, presenterRect, fit, hidePresenter, priority: layer.priority });
             return;
           }
         }
-        fail('EXTERNAL_ASSET_UNAVAILABLE');
+        fail(invalidMedia ? 'ASSET_CUTAWAY_MEDIA_INVALID' : 'EXTERNAL_ASSET_UNAVAILABLE');
       };
       for (const [index, layer] of (contract?.evidence?.externalLayers ?? []).entries()) {
         await prepare(layer, 'external_broll', externalIdentity(layer, index),
@@ -1950,13 +1968,16 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       }
       const treatment = contract?.visualTreatment;
       const plan = treatment?.plan;
-      if (treatment?.render && plan && isAssetBackedTreatment(plan)) {
+      const cutaway = assetCutawayPlayback(scene, hasValidFinalSceneRenderContract(resolvedScenes[sIdx]));
+      if (cutaway) {
+        await prepare(cutaway.layer, 'visual_treatment', 'BROLL_CUTAWAY', 'cover', cutaway.issue,
+          cutaway.hidePresenter, true);
+      } else if (treatment?.render && plan && isAssetBackedTreatment(plan)) {
         const approved = contract?.visualLayers?.find((layer) => layer.id === treatment.selectedCandidateId);
         const startTimeSec = approved?.startTimeSec ?? scene.start + treatment.startAfterSec;
         const spatialAnchor = treatment.layout?.visualBounds ?? approved?.spatialAnchor ?? treatment.spatialAnchor;
         const assetRef = 'assetUrl' in plan.params ? plan.params.assetUrl : undefined;
-        const unsupported = treatment.layout?.mode === 'split' || treatment.layout?.mode === 'cutaway' ||
-          plan.template === 'BROLL_CUTAWAY' ? 'ASSET_TREATMENT_LAYOUT_UNSUPPORTED' :
+        const unsupported = treatment.layout?.mode === 'split' || treatment.layout?.mode === 'cutaway' ? 'ASSET_TREATMENT_LAYOUT_UNSUPPORTED' :
           !spatialAnchor ? 'ASSET_TREATMENT_BOUNDS_MISSING' : undefined;
         await prepare({ source: 'broll', placement: 'pip', render: true, assetRefs: assetRef ? [assetRef] : [],
           spatialAnchor: spatialAnchor ?? { x: 0, y: 0, width: 0, height: 0 }, startTimeSec,
@@ -2519,8 +2540,8 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
           ? `scale=${width}:${height}:force_original_aspect_ratio=decrease,format=rgba,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0`
           : `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}`;
         filterComplexLines.push(
-          `[${1 + bIdx}:v]${fit},setsar=1,fps=${targetFps},setpts=PTS-STARTPTS+${asset.from}/${targetFps}/TB[broll_scaled_${bIdx}];` +
-          `[${currentVLabel}][broll_scaled_${bIdx}]overlay=${x}:${y}:enable='${externalOverlayEnable(asset.from, asset.to)}'[${nextVLabel}]`
+          `[${1 + bIdx}:v]${fit}${asset.hidePresenter ? `,pad=${targetW}:${targetH}:${x}:${y}:color=0x141824` : ''},setsar=1,fps=${targetFps},setpts=PTS-STARTPTS+${asset.from}/${targetFps}/TB[broll_scaled_${bIdx}];` +
+          `[${currentVLabel}][broll_scaled_${bIdx}]overlay=${asset.hidePresenter ? 0 : x}:${asset.hidePresenter ? 0 : y}:enable='${externalOverlayEnable(asset.from, asset.to)}'[${nextVLabel}]`
         );
         currentVLabel = nextVLabel;
         asset.wiredInFilterGraph = true;

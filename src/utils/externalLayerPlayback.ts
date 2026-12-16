@@ -95,3 +95,27 @@ export function programmaticPlayback(scene: SceneEditPlan, contractValid: boolea
 export function programmaticAtFrame<T extends { from: number; to: number }>(window: T | undefined, frame: number, raw: boolean) {
   return !raw && window && frame >= window.from && frame < window.to ? window : undefined;
 }
+
+export function assetCutawayPlayback(scene: SceneEditPlan, contractValid: boolean) {
+  const contract = scene.finalRenderContract;
+  const treatment = contract?.visualTreatment;
+  const plan = treatment?.plan;
+  if (plan?.template !== 'BROLL_CUTAWAY' || plan.params.type !== 'BROLL_CUTAWAY') return;
+  const approved = contract.visualLayers?.find((layer) => layer.id === treatment.selectedCandidateId);
+  const render = treatment.render && treatment.spatialPlacement !== 'suppressed' &&
+    !treatment.suppressionReason && (!approved || (approved.render &&
+      approved.spatialPlacement !== 'suppressed' && !approved.suppressionReason));
+  const anchor = treatment.layout?.visualBounds ?? approved?.spatialAnchor ?? treatment.spatialAnchor;
+  const startTimeSec = approved?.startTimeSec ?? scene.start + treatment.startAfterSec;
+  const asset = plan.params.assetUrl;
+  const layer: ExternalVisualLayerDecision = {
+    source: 'broll', placement: 'full', render, assetRefs: asset?.trim() ? [asset] : [],
+    spatialAnchor: anchor ?? { x: 0, y: 0, width: 0, height: 0 }, startTimeSec,
+    endTimeSec: Math.min(scene.end, approved?.endTimeSec ?? startTimeSec + plan.duration),
+    priority: approved?.priority ?? 0,
+  };
+  const issue = !contractValid ? 'ASSET_CUTAWAY_CONTRACT_INVALID'
+    : treatment.layout && (treatment.layout.mode === 'split' || contract.spatialValidation?.passed !== true)
+      ? 'ASSET_CUTAWAY_LAYOUT_INVALID' : undefined;
+  return { layer, issue, hidePresenter: treatment.layout?.mode === 'cutaway' };
+}
