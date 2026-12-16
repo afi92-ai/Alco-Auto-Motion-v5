@@ -1,5 +1,5 @@
 import { programmaticPlayback, programmaticAtFrame } from '../../src/utils/externalLayerPlayback';
-import { generateAssSubtitles } from '../../src/server/mp4Renderer';
+import { generateAssSubtitles, resolveMp4VisualContracts } from '../../src/server/mp4Renderer';
 import { buildMp4SplitPresenterSegment, buildMp4VideoSegmentSource } from '../../src/server/mp4Renderer';
 import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, externalSplitAtFrame } from '../../src/utils/externalLayerPlayback';
 import assert from 'node:assert/strict';
@@ -291,3 +291,21 @@ assert.equal(programmaticPlayback(programmaticScenes[0], true).issue, 'PROGRAMMA
 programmaticTreatment.render = false;
 assert.equal(programmaticPlayback(programmaticScenes[0], true).window, undefined);
 console.log('P2.2 programmatic split/cutaway mapping and ASS fixtures passed.');
+
+const captionScene = approvedLayoutScene('split', 0);
+const captionContract = captionScene.finalRenderContract!;
+captionContract.captions!.reservedRegion = { x: 10, y: 80, width: 80, height: 10 };
+captionContract.visualTreatment!.startAfterSec = 0.25;
+captionContract.visualTreatment!.plan!.duration = 0.5;
+captionContract.visualTreatment!.layout!.captionBounds = { x: 10, y: 65, width: 80, height: 10 };
+const shiftedCaption = generateAssSubtitles([captionScene], 720, 1280, [programmaticPlayback(captionScene, true)]);
+const captionLines = shiftedCaption.ass.split('\n').filter((line) => line.startsWith('Dialogue: 0,'));
+assert.ok(captionLines.some((line) => line.includes(',0:00:00.25,') && line.includes('pos(360,1088)')));
+assert.ok(captionLines.some((line) => line.includes('0:00:00.25,0:00:00.75') && line.includes('pos(360,896)')));
+assert.ok(captionLines.some((line) => line.startsWith('Dialogue: 0,0:00:00.75,') && line.includes('pos(360,1088)')));
+const [legacyApproved] = resolveProjectVisualContracts([scene('SPLIT_SCREEN', { overlay_style_source: 'director_default' })]);
+assert.equal(resolveMp4VisualContracts([legacyApproved], [])[0], legacyApproved);
+const invalidLegacy = { ...legacyApproved, finalRenderContract: undefined };
+const [rebuiltLegacy] = resolveMp4VisualContracts([invalidLegacy], []);
+const [expectedModern] = resolveProjectVisualContracts([invalidLegacy], [], true);
+assert.deepEqual(rebuiltLegacy.finalRenderContract, expectedModern.finalRenderContract);

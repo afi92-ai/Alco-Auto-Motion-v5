@@ -1190,20 +1190,33 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         }
       });
 
-      let assPosPrefix = '';
       const customPosY = (scene as any).captionPositionY ?? (scene as any).caption_position_y;
-      const reservedCaptionRegion = programmatic[sIdx]?.window?.layout.captionBounds ?? contractCaptions?.reservedRegion ?? scene.spatial_analysis?.reservedCaptionRegion;
-      if (typeof customPosY === 'number' && customPosY > 0) {
-        const yPx = Math.round((customPosY / 100) * playHeight);
-        assPosPrefix = `{\\an2\\pos(${Math.round(playWidth / 2)},${yPx})}`;
-      } else if (reservedCaptionRegion && reservedCaptionRegion.height > 0) {
-        const yPx = Math.round(((reservedCaptionRegion.y + reservedCaptionRegion.height / 2) / 100) * playHeight);
-        const xPx = Math.round(((reservedCaptionRegion.x + reservedCaptionRegion.width / 2) / 100) * playWidth);
-        assPosPrefix = `{\\an5\\pos(${xPx},${yPx})}`;
+      const normalBounds = contractCaptions?.reservedRegion ?? scene.spatial_analysis?.reservedCaptionRegion;
+      const window = programmatic[sIdx]?.window;
+      const activeBounds = window?.layout.captionBounds;
+      // ASS positions are fixed per event. Split at centiseconds just before
+      // the canonical boundary frames, keeping the same caption and styling.
+      const activeStart = window ? Math.floor(window.from * 100 / fps) / 100 : 0;
+      const activeEnd = window ? Math.floor(window.to * 100 / fps) / 100 : 0;
+      const cuts = activeBounds
+        ? [activeStart, activeEnd].filter((time) => time > absoluteChunkStart && time < absoluteChunkEnd)
+        : [];
+      const boundaries = [absoluteChunkStart, ...cuts, absoluteChunkEnd];
+      for (let index = 0; index < boundaries.length - 1; index++) {
+        const from = boundaries[index];
+        const to = boundaries[index + 1];
+        const bounds = activeBounds && from >= activeStart && from < activeEnd ? activeBounds : normalBounds;
+        let position = '';
+        if (typeof customPosY === 'number' && customPosY > 0) {
+          position = '{\\an2\\pos(' + Math.round(playWidth / 2) + ',' + Math.round(customPosY * playHeight / 100) + ')}';
+        } else if (bounds && bounds.height > 0) {
+          const x = Math.round((bounds.x + bounds.width / 2) * playWidth / 100);
+          const y = Math.round((bounds.y + bounds.height / 2) * playHeight / 100);
+          position = '{\\an5\\pos(' + x + ',' + y + ')}';
+        }
+        ass += 'Dialogue: 0,' + formatAssTime(from) + ',' + formatAssTime(to) + ',' + styleName + ',,0,0,0,,' + position + assText + '\n';
+        captionEventsCount++;
       }
-
-      ass += `Dialogue: 0,${formatAssTime(absoluteChunkStart)},${formatAssTime(absoluteChunkEnd)},${styleName},,0,0,0,,${assPosPrefix}${assText}\n`;
-      captionEventsCount++;
     });
   });
 
@@ -1589,6 +1602,27 @@ export function buildMp4SplitPresenterSegment(source: string, fps: number, corre
   return `${source},fps=${fps}${correction}[split_seg_${index}]`;
 }
 
+export function resolveMp4VisualContracts(scenes: SceneEditPlan[], assets: readonly { id: string; url: string }[]) {
+  const resolved = resolveProjectVisualContracts(scenes, assets, true);
+  return resolved.map((candidate, index) => {
+    const original = scenes[index];
+    if (!hasValidFinalSceneRenderContract(original)) return candidate;
+    const previous = original.finalRenderContract!;
+    const next = candidate.finalRenderContract!;
+    const before = previous.visualTreatment;
+    const after = next.visualTreatment;
+    // Upgrade an approved treatment's layout without substituting its content
+    // or changing approved external layers.
+    if (!before?.layout && before?.render && after?.render &&
+        (after.layout?.mode === 'split' || after.layout?.mode === 'cutaway') &&
+        before.plan?.template === after.plan?.template &&
+        JSON.stringify(before.plan?.params) === JSON.stringify(after.plan?.params) &&
+        JSON.stringify(previous.evidence?.externalLayers) === JSON.stringify(next.evidence?.externalLayers) &&
+        next.spatialValidation?.passed) return candidate;
+    return original;
+  });
+}
+
 export async function renderProjectMp4(req: ServerRenderRequest): Promise<ServerRenderResult> {
   const startTime = Date.now();
   const renderId = `render_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
@@ -1858,10 +1892,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       }
       preparedScenes.push(enriched);
     }
-    const resolvedScenes = preparedScenes.every(hasValidFinalSceneRenderContract) ? preparedScenes :
-      resolveProjectVisualContracts(preparedScenes,
-        (req.project.user_proof_assets ?? []).map(({ id, url }) => ({ id, url })),
-        true);
+    const resolvedScenes = resolveMp4VisualContracts(preparedScenes, req.project.user_proof_assets ?? []);
     const scenes = resolvedScenes.map(applyFinalSceneRenderContract);
 
     const captionPreflight = scenes.flatMap((scene, idx) => getSceneCaptionDiagnostics(scene, idx).diagnostics);
