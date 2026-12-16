@@ -858,6 +858,27 @@ export function resolveProjectVisualContracts(
   });
 }
 
+export function resolveProgrammaticRendererContracts(scenes: SceneEditPlan[], assets: readonly { id: string; url: string }[] = []) {
+  const resolved = resolveProjectVisualContracts(scenes, assets, true);
+  return resolved.map((candidate, index) => {
+    const original = scenes[index];
+    if (!hasValidFinalSceneRenderContract(original)) return candidate;
+    const previous = original.finalRenderContract!;
+    const next = candidate.finalRenderContract!;
+    const before = previous.visualTreatment;
+    const after = next.visualTreatment;
+    // Upgrade an approved treatment's layout without substituting its content
+    // or changing approved external layers.
+    if (!before?.layout && before?.render && after?.render &&
+        (after.layout?.mode === 'split' || after.layout?.mode === 'cutaway') &&
+        before.plan?.template === after.plan?.template &&
+        JSON.stringify(before.plan?.params) === JSON.stringify(after.plan?.params) &&
+        JSON.stringify(previous.evidence?.externalLayers) === JSON.stringify(next.evidence?.externalLayers) &&
+        next.spatialValidation?.passed) return candidate;
+    return original;
+  });
+}
+
 export function hasValidFinalSceneRenderContract(scene: Partial<SceneEditPlan> | undefined): boolean {
   const contract = scene?.finalRenderContract;
   if (!scene || contract?.contractVersion !== 'final-scene-render-contract/v1' ||

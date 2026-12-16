@@ -35,7 +35,7 @@ import {
   getRhythmFilterExpression,
 } from '../engine/editingRhythmRuntime';
 import { getVisualTreatmentCompositionDecision } from '../engine/sceneCompositionEngine';
-import { applyFinalSceneRenderContract, hasValidFinalSceneRenderContract, resolveProjectVisualContracts } from '../engine/renderContract';
+import { applyFinalSceneRenderContract, hasValidFinalSceneRenderContract, resolveProgrammaticRendererContracts } from '../engine/renderContract';
 
 const execFileAsync = promisify(execFile);
 
@@ -1602,26 +1602,7 @@ export function buildMp4SplitPresenterSegment(source: string, fps: number, corre
   return `${source},fps=${fps}${correction}[split_seg_${index}]`;
 }
 
-export function resolveMp4VisualContracts(scenes: SceneEditPlan[], assets: readonly { id: string; url: string }[]) {
-  const resolved = resolveProjectVisualContracts(scenes, assets, true);
-  return resolved.map((candidate, index) => {
-    const original = scenes[index];
-    if (!hasValidFinalSceneRenderContract(original)) return candidate;
-    const previous = original.finalRenderContract!;
-    const next = candidate.finalRenderContract!;
-    const before = previous.visualTreatment;
-    const after = next.visualTreatment;
-    // Upgrade an approved treatment's layout without substituting its content
-    // or changing approved external layers.
-    if (!before?.layout && before?.render && after?.render &&
-        (after.layout?.mode === 'split' || after.layout?.mode === 'cutaway') &&
-        before.plan?.template === after.plan?.template &&
-        JSON.stringify(before.plan?.params) === JSON.stringify(after.plan?.params) &&
-        JSON.stringify(previous.evidence?.externalLayers) === JSON.stringify(next.evidence?.externalLayers) &&
-        next.spatialValidation?.passed) return candidate;
-    return original;
-  });
-}
+export { resolveProgrammaticRendererContracts as resolveMp4VisualContracts };
 
 export async function renderProjectMp4(req: ServerRenderRequest): Promise<ServerRenderResult> {
   const startTime = Date.now();
@@ -1892,7 +1873,7 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       }
       preparedScenes.push(enriched);
     }
-    const resolvedScenes = resolveMp4VisualContracts(preparedScenes, req.project.user_proof_assets ?? []);
+    const resolvedScenes = resolveProgrammaticRendererContracts(preparedScenes, req.project.user_proof_assets ?? []);
     const scenes = resolvedScenes.map(applyFinalSceneRenderContract);
 
     const captionPreflight = scenes.flatMap((scene, idx) => getSceneCaptionDiagnostics(scene, idx).diagnostics);

@@ -3,7 +3,7 @@ import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Eye, SplitSquareVer
 import { SceneEditPlan, ContentType } from '../types';
 import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalSplitAtFrame, programmaticAtFrame, programmaticPlayback } from '../utils/externalLayerPlayback';
 import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
-import { applyFinalEvidenceDecision, hasValidFinalSceneRenderContract, resolveProjectVisualContracts } from '../engine/renderContract';
+import { applyFinalEvidenceDecision, hasValidFinalSceneRenderContract, resolveProgrammaticRendererContracts } from '../engine/renderContract';
 import { playSoundEffect } from '../utils/audioEffects';
 import { SFX_CONFIGS, INTERNAL_LAYER_CONFIGS } from '../utils/sharedMediaMapping';
 import { getPublicHeadline, resolveHookStyle, resolveHookLayout, getHookFontConfig, shouldRenderUpperHeadline, shouldRenderInternalLayer } from '../utils/headlineSanitizer';
@@ -116,7 +116,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   const playTimerRef = useRef<number | null>(null);
   const lastTimeUpdateTimestampRef = useRef<number>(Date.now());
 
-  const resolvedScenes = useMemo(() => resolveProjectVisualContracts(scenes, assets, true), [scenes, assets]);
+  const resolvedScenes = useMemo(() => resolveProgrammaticRendererContracts(scenes, assets), [scenes, assets]);
   const visualScenes = useMemo(() => resolvedScenes.map(applyFinalEvidenceDecision), [resolvedScenes]);
   const externalLayers = useMemo(() => visualScenes.flatMap((scene) =>
     (scene.finalRenderContract?.evidence?.externalLayers ?? []).map((layer, index) => ({
