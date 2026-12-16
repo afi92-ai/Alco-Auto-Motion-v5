@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import type { SceneEditPlan } from '../../types';
 import { directVisualEvidence } from '../visualEvidenceDirector';
 import { determineBrollDecision } from '../brollDirector';
-import { determineBrollFormat, determineBrollRelevanceAndType } from '../decisionEngine';
+import { calculateBrollNeed, determineBrollFormat, determineBrollRelevanceAndType } from '../decisionEngine';
 import { attachFinalSceneRenderContract } from '../renderContract';
 import { evaluateSceneComposition, getVisualTreatmentCompositionDecision, resolveUnifiedVisualLayersDecision } from '../sceneCompositionEngine';
 import { shouldRenderInternalLayer } from '../../utils/headlineSanitizer';
@@ -156,7 +156,7 @@ assert.equal(resolveUnifiedVisualLayersDecision(emotionalHook).internalVisualLay
 const action = {
   template: 'CTA_ACTION', family: 'CTA', placement: 'LOWER_THIRD', duration: 2,
   rationale: 'CTA fixture', evidenceResolved: false, requiresHold: false,
-  params: { type: 'CTA_ACTION', duration: 2, headline: 'Bantuan', actionButtonText: 'Buka menu' },
+  params: { type: 'CTA_ACTION', duration: 2, headline: 'Bantuan', actionButtonText: 'Buka menu bantuan' },
 } as const;
 const actionResult = getVisualTreatmentCompositionDecision(cta, action);
 assert.equal(actionResult.render, true, JSON.stringify(actionResult));
@@ -174,3 +174,21 @@ assert.equal(getVisualTreatmentCompositionDecision(cta, {
   ...action, template: 'SCREENSHOT_ZOOM', family: 'SCREENSHOT_HIGHLIGHT',
   params: { type: 'SCREENSHOT_ZOOM', duration: 2, assetUrl: '', caption: '', zoomLevel: 1.2 },
 }).suppressionReason, 'INVALID_TREATMENT_DATA');
+
+const revealCaption = 'Aku nemu solusinya nih, namanya ALCO Ecosystem!';
+const reveal = { ...fixture('problem', 'problem', revealCaption),
+  scores: { emotional_intensity: 10 } as SceneEditPlan['scores'] };
+assert.equal(resolveUnifiedVisualLayersDecision(reveal).internalVisualLayer.render, true);
+assert.equal(reveal.role, 'problem');
+assert.equal(reveal.adRole, 'problem');
+assert.equal(directVisualEvidence({ transcript: revealCaption, role: 'problem', adRole: 'problem',
+  scores: reveal.scores, index: 1, totalScenes: 4 }).visualPurpose, 'DEMO');
+const need = { role: 'problem', adRole: 'problem', duration: 4, emotional_intensity: 10 } as const;
+assert.ok(!calculateBrollNeed({ ...need, text: revealCaption }).reasons.some((reason) => reason.includes('protect A-roll')));
+assert.ok(calculateBrollNeed({ ...need, role: 'hook', text: revealCaption }).reasons.some((reason) => reason.includes('protect A-roll')));
+assert.equal(resolveUnifiedVisualLayersDecision({ ...reveal, aiCreativeIntent: { restraintRecommended: true } })
+  .internalVisualLayer.suppressionReason, 'CREATIVE_RESTRAINT');
+assert.equal(getVisualTreatmentCompositionDecision(cta, { ...action,
+  params: { ...action.params, actionButtonText: 'Ambil sekarang' } }).suppressionReason, 'CTA_ACTION_UNGROUNDED');
+assert.equal(getVisualTreatmentCompositionDecision({ ...cta, caption: 'Bantuan tersedia.',
+  aiCreativeIntent: { visualPurpose: 'CTA', focalMessage: 'Buka menu bantuan' } }, action).render, true);

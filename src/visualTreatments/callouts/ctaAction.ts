@@ -6,7 +6,7 @@ export function buildCtaActionParams(
   extracted?: ExtractedCtaContent,
   overrides?: Partial<CtaActionParams>
 ): CtaActionParams {
-  const headline = extracted?.headline || ctx.emphasisTarget || 'KLIK LINK DI BIO';
+  const headline = extracted?.headline || ctx.emphasisTarget || '';
   const actionButtonText = extracted?.actionButtonText || 'AMBIL SEKARANG 👉';
 
   return {

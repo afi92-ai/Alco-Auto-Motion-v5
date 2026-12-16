@@ -1,3 +1,4 @@
+import { isGroundedCtaAction } from '../visualTreatments/contentExtractor';
 import type { InternalVisualDiagnostic } from '../types';
 import { hasRenderableTreatmentData, TREATMENT_REGISTRY } from '../visualTreatments/registry';
 import { estimateTreatmentHeight, READABLE_CARD_HEIGHT_PERCENT, treatmentLayoutMetrics, VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
@@ -1630,6 +1631,11 @@ function evaluateSingleVisualTreatment(
     return { render: false, startAfterSec: 0, placement: plan.placement, spatialPlacement: 'suppressed',
       strategy: 'SUPPRESSED', suppressionReason: 'INVALID_TREATMENT_DATA', reason: 'Treatment payload or required asset reference is invalid.' };
   }
+  if (plan.params.type === 'CTA_ACTION' &&
+      !isGroundedCtaAction(plan.params.actionButtonText, scene.caption ?? '', scene.aiCreativeIntent)) {
+    return { render: false, startAfterSec: 0, placement: plan.placement, spatialPlacement: 'suppressed',
+      strategy: 'SUPPRESSED', suppressionReason: 'CTA_ACTION_UNGROUNDED', reason: 'Action lacks a matching narration or CTA intent source.' };
+  }
   const programmatic = options?.programmaticLayouts && TREATMENT_REGISTRY[plan.template]?.isProgrammaticGraphic &&
     !('assetUrl' in plan.params && plan.params.assetUrl);
   if (profile && shared && shared.ctaProtection.active && plan.template !== 'CTA_ACTION') {
@@ -2248,7 +2254,9 @@ export function getVisualTreatmentCompositionDecision(
     scene.finalRenderContract?.visualTreatment &&
     !options?.occupiedRegions &&
     !options?.occupiedWindows &&
-    scene.finalRenderContract.visualTreatment.plan?.template === plan.template
+    scene.finalRenderContract.visualTreatment.plan?.template === plan.template &&
+    (plan.params.type !== 'CTA_ACTION' ||
+      isGroundedCtaAction(plan.params.actionButtonText, scene.caption ?? '', scene.aiCreativeIntent))
   ) {
     const cvt = scene.finalRenderContract.visualTreatment;
     const elapsed = getSceneElapsed(scene, currentTime);

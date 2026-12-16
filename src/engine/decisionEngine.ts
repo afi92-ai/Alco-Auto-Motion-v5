@@ -236,6 +236,7 @@ export interface BrollNeedParams {
   text: string;
   adRole: AdRole;
   duration: number;
+  role?: ContentRole;
   emotional_intensity?: number;
   scores?: SceneIntelligenceScore;
   hasUserAsset?: boolean;
@@ -318,7 +319,8 @@ export function calculateBrollNeed(params: BrollNeedParams): BrollNeedResult {
   }
 
   // 7. Talent has strong emotion/expression (-30 to protect A-roll)
-  const strongEmotion = hasStrongBrollEmotion(textUpper, params.emotional_intensity);
+  const strongEmotion = hasStrongBrollEmotion(textUpper, params.emotional_intensity ?? params.scores?.emotional_intensity,
+    params.role, params.adRole);
 
   if (strongEmotion) {
     score -= 30;
@@ -1199,6 +1201,7 @@ export function enrichSceneWithDecisionEngine(
     text: scene.caption,
     adRole,
     duration,
+    role: scene.role,
     emotional_intensity: scene.scores?.emotional_intensity,
     scores: scene.scores,
     hasUserAsset,

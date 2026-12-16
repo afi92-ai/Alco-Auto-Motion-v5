@@ -604,11 +604,16 @@ export function isContentBearingInternalBroll(format: string, scene?: Partial<Sc
     (format === 'data_card' && scene.brollSource === 'internal_data_card' && scene.brollTypeUsed === 'data_card_broll');
 }
 
+export function isExplicitSolutionReveal(text: string): boolean {
+  return /\b(?:nemu|menemukan|ketemu|dapet|dapat)\s+(?:sebuah\s+)?solusi(?:nya)?\b/i.test(text) &&
+    /\b(?:namanya|yaitu|yakni)\s+[\p{L}\p{N}]/iu.test(text);
+}
+
 export function hasStrongBrollEmotion(text: string, intensity?: number,
   role?: SceneEditPlan['role'], adRole?: SceneEditPlan['adRole']): boolean {
   const hook = role === 'hook' || adRole === 'hook';
   // A solution role can coexist with a problem-oriented ad beat. Keep the approved roles intact.
-  if (!hook && (role === 'solution' || adRole === 'solution')) return false;
+  if (!hook && (role === 'solution' || adRole === 'solution' || isExplicitSolutionReveal(text))) return false;
   const emotionLedRole = hook || role === 'problem' || role === 'curiosity' ||
     adRole === 'problem' || adRole === 'agitate';
   return (emotionLedRole && (intensity ?? 0) >= 8) ||

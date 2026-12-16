@@ -619,15 +619,27 @@ export function extractTimelineContent(transcript: string): ExtractedTimelineCon
 // 6. CTA CONTENT EXTRACTOR
 // -------------------------------------------------------------
 
-export function extractCtaContent(transcript: string, emphasisTarget?: string | null): ExtractedCtaContent {
-  const textUpper = (transcript || '').toUpperCase();
+function findCtaAction(text: string): string {
+  return text.split(/[,.!?;:\n]+/u).map((clause) => clause.trim().replace(/^(?:yuk|ayo|silakan|langsung)\s+/i, ''))
+    .find((clause) => /^(?:klik|buka|cek|kunjungi|daftar|register|download|unduh|dm|chat|hubungi|beli|order|pesan|coba|ambil)\s+\S/i.test(clause) &&
+      !/^(?:ambil|coba|klik|buka|cek|beli|order|pesan|daftar|register|download|unduh|dm|chat|hubungi|kunjungi)\s+(?:sekarang(?:\s+juga)?|nanti|hari ini)$/i.test(clause)) ?? '';
+}
 
-  let actionText = 'AMBIL SEKARANG';
-  if (/BIO|LINK/i.test(textUpper)) actionText = 'KLIK LINK DI BIO';
-  else if (/DAFTAR|REGISTER/i.test(textUpper)) actionText = 'DAFTAR SEKARANG';
-  else if (/DOWNLOAD|UNDUH/i.test(textUpper)) actionText = 'DOWNLOAD SEKARANG';
-  else if (/DM|CHAT|WHATSAPP|WA\b/i.test(textUpper)) actionText = 'CHAT SEKARANG';
-  else if (/BELI|ORDER|PESAN/i.test(textUpper)) actionText = 'PESAN SEKARANG';
+export function ctaActionSources(transcript: string, intent?: import('../types').AiCreativeIntent): string[] {
+  const intentAction = intent?.visualPurpose === 'CTA' || intent?.visualNeed === 'CTA_FOCUS' ||
+    intent?.treatmentFamilySuggestion === 'CTA' ? findCtaAction(intent.focalMessage ?? '') : '';
+  return [findCtaAction(transcript), intentAction].filter(Boolean);
+}
+
+export function isGroundedCtaAction(action: string, transcript: string, intent?: import('../types').AiCreativeIntent): boolean {
+  const normalize = (value: string) => value.trim().replace(/[.!?]+$/u, '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return ctaActionSources(transcript, intent).some((source) => normalize(source) === normalize(action));
+}
+
+export function extractCtaContent(transcript: string, emphasisTarget?: string | null,
+  intent?: import('../types').AiCreativeIntent): ExtractedCtaContent {
+  const textUpper = (transcript || '').toUpperCase();
+  const actionText = ctaActionSources(transcript, intent)[0] ?? '';
 
   // Only attach urgency note if explicitly stated in transcript
   let urgencyNote: string | undefined;
@@ -641,7 +653,7 @@ export function extractCtaContent(transcript: string, emphasisTarget?: string | 
     headline,
     actionButtonText: `${actionText} 👉`,
     urgencyNote,
-    confidence: 0.9,
+    confidence: actionText ? 0.9 : 0,
   };
 }
 

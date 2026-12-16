@@ -1,3 +1,4 @@
+import { isGroundedCtaAction } from '../visualTreatments/contentExtractor';
 import type {
   ExternalVisualLayerDecision,
   FinalSceneRenderContract,
@@ -887,6 +888,10 @@ export function hasValidFinalSceneRenderContract(scene: Partial<SceneEditPlan> |
       contract.visualInputFingerprint !== visualInputFingerprint(scene) ||
       contract.timing.start !== scene.start || contract.timing.end !== scene.end ||
       !contract.captions?.wordTimingTimebase || contract.captions.timingValidation?.passed !== true) return false;
+
+  const cta = contract.visualTreatment?.plan?.params;
+  if (contract.visualTreatment?.render && cta?.type === 'CTA_ACTION' &&
+      !isGroundedCtaAction(cta.actionButtonText, scene.caption ?? '', scene.aiCreativeIntent)) return false;
 
   const timing = resolveSceneCaptionTiming(scene, contract.sceneIndex);
   const contractTiming = contract.timing;

@@ -62,7 +62,7 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
   const beforeAfterContent = extractBeforeAfterContent(transcript);
   const processContent = extractProcessSteps(transcript);
   const timelineContent = extractTimelineContent(transcript);
-  const ctaContent = extractCtaContent(transcript, ctx.emphasisTarget);
+  const ctaContent = extractCtaContent(transcript, ctx.emphasisTarget, ctx.aiCreativeIntent);
   const productContent = extractProductContent(transcript, ctx.emphasisTarget);
   const claimContent = extractClaimContent(transcript, ctx.emphasisTarget);
   const networkContent = extractNetworkContent(transcript, ctx.emphasisTarget);
@@ -226,7 +226,7 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
     };
   }
 
-  if (aiFamily === 'CTA' || aiVisualNeed === 'CTA_FOCUS') {
+  if (ctaContent.actionButtonText && (aiFamily === 'CTA' || aiVisualNeed === 'CTA_FOCUS')) {
     yield {
       family: 'CTA',
       template: 'CTA_ACTION',
@@ -271,7 +271,7 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
   }
 
   // 2. CTA MOMENT
-  if (role === 'cta' || adRole === 'cta' || visualPurpose === 'CTA') {
+  if (ctaContent.actionButtonText && (role === 'cta' || adRole === 'cta' || visualPurpose === 'CTA')) {
     yield {
       family: 'CTA',
       template: 'CTA_ACTION',

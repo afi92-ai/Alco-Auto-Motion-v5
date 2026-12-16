@@ -29,7 +29,7 @@ import {
   VisualEvidenceDirective,
 } from '../types';
 
-import { hasStrongBrollEmotion } from '../utils/headlineSanitizer';
+import { hasStrongBrollEmotion, isExplicitSolutionReveal } from '../utils/headlineSanitizer';
 
 export type {
   VisualPurpose,
@@ -535,7 +535,7 @@ export function directVisualEvidence(input: DirectVisualEvidenceInput): VisualEv
   // e.g. "Awalnya saya pikir iklan saya baik-baik saja."
   const emotionCheck = detectEmotionalReflection(text);
   const solutionDelivery = role !== 'hook' && adRole !== 'hook' &&
-    (role === 'solution' || adRole === 'solution');
+    (role === 'solution' || adRole === 'solution' || isExplicitSolutionReveal(text));
   if (!solutionDelivery && (emotionCheck.isEmotion || role === 'curiosity' || adRole === 'agitate' ||
       hasStrongBrollEmotion('', scores?.emotional_intensity, role, adRole))) {
     return {
@@ -582,7 +582,7 @@ export function directVisualEvidence(input: DirectVisualEvidenceInput): VisualEv
   }
 
   // --- PASS 9: ROLE-BASED INTELLIGENT FALLBACK ---
-  switch (role) {
+  switch (solutionDelivery ? 'solution' : role) {
     case 'proof':
       return {
         visualPurpose: 'PROOF',
