@@ -1,9 +1,9 @@
 import React, { useRef, useEffect, useLayoutEffect, useCallback, useMemo, useState } from 'react';
 import { Play, Pause, RotateCcw, Volume2, VolumeX, Sparkles, Eye, SplitSquareVertical, Activity, Flame, ShieldAlert, Zap, Layers, UserCheck, Sun } from 'lucide-react';
 import { SceneEditPlan, ContentType } from '../types';
-import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalSplitAtFrame } from '../utils/externalLayerPlayback';
+import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalSplitAtFrame, programmaticAtFrame, programmaticPlayback } from '../utils/externalLayerPlayback';
 import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
-import { applyFinalEvidenceDecision, resolveProjectVisualContracts } from '../engine/renderContract';
+import { applyFinalEvidenceDecision, hasValidFinalSceneRenderContract, resolveProjectVisualContracts } from '../engine/renderContract';
 import { playSoundEffect } from '../utils/audioEffects';
 import { SFX_CONFIGS, INTERNAL_LAYER_CONFIGS } from '../utils/sharedMediaMapping';
 import { getPublicHeadline, resolveHookStyle, resolveHookLayout, getHookFontConfig, shouldRenderUpperHeadline, shouldRenderInternalLayer } from '../utils/headlineSanitizer';
@@ -116,7 +116,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   const playTimerRef = useRef<number | null>(null);
   const lastTimeUpdateTimestampRef = useRef<number>(Date.now());
 
-  const visualScenes = useMemo(() => resolveProjectVisualContracts(scenes, assets)
+  const visualScenes = useMemo(() => resolveProjectVisualContracts(scenes, assets, true)
     .map(applyFinalEvidenceDecision), [scenes, assets]);
   const externalLayers = useMemo(() => visualScenes.flatMap((scene) =>
     (scene.finalRenderContract?.evidence?.externalLayers ?? []).map((layer, index) => ({
@@ -136,12 +136,16 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   const activeSplit = viewMode === 'raw' || hasVideoError ? undefined : externalLayers
     .map(({ layer, key }) => externalSplitAtFrame(layer, sourceFrame, readyExternalAssets[key]))
     .find(Boolean);
-  const presenterPanel = activeSplit?.presenterBounds;
+  const currentScene = visualScenes[activeSceneIndex] || visualScenes[0];
+  const programmatic = useMemo(() => currentScene
+    ? programmaticPlayback(currentScene, hasValidFinalSceneRenderContract(currentScene)) : {}, [currentScene]);
+  const activeProgrammatic = programmaticAtFrame(programmatic.window, sourceFrame, viewMode === 'raw');
+  const presenterHidden = activeProgrammatic?.layout.mode === 'cutaway';
+  const presenterPanel = activeProgrammatic ? activeProgrammatic.layout.presenterBounds : activeSplit?.presenterBounds;
   const presenterPanelStyle: React.CSSProperties | undefined = presenterPanel ? {
     position: 'absolute', left: presenterPanel.x + '%', top: presenterPanel.y + '%',
     width: presenterPanel.width + '%', height: presenterPanel.height + '%',
   } : undefined;
-  const currentScene = visualScenes[activeSceneIndex] || visualScenes[0];
   const finalRenderContract = currentScene?.finalRenderContract;
   const approvedTreatmentPlan = finalRenderContract?.visualTreatment?.plan;
   const visualTreatmentPlan = approvedTreatmentPlan === undefined ? currentScene?.visual_treatment : approvedTreatmentPlan ?? undefined;
@@ -886,7 +890,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     }
 
     const customPosY = currentScene.captionPositionY ?? (currentScene as any).caption_position_y;
-    const reservedCaptionRegion = contractCaptions?.reservedRegion || currentScene.spatial_analysis?.reservedCaptionRegion;
+    const reservedCaptionRegion = activeProgrammatic?.layout.captionBounds ?? contractCaptions?.reservedRegion || currentScene.spatial_analysis?.reservedCaptionRegion;
     const useReservedBounds = Boolean(
       !(typeof customPosY === 'number' && customPosY > 0) &&
       reservedCaptionRegion &&
@@ -1152,10 +1156,10 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
               <div className="absolute top-2 left-2 z-30 px-2 py-0.5 rounded bg-indigo-600 text-[10px] font-bold text-white shadow">
                 ALCO AUTO MOTION (AFTER)
               </div>
-              {presenterPanel && <div className="absolute inset-0" style={{ background: '#141824' }} />}
+              {(presenterPanel || presenterHidden) && <div className="absolute inset-0" style={{ background: '#141824' }} />}
               <div
                 className="w-full h-full origin-center overflow-hidden transition-transform"
-                style={presenterPanelStyle ?? cameraStyle}
+                style={presenterHidden ? { ...cameraStyle, opacity: 0 } : presenterPanelStyle ?? cameraStyle}
               >
                 {!hasVideoError ? (
                   <video
@@ -1176,17 +1180,18 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
                 )}
               </div>
               {renderApprovedExternalLayers()}
+            {viewMode !== 'raw' && programmatic.issue && <span role="status" className="absolute top-1 left-1 z-40 text-xs">{programmatic.issue}</span>}
 
 
               {renderDirectorHud()}
               {renderUpperHookHeadline()}
               {renderSafeInternalVisualLayer()}
-              {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
+              {viewMode !== 'raw' && !programmatic.issue && (!programmatic.window || activeProgrammatic) && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
                 <VisualTreatmentOverlay
                   plan={visualTreatmentPlan}
-                  currentTimeInScene={visualTreatmentLocalTime}
+                  currentTimeInScene={activeProgrammatic ? (sourceFrame - activeProgrammatic.from) / VISUAL_OUTPUT.fps : visualTreatmentLocalTime}
                   placementOverride={visualTreatmentDecision.placement}
-                  spatialAnchor={visualTreatmentDecision.spatialAnchor}
+                  spatialAnchor={activeProgrammatic?.layout.visualBounds ?? visualTreatmentDecision.spatialAnchor}
                   variantOverride={visualTreatmentDecision.variant}
                   renderOverride={visualTreatmentDecision.render}
                   suppressed={visualTreatmentDecision.spatialPlacement === 'suppressed'}
@@ -1214,10 +1219,10 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
             </div>
 
             {/* Video Canvas with Camera Transform */}
-            {presenterPanel && <div className="absolute inset-0" style={{ background: '#141824' }} />}
+            {(presenterPanel || presenterHidden) && <div className="absolute inset-0" style={{ background: '#141824' }} />}
             <div
               className="w-full h-full origin-center overflow-hidden"
-              style={presenterPanelStyle ?? cameraStyle}
+              style={presenterHidden ? { ...cameraStyle, opacity: 0 } : presenterPanelStyle ?? cameraStyle}
             >
               {!hasVideoError ? (
                 <video
@@ -1238,17 +1243,18 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
               )}
             </div>
             {renderApprovedExternalLayers()}
+            {viewMode !== 'raw' && programmatic.issue && <span role="status" className="absolute top-1 left-1 z-40 text-xs">{programmatic.issue}</span>}
 
 
             {renderDirectorHud()}
             {renderUpperHookHeadline()}
             {renderSafeInternalVisualLayer()}
-            {viewMode !== 'raw' && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
+            {viewMode !== 'raw' && !programmatic.issue && (!programmatic.window || activeProgrammatic) && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
               <VisualTreatmentOverlay
                 plan={visualTreatmentPlan}
-                currentTimeInScene={visualTreatmentLocalTime}
+                currentTimeInScene={activeProgrammatic ? (sourceFrame - activeProgrammatic.from) / VISUAL_OUTPUT.fps : visualTreatmentLocalTime}
                 placementOverride={visualTreatmentDecision.placement}
-                spatialAnchor={visualTreatmentDecision.spatialAnchor}
+                spatialAnchor={activeProgrammatic?.layout.visualBounds ?? visualTreatmentDecision.spatialAnchor}
                 variantOverride={visualTreatmentDecision.variant}
                 renderOverride={visualTreatmentDecision.render}
                 suppressed={visualTreatmentDecision.spatialPlacement === 'suppressed'}

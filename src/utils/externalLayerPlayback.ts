@@ -1,4 +1,5 @@
-import type { ExternalVisualLayerDecision, NormalizedRect, VisualEvidenceCard } from '../types';
+import { hasRenderableTreatmentData, TREATMENT_REGISTRY } from '../visualTreatments/registry';
+import type { ExternalVisualLayerDecision, NormalizedRect, SceneEditPlan, VisualEvidenceCard } from '../types';
 import { VISUAL_OUTPUT } from '../visualTreatments/layoutMetrics';
 
 export const externalFrameAt = (seconds: number, fps = VISUAL_OUTPUT.fps) =>
@@ -63,4 +64,34 @@ export function externalEvidenceLabels(evidence?: VisualEvidenceCard) {
     { kind: 'subtitle', text: evidence.subtitle },
     { kind: 'callout', text: evidence.calloutPoint },
   ].flatMap(({ kind, text }) => text?.trim() ? [{ kind, text }] : []);
+}
+
+export function programmaticPlayback(scene: SceneEditPlan, contractValid: boolean, fps = VISUAL_OUTPUT.fps) {
+  const contract = scene.finalRenderContract;
+  const decision = contract?.visualTreatment;
+  const layout = decision?.layout;
+  if (layout?.mode !== 'split' && layout?.mode !== 'cutaway') return {};
+  const plan = decision?.plan;
+  if (!plan || plan.template === 'BROLL_CUTAWAY' || ('assetUrl' in plan.params && plan.params.assetUrl) ||
+      TREATMENT_REGISTRY[plan.template]?.requiresUserAsset) return {};
+  const selected = contract?.visualLayers?.find((layer) => layer.id === decision.selectedCandidateId);
+  if (!decision.render || decision.spatialPlacement === 'suppressed' || selected?.render === false ||
+      selected?.spatialPlacement === 'suppressed') return {};
+  if (!contractValid || contract?.spatialValidation?.passed !== true || !hasRenderableTreatmentData(plan))
+    return { issue: 'PROGRAMMATIC_CONTRACT_INVALID' };
+  if (!externalLayerRectValid(layout.visualBounds) ||
+      (layout.captionBounds && !externalLayerRectValid(layout.captionBounds)) ||
+      (layout.mode === 'split' ? !layout.presenterBounds || !externalLayerRectValid(layout.presenterBounds) : layout.presenterBounds !== null))
+    return { issue: 'PROGRAMMATIC_BOUNDS_INVALID' };
+  const start = selected?.startTimeSec ?? scene.start + decision.startAfterSec;
+  const end = Math.min(scene.end, selected?.endTimeSec ?? start + plan.duration);
+  const from = externalFrameAt(start, fps);
+  const to = externalFrameAt(end, fps);
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || start < scene.start || from >= to)
+    return { issue: 'PROGRAMMATIC_FRAME_WINDOW_INVALID' };
+  return { window: { layout, from, to } };
+}
+
+export function programmaticAtFrame<T extends { from: number; to: number }>(window: T | undefined, frame: number, raw: boolean) {
+  return !raw && window && frame >= window.from && frame < window.to ? window : undefined;
 }
