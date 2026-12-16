@@ -1,9 +1,10 @@
+import { prepareRenderProject } from '../../src/components/export/prepareRenderProject';
 import { programmaticPlayback, programmaticAtFrame } from '../../src/utils/externalLayerPlayback';
 import { generateAssSubtitles, resolveMp4VisualContracts } from '../../src/server/mp4Renderer';
 import { buildMp4SplitPresenterSegment, buildMp4VideoSegmentSource } from '../../src/server/mp4Renderer';
 import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, externalSplitAtFrame } from '../../src/utils/externalLayerPlayback';
 import assert from 'node:assert/strict';
-import type { ExternalVisualLayerDecision, ProgrammaticVisualLayout, SceneEditPlan } from '../../src/types';
+import type { AlcoEditingProject, ExternalVisualLayerDecision, ProgrammaticVisualLayout, SceneEditPlan } from '../../src/types';
 import { adaptExternalSpatialLayers, attachFinalSceneRenderContract, hasValidFinalSceneRenderContract, resolveProgrammaticRendererContracts, buildFinalSceneRenderContract, resolveProjectVisualContracts, validateApprovedSpatialBounds } from '../../src/engine/renderContract';
 import { runRenderCertification } from '../../src/engine/renderCertification';
 import { resolveExternalVisualLayers } from '../../src/engine/sceneCompositionEngine';
@@ -322,6 +323,13 @@ for (const mode of ['split', 'cutaway'] as const) {
     assert.deepEqual(previewScene.finalRenderContract?.visualTreatment, approved);
     assert.deepEqual(ffmpegScene.finalRenderContract?.visualTreatment, approved);
     const expected = programmaticPlayback(saved, true);
+    const project = { scenes: [saved], total_duration: saved.end } as AlcoEditingProject;
+    const preflight = prepareRenderProject(project, saved.end);
+    assert.equal(preflight.finalRenderContracts?.[0], preflight.scenes[0].finalRenderContract);
+    assert.deepEqual(preflight.scenes[0].finalRenderContract?.visualTreatment, approved);
+    const [exportScene] = resolveMp4VisualContracts(preflight.scenes, []);
+    assert.deepEqual(exportScene.finalRenderContract?.visualTreatment, approved);
+    assert.deepEqual(programmaticPlayback(exportScene, true), expected);
     assert.deepEqual(programmaticPlayback(previewScene, true), expected);
     assert.deepEqual(programmaticPlayback(ffmpegScene, true), expected);
     assert.equal(expected.window?.from, suppressed ? undefined : 6);

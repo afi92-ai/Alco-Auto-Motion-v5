@@ -44,10 +44,10 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { fixWebmDuration } from '../engine/webmDurationFixer';
-import { attachFinalSceneRenderContract, hasValidFinalSceneRenderContract, projectRenderContractInputKey, resolveProjectVisualContracts } from '../engine/renderContract';
+import { attachFinalSceneRenderContract, hasValidFinalSceneRenderContract, projectRenderContractInputKey } from '../engine/renderContract';
 import { analyzeSubjectSpatialLayout } from '../engine/spatialAnalysisEngine';
 import { getApprovedHeadline, isSpatialOrPostHocHeadlineSuppression } from '../utils/headlineSanitizer';
-import { reconcileScenesToSourceDuration } from '../utils/sceneDurationReconciler';
+import { prepareRenderProject } from './export/prepareRenderProject';
 import { probeEncodedVideoBlob, VideoProbeResult } from '../engine/videoProber';
 import { ffmpegWasmExportService, EnvironmentDiagnostics } from '../engine/ffmpegWasmExportService';
 import { renderFrameToCanvas } from '../engine/renderFrame';
@@ -86,26 +86,6 @@ import type {
   StructuredQaFailureItem,
   FinalExportReadinessResult,
 } from './export/types';
-
-function prepareRenderProject(project: AlcoEditingProject, targetDuration?: number, preserveSourceDuration = false): AlcoEditingProject {
-  const initialScenes = resolveProjectVisualContracts(project.scenes, project.user_proof_assets, true);
-  const reconciliation = targetDuration === undefined ? undefined :
-    reconcileScenesToSourceDuration(initialScenes, targetDuration);
-  const originalByContract = new Map(initialScenes.map((scene) => [scene.finalRenderContract, scene]));
-  const reconciledScenes = reconciliation?.reconciledScenes.map((scene) => {
-    const original = originalByContract.get(scene.finalRenderContract);
-    // Reconciliation clears full-span estimated anchors. Reuse the normalized input when the bounds are unchanged.
-    return original && original.start === scene.start && original.end === scene.end ? original : scene;
-  });
-  const scenes = reconciledScenes ? resolveProjectVisualContracts(reconciledScenes, project.user_proof_assets, true) : initialScenes;
-  return {
-    ...project,
-    scenes,
-    total_duration: preserveSourceDuration ? project.total_duration : reconciliation?.finalTargetDuration ?? project.total_duration,
-    finalRenderContracts: scenes.map((scene) => scene.finalRenderContract)
-      .filter((contract): contract is NonNullable<typeof contract> => Boolean(contract)),
-  };
-}
 
 function getCaptionPreflightMessages(project: AlcoEditingProject): string[] {
   return project.scenes.flatMap((scene, idx) => {
