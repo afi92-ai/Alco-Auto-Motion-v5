@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { extractListItems } from '../../visualTreatments/contentExtractor';
+import { routeVisualTreatmentCandidates } from '../../visualTreatments/router';
+import type { RouteTreatmentContext } from '../../visualTreatments/types';
 import type { SceneEditPlan } from '../../types';
 import { directVisualEvidence } from '../visualEvidenceDirector';
 import { determineBrollDecision } from '../brollDirector';
@@ -192,3 +195,45 @@ assert.equal(getVisualTreatmentCompositionDecision(cta, { ...action,
   params: { ...action.params, actionButtonText: 'Ambil sekarang' } }).suppressionReason, 'CTA_ACTION_UNGROUNDED');
 assert.equal(getVisualTreatmentCompositionDecision({ ...cta, caption: 'Bantuan tersedia.',
   aiCreativeIntent: { visualPurpose: 'CTA', focalMessage: 'Buka menu bantuan' } }, action).render, true);
+
+const mockRouting: RouteTreatmentContext = {
+  role: 'explanation', duration: 4, transcript: '', visualPurpose: 'EXPLANATION', preferredVisual: 'NONE',
+  motionIntent: 'HOLD', emphasisTarget: null, availableUserAssets: [], sceneIndex: 3, totalScenes: 5,
+  resolution: { status: 'NO_EVIDENCE', resolvedAsset: null, confidence: 0, reason: 'Fixture without assets' },
+};
+
+const enumeration = 'Dari ide produk, strategi, sampai materi promosi, semua udah siap di sana.';
+const sceneFour = { ...fixture('solution', 'solution', enumeration), id: 4, end: 4.8 };
+const sceneFourPlans = routeVisualTreatmentCandidates({ ...mockRouting, role: 'solution', adRole: 'solution',
+  visualPurpose: 'DEMO', duration: 4.8, transcript: enumeration });
+assert.equal(sceneFourPlans[0].template, 'ANIMATED_LIST');
+assert.ok(!sceneFourPlans.some(plan => ['PRODUCT_CARD', 'ARROW_FLOW', 'PROCESS_STEPS'].includes(plan.template)));
+const list = extractListItems(enumeration);
+assert.deepEqual(list.items, ['ide produk', 'strategi', 'materi promosi']);
+assert.ok(list.confidence >= 0.7);
+for (const transcript of ['Dari ide sampai promosi', 'Saya bekerja 3 tahun', 'Kami siapkan semuanya untuk Anda.']) {
+  assert.equal(extractListItems(transcript).confidence, 0);
+}
+sceneFour.composition_profile = evaluateSceneComposition(sceneFour, { index: 3, totalScenes: 5 });
+const listContract = attachFinalSceneRenderContract({ ...sceneFour, visual_treatment_candidates: sceneFourPlans }, 3)
+  .finalRenderContract?.visualTreatment;
+assert.equal(listContract?.plan?.template, 'ANIMATED_LIST', JSON.stringify(listContract));
+assert.equal(listContract?.render, true);
+
+for (const context of [{ role: 'cta', visualPurpose: 'CTA' },
+  { aiCreativeIntent: { visualNeed: 'CTA_FOCUS' } }] as const) {
+  const valid = routeVisualTreatmentCandidates({ ...mockRouting, ...context, transcript: 'Buka menu bantuan 👉' });
+  assert.equal(valid[0].params.type, 'CTA_ACTION');
+  if (valid[0].params.type === 'CTA_ACTION') {
+    assert.equal(valid[0].params.actionButtonText, 'Buka menu bantuan');
+    assert.equal(valid[0].params.directionArrow, true);
+  }
+  const contract = attachFinalSceneRenderContract({ ...cta, visual_treatment_candidates: valid }, 0)
+    .finalRenderContract?.visualTreatment;
+  assert.equal(contract?.plan?.template, 'CTA_ACTION');
+  assert.equal(contract?.render, true);
+  const invalid = routeVisualTreatmentCandidates({ ...mockRouting, ...context,
+    transcript: 'Gak perlu bingung lagi, tinggal ikutin aja!' });
+  assert.ok(!invalid.some(plan => plan.template === 'CTA_ACTION'));
+}
+console.log('D1–D3 CTA and Scene 4 regressions passed.');

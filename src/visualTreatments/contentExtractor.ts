@@ -388,6 +388,16 @@ export function extractListItems(transcript: string): ExtractedListContent {
     }
   }
 
+  // A natural range requires comma-separated components and an explicit final item.
+  const naturalList = text.match(/\bdari\s+([^,;.!?\n]+(?:,\s*(?!\s*(?:sampai|hingga)\b)[^,;.!?\n]+)+),\s*(?:sampai|hingga)\s+([^,;.!?\n]+)/i);
+  if (naturalList) {
+    const items = [...naturalList[1].split(','), naturalList[2]].map(item => item.trim());
+    const distinct = new Set(items.map(item => item.toLowerCase().replace(/\s+/g, ' ')));
+    if (distinct.size === items.length && distinct.size >= 3 && items.every(item => /\p{L}/u.test(item))) {
+      return { headline: null, items: items.slice(0, 4), confidence: 0.85 };
+    }
+  }
+
   // No reliable list found
   return { headline: null, items: [], confidence: 0 };
 }
@@ -620,7 +630,8 @@ export function extractTimelineContent(transcript: string): ExtractedTimelineCon
 // -------------------------------------------------------------
 
 function findCtaAction(text: string): string {
-  return text.split(/[,.!?;:\n]+/u).map((clause) => clause.trim().replace(/^(?:yuk|ayo|silakan|langsung)\s+/i, ''))
+  const plainText = text.replace(/(?:[#*\d]\uFE0F?\u20E3)|\p{Extended_Pictographic}|\p{Regional_Indicator}|\p{Emoji_Modifier}|[\uFE0F\u200D\u{E0020}-\u{E007F}]/gu, '');
+  return plainText.split(/[,.!?;:\n]+/u).map((clause) => clause.trim().replace(/^(?:yuk|ayo|silakan|langsung)\s+/i, ''))
     .find((clause) => /^(?:klik|buka|cek|kunjungi|daftar|register|download|unduh|dm|chat|hubungi|beli|order|pesan|coba|ambil)\s+\S/i.test(clause) &&
       !/^(?:ambil|coba|klik|buka|cek|beli|order|pesan|daftar|register|download|unduh|dm|chat|hubungi|kunjungi)\s+(?:sekarang(?:\s+juga)?|nanti|hari ini)$/i.test(clause)) ?? '';
 }
@@ -651,7 +662,7 @@ export function extractCtaContent(transcript: string, emphasisTarget?: string | 
 
   return {
     headline,
-    actionButtonText: `${actionText} 👉`,
+    actionButtonText: actionText,
     urgencyNote,
     confidence: actionText ? 0.9 : 0,
   };

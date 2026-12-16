@@ -126,6 +126,25 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
     return;
   }
 
+  const animatedList: VisualTreatmentPlan = {
+    family: 'CALLOUT',
+    template: 'ANIMATED_LIST',
+    duration: Math.min(duration, 3.0),
+    params: buildAnimatedListParams(ctx, listContent),
+    rationale: 'Multiple distinct points extracted: deploying Animated List checklist.',
+    sourceDirective: directive,
+    evidenceResolved: false,
+    requiresHold: false,
+    placement: 'CENTER',
+  };
+  const prioritizeList = !aiWantsCleanTalkingHead && resolution.status !== 'EXACT_EVIDENCE' &&
+    listContent.confidence >= 0.7 && processContent.confidence < 0.7 &&
+    role !== 'cta' && adRole !== 'cta' && visualPurpose !== 'CTA' && aiFamily !== 'CTA' && aiVisualNeed !== 'CTA_FOCUS' &&
+    (visualPurpose === 'DEMO' || visualPurpose === 'EXPLANATION' ||
+      role === 'solution' || role === 'explanation' || adRole === 'demo' ||
+      adRole === 'solution' || adRole === 'insight');
+  if (prioritizeList) yield animatedList;
+
   if ((aiFamily === 'METRIC' || representation === 'DATA_VISUALIZATION') && metricContent.confidence >= 0.7) {
     if (metricContent.isPercentageGrowth && metricContent.fromValue && metricContent.toValue) {
       yield {
@@ -226,7 +245,7 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
     };
   }
 
-  if (ctaContent.actionButtonText && (aiFamily === 'CTA' || aiVisualNeed === 'CTA_FOCUS')) {
+  if (ctaContent.confidence >= 0.7 && ctaContent.actionButtonText && (aiFamily === 'CTA' || aiVisualNeed === 'CTA_FOCUS')) {
     yield {
       family: 'CTA',
       template: 'CTA_ACTION',
@@ -271,7 +290,7 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
   }
 
   // 2. CTA MOMENT
-  if (ctaContent.actionButtonText && (role === 'cta' || adRole === 'cta' || visualPurpose === 'CTA')) {
+  if (ctaContent.confidence >= 0.7 && ctaContent.actionButtonText && (role === 'cta' || adRole === 'cta' || visualPurpose === 'CTA')) {
     yield {
       family: 'CTA',
       template: 'CTA_ACTION',
@@ -555,18 +574,8 @@ function* eligibleVisualTreatments(ctx: RouteTreatmentContext, exploreAlternativ
     }
 
     // 7D. Multiple points / Checklist / Errors (requires valid list extraction)
-    if (listContent.confidence >= 0.7) {
-      yield {
-        family: 'CALLOUT',
-        template: 'ANIMATED_LIST',
-        duration: Math.min(duration, 3.0),
-        params: buildAnimatedListParams(ctx, listContent),
-        rationale: 'Multiple distinct points extracted: deploying Animated List checklist.',
-        sourceDirective: directive,
-        evidenceResolved: false,
-        requiresHold: false,
-        placement: 'CENTER',
-      };
+    if (!prioritizeList && listContent.confidence >= 0.7) {
+      yield animatedList;
     }
 
     // 7E. Fallback for explanation with repetition & rhythm control
@@ -670,7 +679,11 @@ export function routeVisualTreatmentCandidates(ctx: RouteTreatmentContext): Visu
     const safePlan = plan.params.type === 'CLAIM_CARD' && plan.params.verifiedBadge === 'VERIFIED EVIDENCE'
       ? { ...plan, params: { ...plan.params, verifiedBadge: 'INSIGHT', authorOrSource: undefined } }
       : plan;
-    return [{ plan: safePlan, score }];
+    // Generic typography should stay behind the list when the routing rules lead with it.
+    const rankedScore = compact && !plan.evidenceResolved && plans[0]?.template === 'ANIMATED_LIST'
+      ? Math.min(score, -1)
+      : score;
+    return [{ plan: safePlan, score: rankedScore }];
   }).sort((a, b) => b.score - a.score);
   const unique = new Map<VisualTreatmentPlan['template'], VisualTreatmentPlan>();
   for (const { plan } of ranked) if (!unique.has(plan.template)) unique.set(plan.template, plan);

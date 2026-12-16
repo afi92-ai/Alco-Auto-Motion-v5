@@ -7,7 +7,7 @@ export function buildCtaActionParams(
   overrides?: Partial<CtaActionParams>
 ): CtaActionParams {
   const headline = extracted?.headline || ctx.emphasisTarget || '';
-  const actionButtonText = extracted?.actionButtonText || 'AMBIL SEKARANG 👉';
+  const actionButtonText = extracted?.actionButtonText ?? '';
 
   return {
     type: 'CTA_ACTION',
