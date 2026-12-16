@@ -116,8 +116,8 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
   const playTimerRef = useRef<number | null>(null);
   const lastTimeUpdateTimestampRef = useRef<number>(Date.now());
 
-  const visualScenes = useMemo(() => resolveProjectVisualContracts(scenes, assets, true)
-    .map(applyFinalEvidenceDecision), [scenes, assets]);
+  const resolvedScenes = useMemo(() => resolveProjectVisualContracts(scenes, assets, true), [scenes, assets]);
+  const visualScenes = useMemo(() => resolvedScenes.map(applyFinalEvidenceDecision), [resolvedScenes]);
   const externalLayers = useMemo(() => visualScenes.flatMap((scene) =>
     (scene.finalRenderContract?.evidence?.externalLayers ?? []).map((layer, index) => ({
       layer, scene, key: scene.id + '/' + index + '/' + layer.assetRefs.join('|'),
@@ -137,8 +137,9 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     .map(({ layer, key }) => externalSplitAtFrame(layer, sourceFrame, readyExternalAssets[key]))
     .find(Boolean);
   const currentScene = visualScenes[activeSceneIndex] || visualScenes[0];
-  const programmatic = useMemo(() => currentScene
-    ? programmaticPlayback(currentScene, hasValidFinalSceneRenderContract(currentScene)) : {}, [currentScene]);
+  const resolvedScene = resolvedScenes[activeSceneIndex] || resolvedScenes[0];
+  const programmatic = useMemo(() => resolvedScene
+    ? programmaticPlayback(resolvedScene, hasValidFinalSceneRenderContract(resolvedScene)) : {}, [resolvedScene]);
   const activeProgrammatic = programmaticAtFrame(programmatic.window, sourceFrame, viewMode === 'raw');
   const presenterHidden = activeProgrammatic?.layout.mode === 'cutaway';
   const presenterPanel = activeProgrammatic ? activeProgrammatic.layout.presenterBounds : activeSplit?.presenterBounds;
@@ -890,7 +891,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
     }
 
     const customPosY = currentScene.captionPositionY ?? (currentScene as any).caption_position_y;
-    const reservedCaptionRegion = activeProgrammatic?.layout.captionBounds ?? contractCaptions?.reservedRegion || currentScene.spatial_analysis?.reservedCaptionRegion;
+    const reservedCaptionRegion = activeProgrammatic?.layout.captionBounds ?? contractCaptions?.reservedRegion ?? currentScene.spatial_analysis?.reservedCaptionRegion;
     const useReservedBounds = Boolean(
       !(typeof customPosY === 'number' && customPosY > 0) &&
       reservedCaptionRegion &&
@@ -1186,7 +1187,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
               {renderDirectorHud()}
               {renderUpperHookHeadline()}
               {renderSafeInternalVisualLayer()}
-              {viewMode !== 'raw' && !programmatic.issue && (!programmatic.window || activeProgrammatic) && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
+              {viewMode !== 'raw' && !programmatic.issue && !programmatic.suppressed && (!programmatic.window || activeProgrammatic) && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
                 <VisualTreatmentOverlay
                   plan={visualTreatmentPlan}
                   currentTimeInScene={activeProgrammatic ? (sourceFrame - activeProgrammatic.from) / VISUAL_OUTPUT.fps : visualTreatmentLocalTime}
@@ -1249,7 +1250,7 @@ export const PreviewPlayer: React.FC<PreviewPlayerProps> = ({
             {renderDirectorHud()}
             {renderUpperHookHeadline()}
             {renderSafeInternalVisualLayer()}
-            {viewMode !== 'raw' && !programmatic.issue && (!programmatic.window || activeProgrammatic) && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
+            {viewMode !== 'raw' && !programmatic.issue && !programmatic.suppressed && (!programmatic.window || activeProgrammatic) && visualTreatmentPlan && visualTreatmentDecision?.render && visualTreatmentDecision.spatialPlacement !== 'suppressed' && (
               <VisualTreatmentOverlay
                 plan={visualTreatmentPlan}
                 currentTimeInScene={activeProgrammatic ? (sourceFrame - activeProgrammatic.from) / VISUAL_OUTPUT.fps : visualTreatmentLocalTime}

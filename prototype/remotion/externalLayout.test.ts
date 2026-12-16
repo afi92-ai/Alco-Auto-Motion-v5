@@ -1,3 +1,5 @@
+import { programmaticPlayback, programmaticAtFrame } from '../../src/utils/externalLayerPlayback';
+import { generateAssSubtitles } from '../../src/server/mp4Renderer';
 import { buildMp4SplitPresenterSegment, buildMp4VideoSegmentSource } from '../../src/server/mp4Renderer';
 import { externalEvidenceLabels, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, externalSplitAtFrame } from '../../src/utils/externalLayerPlayback';
 import assert from 'node:assert/strict';
@@ -251,3 +253,41 @@ assert.deepEqual(gapSegments.map(({ start, end, correction }, index) =>
   '[0:v]trim=start=4.00:end=6.00,setpts=PTS-STARTPTS,fps=24,eq=brightness=-0.100:contrast=1.100:saturation=0.800[split_seg_1]',
 ]);
 console.log('FFmpeg split presenter scene-gap and correction fixtures passed.');
+
+const approvedLayoutScene = (mode: 'split' | 'cutaway', start: number) => {
+  const raw = { ...scene('BROLL'), broll: null, start, end: start + 2 };
+  const [resolved] = resolveProjectVisualContracts([raw]);
+  const contract = resolved.finalRenderContract!;
+  contract.spatialValidation = { ...contract.spatialValidation!, passed: true };
+  contract.visualTreatment = {
+    render: true, spatialPlacement: 'center', startAfterSec: 0.5, reason: 'Fixture',
+    layout: { ...splitLayout, mode, presenterBounds: mode === 'split' ? left : null,
+      captionBounds: { x: 8, y: 79, width: 84, height: 10 } },
+    plan: { template: 'KEYWORD_POP', family: 'KINETIC_TYPOGRAPHY', placement: 'CENTER',
+      duration: 1, rationale: 'Fixture', evidenceResolved: false, requiresHold: false, params: { type: 'KEYWORD_POP', duration: 1, mainWord: 'PARITY' } },
+  } as typeof contract.visualTreatment;
+  return resolved;
+};
+const programmaticScenes = [approvedLayoutScene('split', 0), approvedLayoutScene('cutaway', 4)];
+const approvedPlayback = programmaticScenes.map((scene) => programmaticPlayback(scene, true));
+assert.deepEqual(approvedPlayback.map(({ window }) => [window?.from, window?.to]), [[12, 36], [108, 132]]);
+for (const { window } of approvedPlayback) {
+  assert.ok(window?.layout.captionBounds);
+  assert.equal(programmaticAtFrame(window, window.from - 1, false), undefined);
+  assert.equal(programmaticAtFrame(window, window.from, false), window);
+  assert.equal(programmaticAtFrame(window, window.to - 1, false), window);
+  assert.equal(programmaticAtFrame(window, window.to, false), undefined);
+  assert.equal(programmaticAtFrame(window, window.from, true), undefined);
+}
+const approvedAss = generateAssSubtitles(programmaticScenes, 720, 1280, approvedPlayback);
+assert.match(approvedAss.ass, /Dialogue: 2,0:00:00.50,0:00:01.50/);
+assert.match(approvedAss.ass, /Dialogue: 2,0:00:04.50,0:00:05.50/);
+assert.match(approvedAss.ass, /Dialogue: 0,/);
+assert.equal(programmaticPlayback(programmaticScenes[0], false).issue, 'PROGRAMMATIC_CONTRACT_INVALID');
+assert.equal(programmaticPlayback({ ...programmaticScenes[0], finalRenderContract: undefined }, false).window, undefined);
+const programmaticTreatment = programmaticScenes[0].finalRenderContract!.visualTreatment!;
+programmaticTreatment.layout!.presenterBounds = { ...left, width: 101 };
+assert.equal(programmaticPlayback(programmaticScenes[0], true).issue, 'PROGRAMMATIC_BOUNDS_INVALID');
+programmaticTreatment.render = false;
+assert.equal(programmaticPlayback(programmaticScenes[0], true).window, undefined);
+console.log('P2.2 programmatic split/cutaway mapping and ASS fixtures passed.');

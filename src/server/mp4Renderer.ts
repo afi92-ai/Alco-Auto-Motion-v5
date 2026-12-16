@@ -16,7 +16,7 @@ import { runVisualDesignAudit } from '../engine/visualDesignAudit';
 import { validateCreativePerformance } from '../engine/creativeValidator';
 import { checkHookFontResolved } from './fontResolver';
 import type { ExternalVisualLayerDecision } from '../types';
-import { externalFrameAt, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels } from '../utils/externalLayerPlayback';
+import { externalFrameAt, externalLayerCapability, externalLayerWindow, externalOverlayEnable, externalPixels, programmaticPlayback } from '../utils/externalLayerPlayback';
 import { reconcileScenesToSourceDuration, SceneReconciliationResult } from '../utils/sceneDurationReconciler';
 import {
   resolveCaptionAdaptivePosition,
@@ -659,12 +659,15 @@ function buildVisualTreatmentAssText(plan: VisualTreatmentPlan): string | null {
   }
 }
 
-function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmentPlan, start: number, end: number): {
+function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmentPlan, start: number, end: number,
+  playback?: ReturnType<typeof programmaticPlayback>, fps = 24): {
   event: string;
   bucket: 'typography' | 'motion_graphic' | 'data_card';
 } | null {
   if (!plan || plan.family === 'TALKING_HEAD' || isAssetBackedTreatment(plan)) return null;
 
+  if (playback?.issue || playback?.suppressed) return null;
+  const window = playback?.window;
   const text = buildVisualTreatmentAssText(plan);
   if (!text) return null;
 
@@ -678,9 +681,9 @@ function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmen
   const style = getVisualTreatmentLayerStyle(plan);
   const bucket = getVisualTreatmentCounterBucket(plan);
   const duration = Math.max(0.8, Math.min(plan.duration || (end - start), end - start));
-  const vtStart = start + decision.startAfterSec;
-  const vtEnd = Math.min(end, vtStart + duration);
-  if (vtEnd <= vtStart + 0.3) return null;
+  const vtStart = window ? Math.floor(window.from * 100 / fps) / 100 : start + decision.startAfterSec;
+  const vtEnd = window ? Math.floor(window.to * 100 / fps) / 100 : Math.min(end, vtStart + duration);
+  if (window ? vtEnd <= vtStart : vtEnd <= vtStart + 0.3) return null;
 
   const placement = decision.spatialPlacement || (
     decision.placement === 'LOWER_THIRD'
@@ -700,7 +703,7 @@ function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmen
   const plainVtLines = text.replace(/\{[^}]+\}/g, '').split('\\N');
   const maxVtChars = Math.max(1, ...plainVtLines.map((l) => l.length));
   const vtBaseFontPt = decision.variant === 'COMPACT' ? 28 : 32;
-  const posFit = buildAssPositionFromSpatial(placement, decision.spatialAnchor, 720, 1280, maxVtChars, vtBaseFontPt);
+  const posFit = buildAssPositionFromSpatial(placement, window?.layout.visualBounds ?? decision.spatialAnchor, 720, 1280, maxVtChars, vtBaseFontPt);
   if (posFit.adjustedForBounds && scene.finalRenderContract) {
     const existingReasons = scene.finalRenderContract.renderSafety?.reasons || [];
     const msg = `ASS visual treatment scaled to ${posFit.fitScalePct}% to fit approved spatialAnchor bounds`;
@@ -733,7 +736,9 @@ function buildVisualTreatmentAssEvent(scene: SceneEditPlan, plan: VisualTreatmen
 export function generateAssSubtitles(
   scenes: SceneEditPlan[],
   playWidth: number = 720,
-  playHeight: number = 1280
+  playHeight: number = 1280,
+  programmatic: ReturnType<typeof programmaticPlayback>[] = [],
+  fps = 24,
 ): {
   ass: string;
   typographyRenderedCount: number;
@@ -970,7 +975,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       });
     } else {
       const visualTreatmentEvent = contractVtPlan
-        ? buildVisualTreatmentAssEvent(scene, contractVtPlan, start, end)
+        ? buildVisualTreatmentAssEvent(scene, contractVtPlan, start, end, programmatic[sIdx], fps)
         : null;
       if (visualTreatmentEvent) {
         ass += visualTreatmentEvent.event;
@@ -1010,7 +1015,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           executionStatus: 'NOT_EXECUTED',
           actualExecutionStatus: 'NOT_EXECUTED',
           validationStatus: 'FAIL',
-          failureReason: `Scene ${sIdx + 1}: Approved visual treatment (${contractVtPlan.template}) did not generate an ASS event`,
+          failureReason: `Scene ${sIdx + 1}: Approved visual treatment (${contractVtPlan.template}) did not generate an ASS event${programmatic[sIdx]?.issue ? ` (${programmatic[sIdx].issue})` : ''}`,
         });
       }
     }
@@ -1187,7 +1192,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
       let assPosPrefix = '';
       const customPosY = (scene as any).captionPositionY ?? (scene as any).caption_position_y;
-      const reservedCaptionRegion = contractCaptions?.reservedRegion || scene.spatial_analysis?.reservedCaptionRegion;
+      const reservedCaptionRegion = programmatic[sIdx]?.window?.layout.captionBounds ?? contractCaptions?.reservedRegion ?? scene.spatial_analysis?.reservedCaptionRegion;
       if (typeof customPosY === 'number' && customPosY > 0) {
         const yPx = Math.round((customPosY / 100) * playHeight);
         assPosPrefix = `{\\an2\\pos(${Math.round(playWidth / 2)},${yPx})}`;
@@ -1853,11 +1858,11 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
       }
       preparedScenes.push(enriched);
     }
-    const scenes = (preparedScenes.every(hasValidFinalSceneRenderContract) ? preparedScenes :
+    const resolvedScenes = preparedScenes.every(hasValidFinalSceneRenderContract) ? preparedScenes :
       resolveProjectVisualContracts(preparedScenes,
         (req.project.user_proof_assets ?? []).map(({ id, url }) => ({ id, url })),
-        preparedScenes.some((scene) => Boolean(scene.finalRenderContract?.visualTreatment?.layout))))
-      .map(applyFinalSceneRenderContract);
+        true);
+    const scenes = resolvedScenes.map(applyFinalSceneRenderContract);
 
     const captionPreflight = scenes.flatMap((scene, idx) => getSceneCaptionDiagnostics(scene, idx).diagnostics);
     if (captionPreflight.length > 0) {
@@ -1954,7 +1959,13 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const brollVisible = brollApplied && brollFailedReasons.length === 0;
 
     // 6. Generate Creator-Style ASS Subtitles & Internal Visual Layers (Batch 5 & 6)
-    const assResult = generateAssSubtitles(scenes, targetW, targetH);
+    const programmatic = resolvedScenes.map((scene) => {
+      const playback = programmaticPlayback(scene, hasValidFinalSceneRenderContract(scene), targetFps);
+      const plan = scene.finalRenderContract?.visualTreatment?.plan;
+      return playback.window && (!plan || !buildVisualTreatmentAssText(plan))
+        ? { issue: 'PROGRAMMATIC_ASS_UNSUPPORTED' } : playback;
+    });
+    const assResult = generateAssSubtitles(scenes, targetW, targetH, programmatic, targetFps);
     const assContent = assResult.ass;
     const typographyRenderedCount = assResult.typographyRenderedCount;
     const motionGraphicRenderedCount = assResult.motionGraphicRenderedCount;
@@ -2295,6 +2306,9 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
 
     const splitPresenterOutputs = brollAssets.flatMap((asset, index) =>
       asset.presenterRect ? [`[split_source_${index}]`] : []);
+    programmatic.forEach(({ window }, index) => {
+      if (window?.layout.mode === 'split') splitPresenterOutputs.push(`[programmatic_source_${index}]`);
+    });
     const splitPresenters = splitPresenterOutputs.length > 0;
 
     // Intermediate high-res canvas (1.33x) to allow pristine dynamic cropping without pixelation
@@ -2451,6 +2465,22 @@ export async function renderProjectMp4(req: ServerRenderRequest): Promise<Server
     const audioTimelineMode = 'scene_trim_concat';
 
     let currentVLabel = 'v_base';
+    programmatic.forEach(({ window }, index) => {
+      if (!window) return;
+      const { layout, from, to } = window;
+      const out = `v_programmatic_${index}`;
+      const enable = externalOverlayEnable(from, to);
+      if (layout.presenterBounds) {
+        const panel = externalPixels(layout.presenterBounds, targetW, targetH);
+        filterComplexLines.push(
+          `[programmatic_source_${index}]format=yuv444p,scale=${panel.width}:${panel.height}:force_original_aspect_ratio=decrease,setsar=1,pad=${targetW}:${targetH}:${panel.x}+(${panel.width}-iw)/2:${panel.y}+(${panel.height}-ih)/2:color=0x141824[programmatic_panel_${index}]`,
+          `[${currentVLabel}][programmatic_panel_${index}]overlay=0:0:enable='${enable}'[${out}]`
+        );
+      } else {
+        filterComplexLines.push(`[${currentVLabel}]drawbox=x=0:y=0:w=iw:h=ih:color=0x141824:t=fill:enable='${enable}'[${out}]`);
+      }
+      currentVLabel = out;
+    });
 
     // Batch 3 & Batch 5: Add B-Roll Overlays with Face-Safe Margins & Borders
     if (brollAssets.length > 0) {

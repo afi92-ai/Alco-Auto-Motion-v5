@@ -88,7 +88,7 @@ import type {
 } from './export/types';
 
 function prepareRenderProject(project: AlcoEditingProject, targetDuration?: number, preserveSourceDuration = false): AlcoEditingProject {
-  const initialScenes = resolveProjectVisualContracts(project.scenes, project.user_proof_assets);
+  const initialScenes = resolveProjectVisualContracts(project.scenes, project.user_proof_assets, true);
   const reconciliation = targetDuration === undefined ? undefined :
     reconcileScenesToSourceDuration(initialScenes, targetDuration);
   const originalByContract = new Map(initialScenes.map((scene) => [scene.finalRenderContract, scene]));
@@ -97,7 +97,7 @@ function prepareRenderProject(project: AlcoEditingProject, targetDuration?: numb
     // Reconciliation clears full-span estimated anchors. Reuse the normalized input when the bounds are unchanged.
     return original && original.start === scene.start && original.end === scene.end ? original : scene;
   });
-  const scenes = reconciledScenes ? resolveProjectVisualContracts(reconciledScenes, project.user_proof_assets) : initialScenes;
+  const scenes = reconciledScenes ? resolveProjectVisualContracts(reconciledScenes, project.user_proof_assets, true) : initialScenes;
   return {
     ...project,
     scenes,

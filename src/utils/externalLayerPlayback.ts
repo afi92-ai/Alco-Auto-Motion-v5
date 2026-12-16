@@ -76,7 +76,7 @@ export function programmaticPlayback(scene: SceneEditPlan, contractValid: boolea
       TREATMENT_REGISTRY[plan.template]?.requiresUserAsset) return {};
   const selected = contract?.visualLayers?.find((layer) => layer.id === decision.selectedCandidateId);
   if (!decision.render || decision.spatialPlacement === 'suppressed' || selected?.render === false ||
-      selected?.spatialPlacement === 'suppressed') return {};
+      selected?.spatialPlacement === 'suppressed') return { suppressed: true };
   if (!contractValid || contract?.spatialValidation?.passed !== true || !hasRenderableTreatmentData(plan))
     return { issue: 'PROGRAMMATIC_CONTRACT_INVALID' };
   if (!externalLayerRectValid(layout.visualBounds) ||
